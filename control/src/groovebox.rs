@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use arplus_dsp::kit::MacroValues;
 
-use crate::clock::{ClockEngine, ClockSource};
+use crate::clock::ClockEngine;
 use crate::inputs::Inputs;
 use crate::parameters::CvAssignment;
 use crate::sequencer::{
@@ -126,11 +126,7 @@ impl GrooveboxController {
                 self.fault |= clock.on_external_pulse(self.sample).is_err();
             }
             if inputs.buttons.rsnx.clicked() {
-                if clock.source() == ClockSource::External {
-                    self.fault |= clock.reset(self.sample).is_err();
-                } else {
-                    self.fault |= clock.on_tap(self.sample).is_err();
-                }
+                self.fault |= clock.on_tap(self.sample).is_err();
             }
         }
 
@@ -401,5 +397,42 @@ mod tests {
         assert_eq!(controller.group, 1);
         assert_eq!(controller.pending_group, None);
         assert!(output.quant_trigger);
+    }
+
+    #[test]
+    fn rsnx_button_does_not_reset_an_external_clock() {
+        let mut controller = GrooveboxController::new(1);
+        let mut inputs = inputs();
+
+        let mut initial = snapshot([0.5; 10], [false; 7]);
+        initial.gates[1] = true;
+        inputs.apply_input_snapshot(initial);
+        controller.update(&inputs, CvAssignment::Tonic);
+
+        let mut group_buttons = [false; 7];
+        group_buttons[3] = true;
+        inputs.apply_input_snapshot(snapshot([0.5; 10], group_buttons));
+        controller.sample = 1_000;
+        controller.update(&inputs, CvAssignment::Tonic);
+        assert_eq!(controller.pending_group, Some(1));
+
+        let mut rsnx_buttons = [false; 7];
+        rsnx_buttons[1] = true;
+        inputs.apply_input_snapshot(snapshot([0.5; 10], rsnx_buttons));
+        controller.sample = 6_000;
+        controller.update(&inputs, CvAssignment::Tonic);
+
+        inputs.apply_input_snapshot(snapshot([0.5; 10], [false; 7]));
+        controller.sample = 11_000;
+        controller.update(&inputs, CvAssignment::Tonic);
+
+        let mut next_beat = snapshot([0.5; 10], [false; 7]);
+        next_beat.gates[1] = true;
+        inputs.apply_input_snapshot(next_beat);
+        controller.sample = 12_000;
+        controller.update(&inputs, CvAssignment::Tonic);
+
+        assert_eq!(controller.group, 0);
+        assert_eq!(controller.pending_group, Some(1));
     }
 }
