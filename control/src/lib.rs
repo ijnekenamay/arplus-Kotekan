@@ -23,6 +23,7 @@ mod random;
 mod save;
 mod scales;
 
+#[cfg(not(feature = "groovebox"))]
 use arplus_dsp::{Attributes as DSPAttributes, TriggerAttributes as DSPTriggerAttributes};
 
 pub use crate::inputs::ControlInputSnapshot;
@@ -77,6 +78,7 @@ enum CalibrationPhase {
 
 pub struct Result {
     pub save: Option<Save>,
+    #[cfg(not(feature = "groovebox"))]
     pub dsp_attributes: DSPAttributes,
     #[cfg(feature = "groovebox")]
     pub groovebox: GrooveboxOutput,
@@ -124,6 +126,7 @@ impl Controller {
         let calibration_needs_save = needs_save;
         self.reconcile_parameters_with_inputs(&mut display_request, &mut needs_save);
 
+        #[cfg(not(feature = "groovebox"))]
         let dsp_attributes = self.generate_dsp_attributes(&mut display_request);
         #[cfg(feature = "groovebox")]
         let groovebox = self
@@ -146,6 +149,7 @@ impl Controller {
 
         Result {
             save,
+            #[cfg(not(feature = "groovebox"))]
             dsp_attributes,
             #[cfg(feature = "groovebox")]
             groovebox,
@@ -653,6 +657,7 @@ impl Controller {
         }
     }
 
+    #[cfg(not(feature = "groovebox"))]
     fn generate_dsp_attributes(
         &mut self,
         display_request: &mut display_request::DisplayRequest,
@@ -685,6 +690,7 @@ impl Controller {
         }
     }
 
+    #[cfg(not(feature = "groovebox"))]
     fn generate_note_trigger(
         &mut self,
         display_request: &mut display_request::DisplayRequest,
