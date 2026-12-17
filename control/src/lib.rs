@@ -752,7 +752,8 @@ impl Controller {
             || self.inputs.buttons.stereo.held_for() > HOLD_TO_QUERY
             || self.inputs.buttons.cv_assignment.held_for() > HOLD_TO_QUERY;
         #[cfg(feature = "groovebox")]
-        let show_display = !(self.groovebox_output.pending_switch
+        let show_display = !(self.groovebox_output.settings_mode
+            || self.groovebox_output.pending_switch
             || self.groovebox_output.confirming)
             || query_held;
         #[cfg(feature = "groovebox")]

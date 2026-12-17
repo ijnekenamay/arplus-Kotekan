@@ -4,6 +4,7 @@
 
 pub const CONTROL_TICK_HZ: u32 = 1_000;
 pub const STEPS_PER_BAR: u32 = 16;
+pub const PPQN_OPTIONS: [u8; 5] = [1, 2, 4, 8, 24];
 
 const Q32_ONE: u64 = 1_u64 << 32;
 const BEATS_PER_BAR: u8 = 4;
@@ -22,6 +23,7 @@ pub enum ClockSource {
 pub enum ClockError {
     InvalidSampleRate,
     InvalidSubdivision,
+    InvalidPpqn,
     InvalidInterval,
     TimeWentBackwards,
     TimeJumpTooLarge,
@@ -52,6 +54,9 @@ pub struct ClockEngine {
     next_event: u64,
     subdivisions_per_step: u32,
     pending_subdivisions: Option<u32>,
+    ppqn: u8,
+    pending_ppqn: Option<u8>,
+    external_pulse_count: u8,
     microtiming_offset_samples: i32,
     event_pending: bool,
     wait_for_external_beat: bool,
@@ -78,6 +83,9 @@ impl ClockEngine {
             next_event: 0,
             subdivisions_per_step: 1,
             pending_subdivisions: None,
+            ppqn: 4,
+            pending_ppqn: None,
+            external_pulse_count: 0,
             microtiming_offset_samples: 0,
             event_pending: false,
             wait_for_external_beat: false,
@@ -105,6 +113,29 @@ impl ClockEngine {
             .unwrap_or(self.subdivisions_per_step)
     }
 
+    pub fn ppqn(&self) -> u8 {
+        self.pending_ppqn.unwrap_or(self.ppqn)
+    }
+
+    pub fn set_ppqn(&mut self, ppqn: u8) -> Result<(), ClockError> {
+        if !PPQN_OPTIONS.contains(&ppqn) {
+            return Err(ClockError::InvalidPpqn);
+        }
+        if self.is_running()
+            && !(self.beat_in_bar == 0
+                && self.phase_q32 == 0
+                && self.next_event == 0
+                && self.event_pending)
+        {
+            self.pending_ppqn = Some(ppqn);
+        } else {
+            self.ppqn = ppqn;
+            self.pending_ppqn = None;
+            self.external_pulse_count = 0;
+        }
+        Ok(())
+    }
+
     pub fn set_subdivisions_per_step(&mut self, subdivisions: u32) -> Result<(), ClockError> {
         if subdivisions == 0 {
             return Err(ClockError::InvalidSubdivision);
@@ -127,37 +158,62 @@ impl ClockEngine {
         self.microtiming_offset_samples = offset;
     }
 
-    /// External TRIGGER edges represent quarter-note beats.
+    /// External TRIGGER edges are counted according to the selected PPQN.
     pub fn on_external_pulse(&mut self, sample: u64) -> Result<(), ClockError> {
         self.check_time(sample)?;
         self.expire_external(sample);
 
         if self.source == ClockSource::External {
             if let Some(last) = self.last_external_sample {
-                self.observe_interval(sample - last)?;
+                let quarter_interval = (sample - last)
+                    .checked_mul(self.ppqn as u64)
+                    .ok_or(ClockError::InvalidInterval)?;
+                self.observe_interval(quarter_interval)?;
                 if self.wait_for_external_beat {
                     self.beat_in_bar = 0;
                     self.bar = 0;
                     self.wait_for_external_beat = false;
+                    self.external_pulse_count = 0;
+                    self.beat_start_sample = sample;
+                    self.beat_start_fraction = 0;
+                    self.phase_q32 = 0;
+                    self.next_event = 0;
+                    self.event_pending = true;
                 } else {
-                    self.advance_beat()?;
+                    let pulse_count = self.external_pulse_count + 1;
+                    if pulse_count >= self.ppqn {
+                        self.external_pulse_count = 0;
+                        self.advance_beat()?;
+                        self.beat_start_sample = sample;
+                        self.beat_start_fraction = 0;
+                        self.phase_q32 = 0;
+                        self.next_event = 0;
+                        self.event_pending = true;
+                    } else {
+                        self.external_pulse_count = pulse_count;
+                        self.phase_q32 = ((self.quarter_period_q32 as u128 * pulse_count as u128)
+                            / self.ppqn as u128) as u64;
+                    }
                 }
             }
         } else {
             self.source = ClockSource::External;
             self.quarter_period_q32 = 0;
             self.last_tap_sample = None;
+            self.external_pulse_count = 0;
             self.reset_bar(sample);
         }
 
         self.source = ClockSource::External;
         self.last_external_sample = Some(sample);
         self.last_advanced_sample = Some(sample);
-        self.phase_q32 = 0;
-        self.beat_start_sample = sample;
-        self.beat_start_fraction = 0;
-        self.next_event = 0;
-        self.event_pending = true;
+        if self.quarter_period_q32 == 0 {
+            self.phase_q32 = 0;
+            self.beat_start_sample = sample;
+            self.beat_start_fraction = 0;
+            self.next_event = 0;
+            self.event_pending = true;
+        }
         Ok(())
     }
 
@@ -221,6 +277,9 @@ impl ClockEngine {
                 if self.phase_q32 < self.quarter_period_q32 {
                     return Ok(None);
                 }
+                if self.source == ClockSource::External {
+                    return Ok(None);
+                }
                 self.phase_q32 -= self.quarter_period_q32;
                 self.add_period_to_beat_start()?;
                 self.advance_beat()?;
@@ -270,7 +329,8 @@ impl ClockEngine {
         let timeout = if self.quarter_period_q32 == 0 {
             self.sample_rate as u64
         } else {
-            ((self.quarter_period_q32 + self.quarter_period_q32 / 2) >> 32)
+            (((self.quarter_period_q32 as u128 * 3 / (2 * self.ppqn as u128)) >> 32)
+                .min(u64::MAX as u128) as u64)
                 .max((self.sample_rate / CONTROL_TICK_HZ * 2) as u64)
         };
         if sample.saturating_sub(last) >= timeout {
@@ -313,8 +373,12 @@ impl ClockEngine {
         self.bar = 0;
         self.beat_in_bar = 0;
         self.next_event = 0;
+        self.external_pulse_count = 0;
         if let Some(subdivisions) = self.pending_subdivisions.take() {
             self.subdivisions_per_step = subdivisions;
+        }
+        if let Some(ppqn) = self.pending_ppqn.take() {
+            self.ppqn = ppqn;
         }
         self.wait_for_external_beat = false;
     }
@@ -325,6 +389,9 @@ impl ClockEngine {
             self.bar = self.bar.checked_add(1).ok_or(ClockError::TimeOverflow)?;
             if let Some(subdivisions) = self.pending_subdivisions.take() {
                 self.subdivisions_per_step = subdivisions;
+            }
+            if let Some(ppqn) = self.pending_ppqn.take() {
+                self.ppqn = ppqn;
             }
         } else {
             self.beat_in_bar += 1;
@@ -399,7 +466,7 @@ mod tests {
         for index in 0..80 {
             if index > 0 {
                 let jitter = jitter_ticks[index % jitter_ticks.len()];
-                sample += (500 + jitter) * 48;
+                sample += (125 + jitter) * 48;
             }
             clock.on_external_pulse(sample as u64).unwrap();
         }
@@ -498,6 +565,7 @@ mod tests {
     #[test]
     fn external_clock_takes_priority_and_stops_without_edges() {
         let mut clock = ClockEngine::new(48_000).unwrap();
+        clock.set_ppqn(1).unwrap();
         clock.on_tap(0).unwrap();
         clock.on_tap(24_000).unwrap();
         assert_eq!(clock.source(), ClockSource::Internal);
@@ -531,5 +599,53 @@ mod tests {
         assert!(clock.poll(132_000).unwrap().is_none());
         assert_eq!(clock.source(), ClockSource::Stopped);
         assert!(!clock.is_running());
+    }
+
+    #[test]
+    fn ppqn_defaults_to_four_and_accepts_only_supported_values() {
+        let mut clock = ClockEngine::new(48_000).unwrap();
+        assert_eq!(clock.ppqn(), 4);
+        for ppqn in PPQN_OPTIONS {
+            clock.set_ppqn(ppqn).unwrap();
+            assert_eq!(clock.ppqn(), ppqn);
+        }
+        assert_eq!(clock.set_ppqn(3), Err(ClockError::InvalidPpqn));
+    }
+
+    #[test]
+    fn external_ppqn_counts_edges_as_fractional_beats() {
+        let mut clock = ClockEngine::new(48_000).unwrap();
+        clock.on_external_pulse(0).unwrap();
+        assert_eq!(clock.poll(0).unwrap().unwrap().step, 0);
+
+        for edge in 1..=4 {
+            let sample = edge * 6_000;
+            clock.on_external_pulse(sample).unwrap();
+            let event = clock.poll(sample).unwrap().expect("step edge should fire");
+            assert_eq!(event.step, (edge as u8).min(4));
+        }
+        assert_eq!(clock.tempo_milli_bpm(), Some(120_000));
+    }
+
+    #[test]
+    fn ppqn_change_takes_effect_at_the_next_bar_head() {
+        let mut clock = started_internal_clock(1);
+        let start = 24_000_u64;
+        clock.poll(start).unwrap().expect("bar head should fire");
+        clock.set_ppqn(8).unwrap();
+        assert_eq!(clock.ppqn(), 8);
+        assert_eq!(clock.ppqn, 4);
+
+        let next_bar = start + 96_000;
+        for sample in (start + 48..next_bar).step_by(48) {
+            while clock.poll(sample).unwrap().is_some() {}
+        }
+        let event = clock
+            .poll(next_bar)
+            .unwrap()
+            .expect("next bar head should fire");
+        assert_eq!((event.bar, event.step), (1, 0));
+        assert_eq!(clock.ppqn, 8);
+        assert_eq!(clock.pending_ppqn, None);
     }
 }

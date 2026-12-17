@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use arplus_dsp::kit::MacroValues;
 
-use crate::clock::ClockEngine;
+use crate::clock::{ClockEngine, ClockEvent, PPQN_OPTIONS};
 use crate::inputs::Inputs;
 use crate::parameters::CvAssignment;
 use crate::sequencer::{
@@ -12,6 +12,13 @@ use crate::sequencer::{
 const SAMPLE_RATE: u32 = 95_586;
 const MAX_TICK_EVENTS: usize = MAX_EVENTS_PER_STEP;
 const DEFAULT_TEMPO_MILLI_BPM: u64 = 120_000;
+const SETTINGS_HOLD_TICKS: usize = 1_000;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RsnxMode {
+    Reset,
+    Next,
+}
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ScheduledTrigger {
@@ -33,6 +40,7 @@ pub struct GrooveboxOutput {
     pub fault: bool,
     pub pending_switch: bool,
     pub confirming: bool,
+    pub settings_mode: bool,
 }
 
 impl Default for GrooveboxOutput {
@@ -47,6 +55,7 @@ impl Default for GrooveboxOutput {
             fault: false,
             pending_switch: false,
             confirming: false,
+            settings_mode: false,
         }
     }
 }
@@ -71,6 +80,14 @@ pub struct GrooveboxController {
     activity: [u8; 6],
     tick: u32,
     confirm_ticks: u8,
+    settings_mode: bool,
+    reset_long_press_handled: bool,
+    reset_pressed_in_settings: bool,
+    settings_select_rsnx: bool,
+    rsnx_mode: RsnxMode,
+    sequence_position: (u64, u8),
+    last_clock_step: Option<u8>,
+    step_offset: u8,
     fault: bool,
 }
 
@@ -110,23 +127,38 @@ impl GrooveboxController {
             activity: [0; 6],
             tick: 0,
             confirm_ticks: 0,
+            settings_mode: false,
+            reset_long_press_handled: false,
+            reset_pressed_in_settings: false,
+            settings_select_rsnx: false,
+            rsnx_mode: RsnxMode::Reset,
+            sequence_position: (0, 15),
+            last_clock_step: None,
+            step_offset: 0,
             fault: clock_failed || sequencer_failed,
         }
     }
 
     pub fn update(&mut self, inputs: &Inputs, cv_assignment: CvAssignment) -> GrooveboxOutput {
         self.tick = self.tick.wrapping_add(1);
+        self.update_settings_input(inputs);
         self.update_controls(inputs, cv_assignment);
 
+        let mut next_requested = false;
         if let Some(clock) = self.clock.as_mut() {
             if inputs.gates.rsnx.triggered() {
-                self.fault |= clock.reset(self.sample).is_err();
+                match self.rsnx_mode {
+                    RsnxMode::Reset => {
+                        self.fault |= clock.reset(self.sample).is_err();
+                        self.sequence_position = (0, 15);
+                        self.last_clock_step = None;
+                        self.step_offset = 0;
+                    }
+                    RsnxMode::Next => next_requested = true,
+                }
             }
             if inputs.gates.trigger.triggered() {
                 self.fault |= clock.on_external_pulse(self.sample).is_err();
-            }
-            if inputs.buttons.rsnx.clicked() {
-                self.fault |= clock.on_tap(self.sample).is_err();
             }
         }
 
@@ -143,11 +175,17 @@ impl GrooveboxController {
                         break;
                     }
                 };
-                if event.step == 0 {
+                if event.step == 0 && event.subdivision == 0 {
                     if let Some(group) = self.pending_group.take() {
                         self.group = group;
                         self.confirm_ticks = 20;
                     }
+                }
+                let base_step = event.step;
+                let event = map_clock_step(event, self.step_offset);
+                if event.subdivision == 0 {
+                    self.last_clock_step = Some(base_step);
+                    self.sequence_position = (event.bar, event.step);
                 }
                 let tempo = clock
                     .tempo_milli_bpm()
@@ -162,29 +200,28 @@ impl GrooveboxController {
                     irama: 128,
                     step_length_samples,
                 };
-                match sequencer.process(event, parameters) {
-                    Ok(events) => {
-                        for sequence_event in events.as_slice() {
-                            if !push_trigger(
-                                &mut output,
-                                event.sample,
-                                *sequence_event,
-                                self.macros,
-                                self.width,
-                            ) {
-                                self.fault = true;
-                            }
-                        }
-                    }
-                    Err(_) => self.fault = true,
+                if !append_sequence_events(
+                    sequencer,
+                    &mut output,
+                    event,
+                    parameters,
+                    self.macros,
+                    self.width,
+                ) {
+                    self.fault = true;
                 }
             }
+        }
+
+        if next_requested {
+            self.trigger_next_step(&mut output);
         }
 
         output.led_levels = self.led_levels();
         output.fault = self.fault;
         output.pending_switch = self.pending_group.is_some();
         output.confirming = self.confirm_ticks > 0;
+        output.settings_mode = self.settings_mode;
         self.fault = false;
         self.advance_sample_clock();
         output
@@ -195,6 +232,9 @@ impl GrooveboxController {
     }
 
     fn update_controls(&mut self, inputs: &Inputs, cv_assignment: CvAssignment) {
+        if self.settings_mode {
+            return;
+        }
         let tone = inputs.pots.tone.value();
         let material = sum_cv(inputs.pots.cutoff.value(), inputs.cvs.cutoff.value());
         let strike = sum_cv(inputs.pots.contour.value(), inputs.cvs.contour.value());
@@ -271,7 +311,139 @@ impl GrooveboxController {
         }
     }
 
+    fn update_settings_input(&mut self, inputs: &Inputs) {
+        let button = &inputs.buttons.rsnx;
+        if self.settings_mode {
+            self.settings_select_rsnx = inputs.pots.tone.value() >= 0.5;
+        }
+        if button.clicked() {
+            self.reset_pressed_in_settings = self.settings_mode;
+            self.reset_long_press_handled = false;
+        }
+        if button.pressed()
+            && button.held_for() >= SETTINGS_HOLD_TICKS
+            && !self.reset_long_press_handled
+        {
+            self.settings_mode = !self.settings_mode;
+            self.reset_long_press_handled = true;
+        }
+        if !button.released() {
+            return;
+        }
+
+        if self.reset_long_press_handled {
+            self.reset_long_press_handled = false;
+            self.reset_pressed_in_settings = false;
+            return;
+        }
+
+        let pressed_in_settings = self.reset_pressed_in_settings;
+        self.reset_pressed_in_settings = false;
+        if pressed_in_settings && self.settings_mode {
+            self.cycle_selected_setting();
+        } else if !pressed_in_settings && !self.settings_mode {
+            if let Some(clock) = self.clock.as_mut() {
+                self.fault |= clock.on_tap(self.sample).is_err();
+            }
+        }
+    }
+
+    fn cycle_selected_setting(&mut self) {
+        if !self.settings_select_rsnx {
+            if let Some(clock) = self.clock.as_mut() {
+                let current = clock.ppqn();
+                let index = PPQN_OPTIONS
+                    .iter()
+                    .position(|value| *value == current)
+                    .unwrap_or(2);
+                let next = PPQN_OPTIONS[(index + 1) % PPQN_OPTIONS.len()];
+                self.fault |= clock.set_ppqn(next).is_err();
+            }
+        } else {
+            self.rsnx_mode = match self.rsnx_mode {
+                RsnxMode::Reset => RsnxMode::Next,
+                RsnxMode::Next => RsnxMode::Reset,
+            };
+        }
+    }
+
+    fn trigger_next_step(&mut self, output: &mut GrooveboxOutput) {
+        let (bar, step) = if self.sequence_position.1 == 15 {
+            (self.sequence_position.0.saturating_add(1), 0)
+        } else {
+            (self.sequence_position.0, self.sequence_position.1 + 1)
+        };
+        if step == 0 {
+            if let Some(group) = self.pending_group.take() {
+                self.group = group;
+                self.confirm_ticks = 20;
+            }
+        }
+
+        let event = ClockEvent {
+            bar,
+            step,
+            subdivision: 0,
+            sample: self.sample,
+        };
+        let tempo = self
+            .clock
+            .as_ref()
+            .and_then(ClockEngine::tempo_milli_bpm)
+            .unwrap_or(DEFAULT_TEMPO_MILLI_BPM)
+            .max(1);
+        let step_length_samples =
+            ((SAMPLE_RATE as u64 * 60_000) / (tempo * 4)).clamp(1, u32::MAX as u64) as u32;
+        let parameters = SequenceParameters {
+            density: self.density,
+            scene_index: self.scene,
+            pocket: (self.pocket * u8::MAX as f32) as u8,
+            irama: 128,
+            step_length_samples,
+        };
+        if let Some(sequencer) = self.sequencer.as_ref() {
+            if !append_sequence_events(
+                sequencer,
+                output,
+                event,
+                parameters,
+                self.macros,
+                self.width,
+            ) {
+                self.fault = true;
+            }
+        }
+        self.sequence_position = (bar, step);
+
+        let next_base_step = self
+            .last_clock_step
+            .map(|base_step| (base_step + 1) % 16)
+            .unwrap_or(0);
+        let desired_base_step = (step + 1) % 16;
+        self.step_offset = (desired_base_step + 16 - next_base_step) % 16;
+    }
+
     fn led_levels(&mut self) -> [u8; 8] {
+        if self.settings_mode {
+            let mut levels = [0; 8];
+            if self.settings_select_rsnx {
+                levels[if self.rsnx_mode == RsnxMode::Next {
+                    1
+                } else {
+                    0
+                }] = 15;
+                levels[6] = 15;
+            } else {
+                let ppqn = self.clock.as_ref().map(|clock| clock.ppqn()).unwrap_or(4);
+                let index = PPQN_OPTIONS
+                    .iter()
+                    .position(|value| *value == ppqn)
+                    .unwrap_or(2);
+                levels[index] = 15;
+                levels[7] = 15;
+            }
+            return levels;
+        }
         if self.pending_group.is_some() && self.tick % 500 < 250 {
             return [0; 8];
         }
@@ -328,6 +500,32 @@ fn push_trigger(
     };
     output.trigger_count += 1;
     output.quant_trigger |= event.voice == 0;
+    true
+}
+
+fn map_clock_step(mut event: ClockEvent, offset: u8) -> ClockEvent {
+    let shifted_step = event.step as u16 + offset as u16;
+    event.bar = event.bar.saturating_add((shifted_step / 16) as u64);
+    event.step = (shifted_step % 16) as u8;
+    event
+}
+
+fn append_sequence_events(
+    sequencer: &Sequencer,
+    output: &mut GrooveboxOutput,
+    event: ClockEvent,
+    parameters: SequenceParameters,
+    macros: MacroValues,
+    width: f32,
+) -> bool {
+    let Ok(events) = sequencer.process(event, parameters) else {
+        return false;
+    };
+    for sequence_event in events.as_slice() {
+        if !push_trigger(output, event.sample, *sequence_event, macros, width) {
+            return false;
+        }
+    }
     true
 }
 
@@ -434,5 +632,64 @@ mod tests {
 
         assert_eq!(controller.group, 0);
         assert_eq!(controller.pending_group, Some(1));
+    }
+
+    #[test]
+    fn reset_long_press_opens_volatile_settings_and_cycles_ppqn() {
+        let mut controller = GrooveboxController::new(1);
+        let mut inputs = inputs();
+        let mut buttons = [false; 7];
+        buttons[1] = true;
+        let mut output = GrooveboxOutput::default();
+        for _ in 0..SETTINGS_HOLD_TICKS {
+            inputs.apply_input_snapshot(snapshot([0.1; 10], buttons));
+            output = controller.update(&inputs, CvAssignment::Tonic);
+        }
+        assert!(output.settings_mode);
+
+        inputs.apply_input_snapshot(snapshot([0.1; 10], [false; 7]));
+        controller.update(&inputs, CvAssignment::Tonic);
+        inputs.apply_input_snapshot(snapshot([0.1; 10], buttons));
+        controller.update(&inputs, CvAssignment::Tonic);
+        inputs.apply_input_snapshot(snapshot([0.1; 10], [false; 7]));
+        controller.update(&inputs, CvAssignment::Tonic);
+
+        assert_eq!(controller.clock.as_ref().unwrap().ppqn(), 8);
+        assert!(controller.settings_mode);
+    }
+
+    #[test]
+    fn settings_menu_can_select_rsnx_next_mode() {
+        let mut controller = GrooveboxController::new(1);
+        let mut inputs = inputs();
+        let mut buttons = [false; 7];
+        buttons[1] = true;
+        for _ in 0..SETTINGS_HOLD_TICKS {
+            inputs.apply_input_snapshot(snapshot([0.9; 10], buttons));
+            controller.update(&inputs, CvAssignment::Tonic);
+        }
+        inputs.apply_input_snapshot(snapshot([0.9; 10], [false; 7]));
+        controller.update(&inputs, CvAssignment::Tonic);
+        inputs.apply_input_snapshot(snapshot([0.9; 10], buttons));
+        controller.update(&inputs, CvAssignment::Tonic);
+        inputs.apply_input_snapshot(snapshot([0.9; 10], [false; 7]));
+        controller.update(&inputs, CvAssignment::Tonic);
+
+        assert_eq!(controller.rsnx_mode, RsnxMode::Next);
+    }
+
+    #[test]
+    fn rsnx_next_mode_schedules_the_next_step_immediately() {
+        let mut controller = GrooveboxController::new(1);
+        let mut inputs = inputs();
+        controller.rsnx_mode = RsnxMode::Next;
+        let mut next_gate = snapshot([0.5; 10], [false; 7]);
+        next_gate.gates[0] = true;
+        inputs.apply_input_snapshot(next_gate);
+        let output = controller.update(&inputs, CvAssignment::Tonic);
+
+        assert_eq!(controller.sequence_position, (0, 0));
+        assert!(output.trigger_count > 0);
+        assert_eq!(output.triggers[0].sample, 0);
     }
 }
