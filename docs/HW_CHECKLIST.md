@@ -12,3 +12,8 @@ Run these checks manually on a Patch SM. No hardware was flashed during implemen
 8. Verify GROUP changes only at the next bar head, SCALE still cycles scale groups, and unavailable culture kits fall back to Metal. Verify ARP cycles all eight template slots and RESET realigns the sequence.
 9. Verify LEDs show voice activity and decaying tails, the idle 8-step silhouette, pending-switch blinking, confirmation flash, and the existing long-press value display.
 10. Load a pre-groovebox saved record and verify input/output calibration remains intact. Confirm groovebox-only controls do not rewrite the saved legacy parameter record.
+11. In the RESET-long-press settings menu, confirm RS/NX defaults to Reset and can be changed to Gesture; verify RESET-button taps still set tap tempo and Reset jack pulses realign to a bar head.
+12. With Gesture selected, verify Irama density changes only at bar heads, alternates between half and double, and repeated pulses before a boundary do not create an immediate step or leave a stuck state. Confirm non-Metal culture selections do nothing.
+13. Compare both `OMBAK_FROM_MATERIAL` compile-time settings at matched macro values. Record the selected mode and listening notes before making it the default.
+14. Audition Metal voice personalities, Kotekan/Colotomic templates, and Irama's half/double density. Record whether the sound and CPU margin are acceptable, then make the G2 decision.
+15. After changing RS/NX to Gesture, wait at least 10 seconds and power-cycle. Confirm the mode is restored and legacy calibration data remains intact.

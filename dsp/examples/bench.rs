@@ -90,6 +90,7 @@ fn benchmark_kit(name: &'static str, voice_count: usize) -> f64 {
             strike: 1.0,
             sympathy_body: 1.0,
             decay: 1.0,
+            ombak: 0.5,
         })
         .unwrap();
         let mut random = FixedRandom;

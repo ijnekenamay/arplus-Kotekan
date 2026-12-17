@@ -14,7 +14,7 @@ mod app {
 
     use arplus_control::{ControlInputSnapshot, Controller, Save};
     #[cfg(feature = "groovebox")]
-    use arplus_control::{GrooveboxControlOutput, ScheduledTrigger};
+    use arplus_control::{GrooveboxControlOutput, GrooveboxSettings, ScheduledTrigger};
     #[cfg(feature = "groovebox")]
     use arplus_dsp::kit::{KitEngine, MacroValues, METAL_KIT};
     use arplus_dsp::Attributes as DspAttributes;
@@ -164,10 +164,38 @@ mod app {
     type AudioDsp = Dsp;
     #[cfg(feature = "groovebox")]
     type AudioDsp = Option<GrooveboxAudio>;
+    #[cfg(feature = "groovebox")]
+    type SettingsProducer = Producer<'static, GrooveboxSettings, 8>;
+    #[cfg(not(feature = "groovebox"))]
+    type SettingsProducer = ();
+    #[cfg(feature = "groovebox")]
+    type SettingsConsumer = Consumer<'static, GrooveboxSettings, 8>;
+    #[cfg(not(feature = "groovebox"))]
+    type SettingsConsumer = ();
+
+    #[derive(Clone, Copy, Default)]
+    pub struct PersistenceCache {
+        save: Option<Save>,
+        #[cfg(feature = "groovebox")]
+        groovebox_settings: Option<GrooveboxSettings>,
+    }
+
+    impl PersistenceCache {
+        fn has_updates(self) -> bool {
+            #[cfg(feature = "groovebox")]
+            {
+                self.save.is_some() || self.groovebox_settings.is_some()
+            }
+            #[cfg(not(feature = "groovebox"))]
+            {
+                self.save.is_some()
+            }
+        }
+    }
 
     #[shared]
     struct Shared {
-        save_cache: Option<Save>,
+        persistence_cache: PersistenceCache,
     }
 
     #[local]
@@ -189,6 +217,8 @@ mod app {
         control_input_snapshot_consumer: Consumer<'static, ControlInputSnapshot, 8>,
         save_producer: Producer<'static, Save, 8>,
         save_consumer: Consumer<'static, Save, 8>,
+        settings_producer: SettingsProducer,
+        settings_consumer: SettingsConsumer,
     }
 
     #[init(
@@ -200,6 +230,8 @@ mod app {
             voice_activity_queue: Queue<[u8; 6], 8> = Queue::new(),
             input_snapshot_queue: Queue<ControlInputSnapshot, 8> = Queue::new(),
             save_queue: Queue<Save, 8> = Queue::new(),
+            #[cfg(feature = "groovebox")]
+            settings_queue: Queue<GrooveboxSettings, 8> = Queue::new(),
         ]
     )]
     fn init(mut cx: init::Context) -> (Shared, Local, init::Monotonics) {
@@ -235,6 +267,10 @@ mod app {
         let (control_input_snapshot_producer, control_input_snapshot_consumer) =
             cx.local.input_snapshot_queue.split();
         let (save_producer, save_consumer) = cx.local.save_queue.split();
+        #[cfg(feature = "groovebox")]
+        let (settings_producer, settings_consumer) = cx.local.settings_queue.split();
+        #[cfg(not(feature = "groovebox"))]
+        let (settings_producer, settings_consumer) = ((), ());
 
         let system = System::init(cx.core, cx.device);
         let mono = system.mono;
@@ -250,6 +286,8 @@ mod app {
             &mut control_input_interface,
             &mut flash_memory_interface,
         );
+        #[cfg(feature = "groovebox")]
+        let groovebox_settings = flash_memory_interface.load_groovebox_settings();
         let seed = u64::from_be_bytes(unsafe {
             // PANIC: This may fail in case the HAL fails to generate a random
             // number. In which case, it is ok to fail early here. So far that
@@ -262,6 +300,9 @@ mod app {
             ])
         });
         defmt::debug!("Using seed={:?}", seed);
+        #[cfg(feature = "groovebox")]
+        let controller = Controller::new_with_groovebox_settings(seed, save, groovebox_settings);
+        #[cfg(not(feature = "groovebox"))]
         let controller = Controller::new(seed, save);
         let mut stack_manager = MemoryManager::from(unsafe { &mut MEMORY[..] });
         #[cfg(not(feature = "groovebox"))]
@@ -280,6 +321,7 @@ mod app {
                         strike: 1.0,
                         sympathy_body: 1.0,
                         decay: 1.0,
+                        ombak: 0.5,
                     };
                     if engine.set_macros(stress_macros).is_err() {
                         defmt::error!("Failed to set profiling macros");
@@ -307,7 +349,9 @@ mod app {
         save_pacing_loop::spawn().unwrap();
 
         (
-            Shared { save_cache: None },
+            Shared {
+                persistence_cache: PersistenceCache::default(),
+            },
             Local {
                 audio_interface,
                 random_generator,
@@ -326,6 +370,14 @@ mod app {
                 control_input_snapshot_consumer,
                 save_producer,
                 save_consumer,
+                #[cfg(feature = "groovebox")]
+                settings_producer,
+                #[cfg(not(feature = "groovebox"))]
+                settings_producer,
+                #[cfg(feature = "groovebox")]
+                settings_consumer,
+                #[cfg(not(feature = "groovebox"))]
+                settings_consumer,
             },
             init::Monotonics(mono),
         )
@@ -359,6 +411,7 @@ mod app {
             dsp_attributes_producer,
             control_input_snapshot_consumer,
             save_producer,
+            settings_producer,
             groovebox_control_endpoint,
         ],
         priority = 3,
@@ -371,6 +424,10 @@ mod app {
         let _dsp_attributes_producer = cx.local.dsp_attributes_producer;
         let control_input_snapshot_consumer = cx.local.control_input_snapshot_consumer;
         let save_producer = cx.local.save_producer;
+        #[cfg(feature = "groovebox")]
+        let settings_producer = cx.local.settings_producer;
+        #[cfg(not(feature = "groovebox"))]
+        let _settings_producer = cx.local.settings_producer;
         #[cfg(feature = "groovebox")]
         let groovebox_control_endpoint = cx.local.groovebox_control_endpoint;
 
@@ -386,6 +443,12 @@ mod app {
             let result = controller.apply_input_snapshot(snapshot);
             if let Some(save) = result.save {
                 let _ = save_producer.enqueue(save);
+            }
+            #[cfg(feature = "groovebox")]
+            if let Some(settings) = result.groovebox_settings {
+                if settings_producer.enqueue(settings).is_err() {
+                    defmt::error!("Groovebox settings queue overflow");
+                }
             }
             #[cfg(not(feature = "groovebox"))]
             let _ = _dsp_attributes_producer.enqueue(result.dsp_attributes);
@@ -489,9 +552,10 @@ mod app {
     #[task(
         local = [
             save_consumer,
+            settings_consumer,
         ],
         shared = [
-            save_cache,
+            persistence_cache,
         ],
         priority = 3,
     )]
@@ -499,34 +563,47 @@ mod app {
         save_caching_loop::spawn_after(1.millis()).ok().unwrap();
 
         let save_consumer = cx.local.save_consumer;
-        let mut save_cache = cx.shared.save_cache;
+        let mut persistence_cache = cx.shared.persistence_cache;
+        #[cfg(feature = "groovebox")]
+        let settings_consumer = cx.local.settings_consumer;
+        #[cfg(not(feature = "groovebox"))]
+        let _settings_consumer = cx.local.settings_consumer;
 
         queue_utils::warn_about_capacity("save_consumer", save_consumer);
 
         if let Some(save) = queue_utils::dequeue_last(save_consumer) {
-            save_cache.lock(|save_cache| {
-                *save_cache = Some(save);
+            persistence_cache.lock(|cache| {
+                cache.save = Some(save);
+            });
+        }
+        #[cfg(feature = "groovebox")]
+        if let Some(settings) = queue_utils::dequeue_last(settings_consumer) {
+            persistence_cache.lock(|cache| {
+                cache.groovebox_settings = Some(settings);
             });
         }
     }
 
     #[task(
         shared = [
-            save_cache,
+            persistence_cache,
         ],
         priority = 3,
     )]
     fn save_pacing_loop(mut cx: save_pacing_loop::Context) {
         save_pacing_loop::spawn_after(10.secs()).ok().unwrap();
 
-        cx.shared.save_cache.lock(|save_cache| {
-            if let Some(save) = save_cache.take() {
-                // NOTE: Lazy evalutation to avoid expensive logging
-                #[allow(clippy::unnecessary_lazy_evaluations)]
-                save_coroutine::spawn(save)
-                    .unwrap_or_else(|_| defmt::warn!("Failed issuing store request"));
-            }
+        let pending = cx.shared.persistence_cache.lock(|cache| {
+            let pending = *cache;
+            *cache = PersistenceCache::default();
+            pending
         });
+        if pending.has_updates() {
+            // NOTE: Lazy evalutation to avoid expensive logging
+            #[allow(clippy::unnecessary_lazy_evaluations)]
+            save_coroutine::spawn(pending)
+                .unwrap_or_else(|_| defmt::warn!("Failed issuing store request"));
+        }
     }
 
     #[task(
@@ -534,9 +611,15 @@ mod app {
             flash_memory_interface
         ]
     )]
-    fn save_coroutine(cx: save_coroutine::Context, save: Save) {
+    fn save_coroutine(cx: save_coroutine::Context, pending: PersistenceCache) {
         let flash_memory_interface = cx.local.flash_memory_interface;
-        flash_memory_interface.save(save);
+        if let Some(save) = pending.save {
+            flash_memory_interface.save(save);
+        }
+        #[cfg(feature = "groovebox")]
+        if let Some(settings) = pending.groovebox_settings {
+            flash_memory_interface.save_groovebox_settings(settings);
+        }
     }
 
     #[task(

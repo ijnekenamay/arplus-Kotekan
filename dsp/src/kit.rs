@@ -13,6 +13,8 @@ const BUS_DECAY_SECONDS: f32 = 0.18;
 const BUS_SEND_GAIN: f32 = 0.06;
 const BUS_RETURN_GAIN: f32 = 0.06;
 const MIX_GAIN: f32 = 0.5 / VOICE_COUNT as f32;
+const OMBAK_FROM_MATERIAL: bool = false;
+const INDEPENDENT_OMBAK: f32 = 0.5;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Role {
@@ -150,6 +152,7 @@ pub struct MacroValues {
     pub strike: f32,
     pub sympathy_body: f32,
     pub decay: f32,
+    pub ombak: f32,
 }
 
 impl Default for MacroValues {
@@ -160,6 +163,7 @@ impl Default for MacroValues {
             strike: 0.5,
             sympathy_body: 0.5,
             decay: 0.5,
+            ombak: INDEPENDENT_OMBAK,
         }
     }
 }
@@ -172,6 +176,7 @@ impl MacroValues {
             self.strike,
             self.sympathy_body,
             self.decay,
+            self.ombak,
         ]
         .iter()
         .all(|value| value.is_finite() && (0.0..=1.0).contains(value))
@@ -184,11 +189,8 @@ impl MacroValues {
         let sympathy_body_multiplier = 0.25 + 1.5 * self.sympathy_body;
         let decay_multiplier = 0.25 + 1.5 * self.decay;
         let decay = ((decay_multiplier - 0.25) / 1.75).clamp(0.0, 1.0);
-        let ombak = if matches!(personality.role, Role::KotekanUpper | Role::KotekanLower) {
-            0.5
-        } else {
-            0.0
-        };
+        let is_pair = matches!(personality.role, Role::KotekanUpper | Role::KotekanLower);
+        let ombak = resolve_ombak(self.material, self.ombak, is_pair, OMBAK_FROM_MATERIAL);
         (
             Parameters {
                 size: personality.base_size,
@@ -202,6 +204,13 @@ impl MacroValues {
             tune_semitones,
         )
     }
+}
+
+fn resolve_ombak(material: f32, independent: f32, is_pair: bool, from_material: bool) -> f32 {
+    if !is_pair {
+        return 0.0;
+    }
+    if from_material { material } else { independent }.clamp(0.0, 1.0)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -461,6 +470,7 @@ mod tests {
                                     strike,
                                     sympathy_body,
                                     decay,
+                                    ombak: 0.5,
                                 })
                                 .unwrap();
                             engine.trigger_all(0.05, &mut random).unwrap();
@@ -497,6 +507,33 @@ mod tests {
     }
 
     #[test]
+    fn ombak_can_follow_material_or_use_its_independent_value() {
+        assert_eq!(resolve_ombak(0.9, 0.2, true, true), 0.9);
+        assert_eq!(resolve_ombak(0.9, 0.2, true, false), 0.2);
+        assert_eq!(resolve_ombak(0.9, 0.2, false, true), 0.0);
+    }
+
+    #[test]
+    fn ombak_macro_rejects_non_finite_and_out_of_range_values() {
+        let mut memory = memory();
+        let mut engine = KitEngine::<6>::new(48_000.0, &mut memory, &METAL_KIT).unwrap();
+        assert_eq!(
+            engine.set_macros(MacroValues {
+                ombak: f32::NAN,
+                ..MacroValues::default()
+            }),
+            Err(Error::InvalidMacros)
+        );
+        assert_eq!(
+            engine.set_macros(MacroValues {
+                ombak: 1.01,
+                ..MacroValues::default()
+            }),
+            Err(Error::InvalidMacros)
+        );
+    }
+
+    #[test]
     fn personality_mode_ratio_offset_changes_resonance() {
         let parameters = Parameters::default();
         let mut base_memory = memory();
@@ -528,6 +565,7 @@ mod tests {
                     strike: 1.0,
                     sympathy_body: 1.0,
                     decay: 1.0,
+                    ombak: 1.0,
                 })
                 .unwrap();
             let mut random = TestRandom::new(0xBADA55);

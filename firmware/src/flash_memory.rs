@@ -1,10 +1,13 @@
 pub use daisy::flash::Flash;
 
-use arplus_control::{Save, WrappedSave};
+use arplus_control::{GrooveboxSettings, Save, WrappedSave};
 
 const NUM_SECTORS: usize = 2048;
-
 const SAVE_SIZE_IN_SECTORS: usize = 2;
+const GROOVEBOX_SETTINGS_SECTOR: usize = NUM_SECTORS - 1;
+
+const _: () = assert!(GROOVEBOX_SETTINGS_SECTOR % SAVE_SIZE_IN_SECTORS != 0);
+const _: () = assert!(GrooveboxSettings::SIZE <= (1 << 12));
 
 pub struct FlashMemoryInterface {
     flash: Flash,
@@ -49,7 +52,6 @@ impl FlashMemoryInterface {
                 }
             }
         }
-
         if let Some(latest) = latest_store {
             let save = latest.save();
             defmt::info!("Loaded save version={:?}: {:?}", latest.version(), save);
@@ -59,6 +61,30 @@ impl FlashMemoryInterface {
             defmt::info!("No valid save was found");
             Save::default()
         }
+    }
+
+    pub fn load_groovebox_settings(&mut self) -> GrooveboxSettings {
+        let mut bytes = [0; GrooveboxSettings::SIZE];
+        self.flash
+            .read(sector_address(GROOVEBOX_SETTINGS_SECTOR), &mut bytes);
+        if bytes.iter().all(|byte| *byte == u8::MAX) {
+            return GrooveboxSettings::default();
+        }
+        match GrooveboxSettings::from_bytes(bytes) {
+            Ok(settings) => settings,
+            Err(_) => {
+                defmt::warn!("No valid groovebox settings record; using defaults");
+                GrooveboxSettings::default()
+            }
+        }
+    }
+
+    pub fn save_groovebox_settings(&mut self, settings: GrooveboxSettings) {
+        defmt::info!("Saving groovebox settings");
+        self.flash.write(
+            sector_address(GROOVEBOX_SETTINGS_SECTOR),
+            &settings.to_bytes(),
+        );
     }
 }
 

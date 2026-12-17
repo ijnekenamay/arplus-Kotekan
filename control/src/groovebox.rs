@@ -2,6 +2,7 @@
 use arplus_dsp::kit::MacroValues;
 
 use crate::clock::{ClockEngine, ClockEvent, PPQN_OPTIONS};
+use crate::groovebox_settings::{GrooveboxSettings, RsnxJackMode};
 use crate::inputs::Inputs;
 use crate::parameters::CvAssignment;
 use crate::sequencer::{
@@ -14,10 +15,49 @@ const MAX_TICK_EVENTS: usize = MAX_EVENTS_PER_STEP;
 const DEFAULT_TEMPO_MILLI_BPM: u64 = 120_000;
 const SETTINGS_HOLD_TICKS: usize = 1_000;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum RsnxMode {
-    Reset,
-    Next,
+const METAL_GROUP: u8 = 0;
+const IRAMA_HALF: u8 = 0;
+const IRAMA_DOUBLE: u8 = u8::MAX;
+
+trait Gesture {
+    fn request(&mut self);
+    fn on_bar_head(&mut self, irama: &mut u8);
+}
+
+#[derive(Default)]
+struct MetalGesture {
+    queued_toggle: bool,
+}
+
+impl MetalGesture {
+    fn cancel_pending(&mut self) {
+        self.queued_toggle = false;
+    }
+}
+
+impl Gesture for MetalGesture {
+    fn request(&mut self) {
+        self.queued_toggle = !self.queued_toggle;
+    }
+
+    fn on_bar_head(&mut self, irama: &mut u8) {
+        if self.queued_toggle {
+            *irama = if *irama > 127 {
+                IRAMA_HALF
+            } else {
+                IRAMA_DOUBLE
+            };
+            self.queued_toggle = false;
+        }
+    }
+}
+
+struct StubGesture;
+
+impl Gesture for StubGesture {
+    fn request(&mut self) {}
+
+    fn on_bar_head(&mut self, _irama: &mut u8) {}
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -84,7 +124,10 @@ pub struct GrooveboxController {
     reset_long_press_handled: bool,
     reset_pressed_in_settings: bool,
     settings_select_rsnx: bool,
-    rsnx_mode: RsnxMode,
+    settings: GrooveboxSettings,
+    settings_dirty: bool,
+    irama: u8,
+    metal_gesture: MetalGesture,
     sequence_position: (u64, u8),
     last_clock_step: Option<u8>,
     step_offset: u8,
@@ -92,7 +135,7 @@ pub struct GrooveboxController {
 }
 
 impl GrooveboxController {
-    pub fn new(seed: u64) -> Self {
+    pub fn with_settings(seed: u64, settings: GrooveboxSettings) -> Self {
         let (clock, clock_failed) = match ClockEngine::new(SAMPLE_RATE) {
             Ok(clock) => (Some(clock), false),
             Err(_) => (None, true),
@@ -131,7 +174,10 @@ impl GrooveboxController {
             reset_long_press_handled: false,
             reset_pressed_in_settings: false,
             settings_select_rsnx: false,
-            rsnx_mode: RsnxMode::Reset,
+            settings,
+            settings_dirty: false,
+            irama: 128,
+            metal_gesture: MetalGesture::default(),
             sequence_position: (0, 15),
             last_clock_step: None,
             step_offset: 0,
@@ -144,19 +190,20 @@ impl GrooveboxController {
         self.update_settings_input(inputs);
         self.update_controls(inputs, cv_assignment);
 
-        let mut next_requested = false;
-        if let Some(clock) = self.clock.as_mut() {
-            if inputs.gates.rsnx.triggered() {
-                match self.rsnx_mode {
-                    RsnxMode::Reset => {
+        if inputs.gates.rsnx.triggered() {
+            match self.settings.rsnx_jack_mode {
+                RsnxJackMode::Reset => {
+                    if let Some(clock) = self.clock.as_mut() {
                         self.fault |= clock.reset(self.sample).is_err();
                         self.sequence_position = (0, 15);
                         self.last_clock_step = None;
                         self.step_offset = 0;
                     }
-                    RsnxMode::Next => next_requested = true,
                 }
+                RsnxJackMode::Gesture => request_gesture(self.group, &mut self.metal_gesture),
             }
+        }
+        if let Some(clock) = self.clock.as_mut() {
             if inputs.gates.trigger.triggered() {
                 self.fault |= clock.on_external_pulse(self.sample).is_err();
             }
@@ -181,6 +228,7 @@ impl GrooveboxController {
                         self.confirm_ticks = 20;
                     }
                 }
+                apply_bar_head_gesture(event, self.group, &mut self.irama, &mut self.metal_gesture);
                 let base_step = event.step;
                 let event = map_clock_step(event, self.step_offset);
                 if event.subdivision == 0 {
@@ -197,7 +245,7 @@ impl GrooveboxController {
                     density: self.density,
                     scene_index: self.scene,
                     pocket: (self.pocket * u8::MAX as f32) as u8,
-                    irama: 128,
+                    irama: self.irama,
                     step_length_samples,
                 };
                 if !append_sequence_events(
@@ -213,10 +261,6 @@ impl GrooveboxController {
             }
         }
 
-        if next_requested {
-            self.trigger_next_step(&mut output);
-        }
-
         output.led_levels = self.led_levels();
         output.fault = self.fault;
         output.pending_switch = self.pending_group.is_some();
@@ -229,6 +273,15 @@ impl GrooveboxController {
 
     pub fn set_voice_activity(&mut self, activity: [u8; 6]) {
         self.activity = activity;
+    }
+
+    pub fn take_settings_update(&mut self) -> Option<GrooveboxSettings> {
+        if self.settings_dirty {
+            self.settings_dirty = false;
+            Some(self.settings)
+        } else {
+            None
+        }
     }
 
     fn update_controls(&mut self, inputs: &Inputs, cv_assignment: CvAssignment) {
@@ -360,74 +413,19 @@ impl GrooveboxController {
                 self.fault |= clock.set_ppqn(next).is_err();
             }
         } else {
-            self.rsnx_mode = match self.rsnx_mode {
-                RsnxMode::Reset => RsnxMode::Next,
-                RsnxMode::Next => RsnxMode::Reset,
+            self.settings.rsnx_jack_mode = match self.settings.rsnx_jack_mode {
+                RsnxJackMode::Reset => RsnxJackMode::Gesture,
+                RsnxJackMode::Gesture => RsnxJackMode::Reset,
             };
+            self.settings_dirty = true;
         }
-    }
-
-    fn trigger_next_step(&mut self, output: &mut GrooveboxOutput) {
-        let (bar, step) = if self.sequence_position.1 == 15 {
-            (self.sequence_position.0.saturating_add(1), 0)
-        } else {
-            (self.sequence_position.0, self.sequence_position.1 + 1)
-        };
-        if step == 0 {
-            if let Some(group) = self.pending_group.take() {
-                self.group = group;
-                self.confirm_ticks = 20;
-            }
-        }
-
-        let event = ClockEvent {
-            bar,
-            step,
-            subdivision: 0,
-            sample: self.sample,
-        };
-        let tempo = self
-            .clock
-            .as_ref()
-            .and_then(ClockEngine::tempo_milli_bpm)
-            .unwrap_or(DEFAULT_TEMPO_MILLI_BPM)
-            .max(1);
-        let step_length_samples =
-            ((SAMPLE_RATE as u64 * 60_000) / (tempo * 4)).clamp(1, u32::MAX as u64) as u32;
-        let parameters = SequenceParameters {
-            density: self.density,
-            scene_index: self.scene,
-            pocket: (self.pocket * u8::MAX as f32) as u8,
-            irama: 128,
-            step_length_samples,
-        };
-        if let Some(sequencer) = self.sequencer.as_ref() {
-            if !append_sequence_events(
-                sequencer,
-                output,
-                event,
-                parameters,
-                self.macros,
-                self.width,
-            ) {
-                self.fault = true;
-            }
-        }
-        self.sequence_position = (bar, step);
-
-        let next_base_step = self
-            .last_clock_step
-            .map(|base_step| (base_step + 1) % 16)
-            .unwrap_or(0);
-        let desired_base_step = (step + 1) % 16;
-        self.step_offset = (desired_base_step + 16 - next_base_step) % 16;
     }
 
     fn led_levels(&mut self) -> [u8; 8] {
         if self.settings_mode {
             let mut levels = [0; 8];
             if self.settings_select_rsnx {
-                levels[if self.rsnx_mode == RsnxMode::Next {
+                levels[if self.settings.rsnx_jack_mode == RsnxJackMode::Gesture {
                     1
                 } else {
                     0
@@ -503,6 +501,33 @@ fn push_trigger(
     true
 }
 
+fn request_gesture(group: u8, metal_gesture: &mut MetalGesture) {
+    if group == METAL_GROUP {
+        metal_gesture.request();
+    } else {
+        let mut stub = StubGesture;
+        stub.request();
+    }
+}
+
+fn apply_bar_head_gesture(
+    event: ClockEvent,
+    group: u8,
+    irama: &mut u8,
+    metal_gesture: &mut MetalGesture,
+) {
+    if event.step != 0 || event.subdivision != 0 {
+        return;
+    }
+    if group == METAL_GROUP {
+        metal_gesture.on_bar_head(irama);
+    } else {
+        metal_gesture.cancel_pending();
+        let mut stub = StubGesture;
+        stub.on_bar_head(irama);
+    }
+}
+
 fn map_clock_step(mut event: ClockEvent, offset: u8) -> ClockEvent {
     let shifted_step = event.step as u16 + offset as u16;
     event.bar = event.bar.saturating_add((shifted_step / 16) as u64);
@@ -553,7 +578,7 @@ mod tests {
 
     #[test]
     fn pocket_filters_large_moves_and_rejects_small_jitter() {
-        let mut controller = GrooveboxController::new(1);
+        let mut controller = GrooveboxController::with_settings(1, GrooveboxSettings::default());
         let mut inputs = inputs();
         inputs.apply_input_snapshot(snapshot([0.2; 10], [false; 7]));
         controller.update(&inputs, CvAssignment::Tonic);
@@ -574,7 +599,7 @@ mod tests {
 
     #[test]
     fn pending_group_applies_at_the_next_bar_head() {
-        let mut controller = GrooveboxController::new(1);
+        let mut controller = GrooveboxController::with_settings(1, GrooveboxSettings::default());
         let mut inputs = inputs();
         let mut buttons = [false; 7];
         buttons[3] = true;
@@ -599,7 +624,7 @@ mod tests {
 
     #[test]
     fn rsnx_button_does_not_reset_an_external_clock() {
-        let mut controller = GrooveboxController::new(1);
+        let mut controller = GrooveboxController::with_settings(1, GrooveboxSettings::default());
         let mut inputs = inputs();
 
         let mut initial = snapshot([0.5; 10], [false; 7]);
@@ -636,7 +661,7 @@ mod tests {
 
     #[test]
     fn reset_long_press_opens_volatile_settings_and_cycles_ppqn() {
-        let mut controller = GrooveboxController::new(1);
+        let mut controller = GrooveboxController::with_settings(1, GrooveboxSettings::default());
         let mut inputs = inputs();
         let mut buttons = [false; 7];
         buttons[1] = true;
@@ -659,8 +684,8 @@ mod tests {
     }
 
     #[test]
-    fn settings_menu_can_select_rsnx_next_mode() {
-        let mut controller = GrooveboxController::new(1);
+    fn settings_menu_can_select_rsnx_gesture_mode() {
+        let mut controller = GrooveboxController::with_settings(1, GrooveboxSettings::default());
         let mut inputs = inputs();
         let mut buttons = [false; 7];
         buttons[1] = true;
@@ -675,21 +700,52 @@ mod tests {
         inputs.apply_input_snapshot(snapshot([0.9; 10], [false; 7]));
         controller.update(&inputs, CvAssignment::Tonic);
 
-        assert_eq!(controller.rsnx_mode, RsnxMode::Next);
+        assert_eq!(controller.settings.rsnx_jack_mode, RsnxJackMode::Gesture);
+        assert_eq!(
+            controller.take_settings_update(),
+            Some(GrooveboxSettings {
+                rsnx_jack_mode: RsnxJackMode::Gesture
+            })
+        );
     }
 
     #[test]
-    fn rsnx_next_mode_schedules_the_next_step_immediately() {
-        let mut controller = GrooveboxController::new(1);
-        let mut inputs = inputs();
-        controller.rsnx_mode = RsnxMode::Next;
-        let mut next_gate = snapshot([0.5; 10], [false; 7]);
-        next_gate.gates[0] = true;
-        inputs.apply_input_snapshot(next_gate);
-        let output = controller.update(&inputs, CvAssignment::Tonic);
+    fn metal_gesture_applies_only_at_bar_heads_and_toggles_half_double() {
+        let mut irama = IRAMA_HALF;
+        let mut gesture = MetalGesture::default();
+        request_gesture(METAL_GROUP, &mut gesture);
+        assert_eq!(irama, IRAMA_HALF);
 
-        assert_eq!(controller.sequence_position, (0, 0));
-        assert!(output.trigger_count > 0);
-        assert_eq!(output.triggers[0].sample, 0);
+        apply_bar_head_gesture(clock_event(1, 1), METAL_GROUP, &mut irama, &mut gesture);
+        assert_eq!(irama, IRAMA_HALF);
+        apply_bar_head_gesture(clock_event(1, 0), METAL_GROUP, &mut irama, &mut gesture);
+        assert_eq!(irama, IRAMA_DOUBLE);
+
+        request_gesture(METAL_GROUP, &mut gesture);
+        apply_bar_head_gesture(clock_event(2, 0), METAL_GROUP, &mut irama, &mut gesture);
+        assert_eq!(irama, IRAMA_HALF);
+    }
+
+    #[test]
+    fn repeated_gesture_requests_coalesce_and_other_groups_are_noops() {
+        let mut irama = IRAMA_HALF;
+        let mut gesture = MetalGesture::default();
+        request_gesture(METAL_GROUP, &mut gesture);
+        request_gesture(METAL_GROUP, &mut gesture);
+        apply_bar_head_gesture(clock_event(1, 0), METAL_GROUP, &mut irama, &mut gesture);
+        assert_eq!(irama, IRAMA_HALF);
+
+        request_gesture(1, &mut gesture);
+        apply_bar_head_gesture(clock_event(2, 0), 1, &mut irama, &mut gesture);
+        assert_eq!(irama, IRAMA_HALF);
+    }
+
+    fn clock_event(bar: u64, step: u8) -> ClockEvent {
+        ClockEvent {
+            bar,
+            step,
+            subdivision: 0,
+            sample: 0,
+        }
     }
 }

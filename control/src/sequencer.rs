@@ -8,9 +8,20 @@ pub const MAX_SCENES: usize = 8;
 pub const MAX_EVENTS_PER_STEP: usize = VOICE_COUNT + 4;
 
 const VOICE_MASK: u8 = (1_u8 << VOICE_COUNT) - 1;
-const MAX_TEMPLATE_OFFSET_MILLI_STEPS: i16 = 80;
-const COLOTOMIC_PERIODS: [u64; 3] = [4, 16, 64];
-const COLOTOMIC_VELOCITIES: [u8; 3] = [112, 176, 240];
+#[derive(Clone, Copy)]
+struct TemplateParameters {
+    max_offset_milli_steps: i16,
+    kotekan_pair_offset_milli_steps: i16,
+    colotomic_periods: [u64; 3],
+    colotomic_velocities: [u8; 3],
+}
+
+const TEMPLATE_PARAMETERS: TemplateParameters = TemplateParameters {
+    max_offset_milli_steps: 80,
+    kotekan_pair_offset_milli_steps: 24,
+    colotomic_periods: [4, 16, 64],
+    colotomic_velocities: [112, 176, 240],
+};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Template {
@@ -474,8 +485,12 @@ impl Sequencer {
         let offset_milli_steps = match self.template {
             Template::RominimalWobble => wobble_offset(step, voice),
             Template::Kotekan => match kotekan_pair {
-                Some((upper, _)) if voice == upper => 24,
-                Some((_, lower)) if voice == lower => -24,
+                Some((upper, _)) if voice == upper => {
+                    TEMPLATE_PARAMETERS.kotekan_pair_offset_milli_steps
+                }
+                Some((_, lower)) if voice == lower => {
+                    -TEMPLATE_PARAMETERS.kotekan_pair_offset_milli_steps
+                }
                 Some(_) => wobble_offset(step, voice),
                 None => wobble_offset(step, voice),
             },
@@ -497,8 +512,8 @@ impl Sequencer {
         candidates: &mut [CandidateEvent; MAX_EVENTS_PER_STEP],
         candidate_count: &mut usize,
     ) -> Result<(), SequencerError> {
-        for level in 0..COLOTOMIC_PERIODS.len() {
-            if absolute_step % COLOTOMIC_PERIODS[level] != 0 {
+        for level in 0..TEMPLATE_PARAMETERS.colotomic_periods.len() {
+            if absolute_step % TEMPLATE_PARAMETERS.colotomic_periods[level] != 0 {
                 continue;
             }
             if let Some(voice) = self.kit.colotomic_voices[level] {
@@ -507,7 +522,7 @@ impl Sequencer {
                     candidate_count,
                     self.candidate(
                         voice as usize,
-                        COLOTOMIC_VELOCITIES[level],
+                        TEMPLATE_PARAMETERS.colotomic_velocities[level],
                         false,
                         true,
                         0,
@@ -618,9 +633,9 @@ fn next_random(mut value: u32) -> u32 {
 
 fn wobble_offset(step: u8, voice: usize) -> i16 {
     if (step as usize + voice) % 2 == 0 {
-        MAX_TEMPLATE_OFFSET_MILLI_STEPS
+        TEMPLATE_PARAMETERS.max_offset_milli_steps
     } else {
-        -MAX_TEMPLATE_OFFSET_MILLI_STEPS
+        -TEMPLATE_PARAMETERS.max_offset_milli_steps
     }
 }
 

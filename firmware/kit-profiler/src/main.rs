@@ -63,6 +63,7 @@ fn main() -> ! {
             strike: 1.0,
             sympathy_body: 1.0,
             decay: 1.0,
+            ombak: 0.5,
         })
         .is_err()
     {

@@ -9,6 +9,7 @@ extern crate approx;
 pub mod clock;
 #[cfg(feature = "groovebox")]
 mod groovebox;
+pub mod groovebox_settings;
 pub mod sequencer;
 
 mod arpeggiator;
@@ -26,6 +27,7 @@ mod scales;
 #[cfg(not(feature = "groovebox"))]
 use arplus_dsp::{Attributes as DSPAttributes, TriggerAttributes as DSPTriggerAttributes};
 
+pub use crate::groovebox_settings::{GrooveboxSettings, RsnxJackMode};
 pub use crate::inputs::ControlInputSnapshot;
 pub use crate::save::{Save, WrappedSave};
 
@@ -82,6 +84,8 @@ pub struct Result {
     pub dsp_attributes: DSPAttributes,
     #[cfg(feature = "groovebox")]
     pub groovebox: GrooveboxOutput,
+    #[cfg(feature = "groovebox")]
+    pub groovebox_settings: Option<GrooveboxSettings>,
 }
 
 pub struct ControlOutputState {
@@ -93,6 +97,17 @@ pub struct ControlOutputState {
 
 impl Controller {
     pub fn new(seed: u64, save: Save) -> Self {
+        Self::new_with_settings(seed, save, GrooveboxSettings::default())
+    }
+
+    #[cfg(feature = "groovebox")]
+    pub fn new_with_groovebox_settings(seed: u64, save: Save, settings: GrooveboxSettings) -> Self {
+        Self::new_with_settings(seed, save, settings)
+    }
+
+    fn new_with_settings(seed: u64, save: Save, settings: GrooveboxSettings) -> Self {
+        #[cfg(not(feature = "groovebox"))]
+        let _ = settings;
         let mut parameters = Parameters::new(save.parameters, Chords::new(), Scales::new());
 
         Self {
@@ -106,7 +121,7 @@ impl Controller {
             pending_replay_trigger: false,
             rsnx_other_button_used: false,
             #[cfg(feature = "groovebox")]
-            groovebox: GrooveboxController::new(seed),
+            groovebox: GrooveboxController::with_settings(seed, settings),
             #[cfg(feature = "groovebox")]
             groovebox_output: GrooveboxOutput::default(),
             #[cfg(feature = "groovebox")]
@@ -133,6 +148,8 @@ impl Controller {
             .groovebox
             .update(&self.inputs, self.parameters.cv_assignment.selected());
         #[cfg(feature = "groovebox")]
+        let groovebox_settings = self.groovebox.take_settings_update();
+        #[cfg(feature = "groovebox")]
         {
             self.groovebox_output = groovebox;
         }
@@ -153,6 +170,8 @@ impl Controller {
             dsp_attributes,
             #[cfg(feature = "groovebox")]
             groovebox,
+            #[cfg(feature = "groovebox")]
+            groovebox_settings,
         }
     }
 
