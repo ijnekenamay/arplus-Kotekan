@@ -454,10 +454,17 @@ impl Controller {
         let tonic_cv = self.tonic_cv();
         let parameter = &mut self.parameters.scale;
 
+        #[cfg(not(feature = "groovebox"))]
         let group_held = is_button_held(group_button);
+        #[cfg(feature = "groovebox")]
+        let group_held = is_button_held(scale_button);
+        #[cfg(not(feature = "groovebox"))]
         let scale_held = is_button_held(scale_button);
+        #[cfg(feature = "groovebox")]
+        let scale_held = false;
         let group_tapped = was_button_tapped(group_button) && !self.inputs.buttons.rsnx.pressed();
         let scale_tapped = was_button_tapped(scale_button) && !self.inputs.buttons.rsnx.pressed();
+        let (group_tapped, scale_tapped) = scale_navigation_toggles(group_tapped, scale_tapped);
 
         let (note_changed, octave_changed, group_changed, scale_changed, tonic_changed) = parameter
             .reconcile_note_tonic_group_and_scale(
@@ -857,6 +864,17 @@ fn is_button_held(button: &Button) -> bool {
     button.held_for() > HOLD_TO_QUERY
 }
 
+fn scale_navigation_toggles(group_tapped: bool, scale_tapped: bool) -> (bool, bool) {
+    #[cfg(feature = "groovebox")]
+    {
+        (scale_tapped, false)
+    }
+    #[cfg(not(feature = "groovebox"))]
+    {
+        (group_tapped, scale_tapped)
+    }
+}
+
 fn build_arp_config(parameters: &mut Parameters) -> ArpeggiatorConfiguration {
     ArpeggiatorConfiguration {
         root: parameters.scale.selected_note(),
@@ -878,6 +896,12 @@ mod groovebox_output_tests {
         assert!(take_quant_trigger(&mut quant_trigger));
         assert!(!take_quant_trigger(&mut quant_trigger));
         assert!(!quant_trigger);
+    }
+
+    #[test]
+    fn scale_button_cycles_groups_and_group_button_is_independent() {
+        assert_eq!(scale_navigation_toggles(true, false), (false, false));
+        assert_eq!(scale_navigation_toggles(false, true), (true, false));
     }
 }
 
