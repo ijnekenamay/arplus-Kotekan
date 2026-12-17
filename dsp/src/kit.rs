@@ -366,7 +366,10 @@ impl<'a, const MODES: usize> KitEngine<'a, MODES> {
 
         let mid = (left + right) * 0.5;
         let side = (left - right) * self.width;
-        ((mid + side) * MIX_GAIN, (mid - side) * MIX_GAIN)
+        (
+            ((mid + side) * MIX_GAIN).clamp(-1.0, 1.0),
+            ((mid - side) * MIX_GAIN).clamp(-1.0, 1.0),
+        )
     }
 
     fn update_routing(&mut self) {
