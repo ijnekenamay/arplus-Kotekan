@@ -8,8 +8,6 @@ use stm32h7xx_hal::traits::DacOut;
 pub struct ControlOutputInterface {
     pins: Pins,
     dac: C1<DAC, Enabled>,
-    #[cfg(feature = "groovebox")]
-    pwm_phase: u8,
 }
 
 pub struct Config {
@@ -33,8 +31,6 @@ impl ControlOutputInterface {
         Self {
             pins: config.pins,
             dac: config.dac,
-            #[cfg(feature = "groovebox")]
-            pwm_phase: 0,
         }
     }
 
@@ -45,10 +41,7 @@ impl ControlOutputInterface {
 
     #[cfg(feature = "groovebox")]
     pub fn set_groovebox_state(&mut self, state: &ControlOutputState) {
-        let phase = self.pwm_phase;
-        self.pwm_phase = (self.pwm_phase + 1) & 0x0f;
-        let leds = state.led_levels.map(|level| level.min(15) > phase);
-        self.write_leds(leds);
+        self.write_leds(state.leds);
         self.dac.set_value(f32_cv_to_u16(state.cv));
     }
 
