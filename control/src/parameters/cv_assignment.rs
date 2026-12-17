@@ -27,8 +27,17 @@ pub enum CvAssignment {
 
 impl CvAssignmentHandler {
     pub fn new(config: PersistentConfig) -> Self {
+        let selected_value = config.toggle.selected_value;
+        let selected_value = if selected_value <= CvAssignment::LAST_ATTRIBUTE.index() {
+            selected_value
+        } else {
+            CvAssignment::default().index()
+        };
         Self {
-            toggle: Toggle::new(config.toggle, CvAssignment::LAST_ATTRIBUTE as usize + 1),
+            toggle: Toggle::new(
+                TogglePersistentConfig { selected_value },
+                CvAssignment::LAST_ATTRIBUTE.index() + 1,
+            ),
             just_changed: false,
         }
     }
@@ -82,5 +91,38 @@ impl CvAssignment {
         } else {
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invalid_persisted_assignment_defaults_to_tonic() {
+        let handler = CvAssignmentHandler::new(PersistentConfig {
+            toggle: TogglePersistentConfig {
+                selected_value: usize::MAX,
+            },
+        });
+
+        assert_eq!(
+            handler.copy_config().toggle.selected_value,
+            CvAssignment::Tonic.index()
+        );
+    }
+
+    #[test]
+    fn valid_persisted_assignment_is_preserved() {
+        let handler = CvAssignmentHandler::new(PersistentConfig {
+            toggle: TogglePersistentConfig {
+                selected_value: CvAssignment::Width.index(),
+            },
+        });
+
+        assert_eq!(
+            handler.copy_config().toggle.selected_value,
+            CvAssignment::Width.index()
+        );
     }
 }
