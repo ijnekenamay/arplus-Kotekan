@@ -1,0 +1,623 @@
+#![no_main]
+#![no_std]
+
+use arplus_firmware as _; // Global logger and panicking behavior.
+
+#[rtic::app(device = stm32h7xx_hal::pac, peripherals = true, dispatchers = [EXTI0, EXTI1, EXTI2])]
+mod app {
+    use core::mem::MaybeUninit;
+
+    use arplus_firmware::random_generator::RandomGenerator;
+    use fugit::ExtU64;
+    use heapless::spsc::{Consumer, Producer, Queue};
+    use systick_monotonic::Systick;
+
+    use arplus_control::{ControlInputSnapshot, Controller, Save};
+    #[cfg(feature = "groovebox")]
+    use arplus_control::{GrooveboxControlOutput, ScheduledTrigger};
+    #[cfg(feature = "groovebox")]
+    use arplus_dsp::kit::{KitEngine, MacroValues, METAL_KIT};
+    use arplus_dsp::MemoryManager;
+    #[cfg(not(feature = "groovebox"))]
+    use arplus_dsp::{Attributes as DspAttributes, Dsp};
+    use arplus_firmware::audio::{AudioInterface, SAMPLE_RATE};
+    use arplus_firmware::audio_probe::AudioProbeInterface;
+    use arplus_firmware::control_input::ControlInputInterface;
+    use arplus_firmware::control_output::ControlOutputInterface;
+    use arplus_firmware::flash_memory::FlashMemoryInterface;
+    use arplus_firmware::queue_utils;
+    use arplus_firmware::startup_sequence;
+    use arplus_firmware::system::System;
+    use arplus_firmware::version_indicator::VersionIndicator;
+
+    // Blinks on the PCB's LED signalize the current revision.
+    const BLINKS: u8 = 1;
+    #[cfg(feature = "groovebox")]
+    const MAX_PENDING_TRIGGERS: usize = 80;
+
+    #[link_section = ".sram"]
+    static mut MEMORY: [MaybeUninit<u32>; 96 * 1024] =
+        unsafe { MaybeUninit::uninit().assume_init() };
+
+    // 1 kHz granularity for task scheduling.
+    #[monotonic(binds = SysTick, default = true)]
+    type Mono = Systick<1000>;
+
+    #[cfg(feature = "groovebox")]
+    struct GrooveboxAudio {
+        engine: KitEngine<'static, 6>,
+        pending: [ScheduledTrigger; MAX_PENDING_TRIGGERS],
+        pending_len: usize,
+        sample_cursor: u64,
+        last_activity_tick: u64,
+    }
+
+    #[cfg(feature = "groovebox")]
+    struct GrooveboxControlEndpoint {
+        output_producer: Producer<'static, GrooveboxControlOutput, 8>,
+        activity_consumer: Consumer<'static, [u8; 6], 8>,
+    }
+
+    #[cfg(not(feature = "groovebox"))]
+    struct GrooveboxControlEndpoint;
+
+    #[cfg(feature = "groovebox")]
+    struct GrooveboxAudioEndpoint {
+        output_consumer: Consumer<'static, GrooveboxControlOutput, 8>,
+        activity_producer: Producer<'static, [u8; 6], 8>,
+    }
+
+    #[cfg(not(feature = "groovebox"))]
+    struct GrooveboxAudioEndpoint;
+
+    #[cfg(feature = "groovebox")]
+    impl GrooveboxAudio {
+        fn new(engine: KitEngine<'static, 6>) -> Self {
+            Self {
+                engine,
+                pending: [ScheduledTrigger::default(); MAX_PENDING_TRIGGERS],
+                pending_len: 0,
+                sample_cursor: 0,
+                last_activity_tick: 0,
+            }
+        }
+
+        fn enqueue(&mut self, output: GrooveboxControlOutput) {
+            if self.engine.set_macros(output.macros).is_err() {
+                defmt::error!("Failed to update groovebox macros");
+            }
+            if self.engine.set_width(output.width).is_err() {
+                defmt::error!("Failed to update groovebox width");
+            }
+            for trigger in output.triggers.iter().take(output.trigger_count as usize) {
+                if self.pending_len == self.pending.len() {
+                    defmt::error!("Groovebox audio trigger queue overflow");
+                    break;
+                }
+                let mut index = self.pending_len;
+                while index > 0 && self.pending[index - 1].sample > trigger.sample {
+                    self.pending[index] = self.pending[index - 1];
+                    index -= 1;
+                }
+                self.pending[index] = *trigger;
+                self.pending_len += 1;
+            }
+        }
+
+        fn process(
+            &mut self,
+            buffer: &mut [(f32, f32); arplus_firmware::audio::BLOCK_LENGTH],
+            random: &mut RandomGenerator,
+            input_connected: bool,
+        ) {
+            for (offset, sample) in buffer.iter_mut().enumerate() {
+                let current_sample = self.sample_cursor + offset as u64;
+                while self.pending_len > 0 && self.pending[0].sample <= current_sample {
+                    let trigger = self.pending[0];
+                    for index in 1..self.pending_len {
+                        self.pending[index - 1] = self.pending[index];
+                    }
+                    self.pending_len -= 1;
+                    if self.engine.set_macros(trigger.macros).is_err() {
+                        defmt::error!("Failed to apply scheduled groovebox macros");
+                    }
+                    if self.engine.set_width(trigger.width).is_err() {
+                        defmt::error!("Failed to apply scheduled groovebox width");
+                    }
+                    if self
+                        .engine
+                        .trigger_voice_with_velocity(
+                            trigger.voice as usize,
+                            trigger.velocity,
+                            0.1,
+                            random,
+                        )
+                        .is_err()
+                    {
+                        defmt::error!("Failed to trigger scheduled groovebox voice");
+                    }
+                }
+                if input_connected {
+                    self.engine.inject_external_excitation(sample.0);
+                }
+                *sample = self.engine.next_sample();
+            }
+            self.sample_cursor += buffer.len() as u64;
+        }
+
+        fn take_voice_activity(&mut self) -> Option<[u8; 6]> {
+            let control_tick = self.sample_cursor * 1_000 / SAMPLE_RATE as u64;
+            if control_tick == self.last_activity_tick {
+                return None;
+            }
+            self.last_activity_tick = control_tick;
+            Some(
+                self.engine
+                    .voice_activity()
+                    .map(|level| (level * 250.0).clamp(0.0, 15.0) as u8),
+            )
+        }
+    }
+
+    #[cfg(not(feature = "groovebox"))]
+    type AudioDsp = Dsp;
+    #[cfg(feature = "groovebox")]
+    type AudioDsp = Option<GrooveboxAudio>;
+
+    #[shared]
+    struct Shared {
+        save_cache: Option<Save>,
+    }
+
+    #[local]
+    struct Local {
+        audio_interface: AudioInterface,
+        random_generator: RandomGenerator,
+        flash_memory_interface: FlashMemoryInterface,
+        control_input_interface: ControlInputInterface,
+        control_output_interface: ControlOutputInterface,
+        audio_probe_interface: AudioProbeInterface,
+        dsp: AudioDsp,
+        controller: Controller,
+        version_indicator: VersionIndicator,
+        #[cfg(not(feature = "groovebox"))]
+        dsp_attributes_producer: Producer<'static, DspAttributes, 8>,
+        #[cfg(not(feature = "groovebox"))]
+        dsp_attributes_consumer: Consumer<'static, DspAttributes, 8>,
+        groovebox_control_endpoint: GrooveboxControlEndpoint,
+        groovebox_audio_endpoint: GrooveboxAudioEndpoint,
+        control_input_snapshot_producer: Producer<'static, ControlInputSnapshot, 8>,
+        control_input_snapshot_consumer: Consumer<'static, ControlInputSnapshot, 8>,
+        save_producer: Producer<'static, Save, 8>,
+        save_consumer: Consumer<'static, Save, 8>,
+    }
+
+    #[init(
+        local = [
+            #[cfg(not(feature = "groovebox"))]
+            dsp_attributes_queue: Queue<DspAttributes, 8> = Queue::new(),
+            #[cfg(feature = "groovebox")]
+            groovebox_output_queue: Queue<GrooveboxControlOutput, 8> = Queue::new(),
+            #[cfg(feature = "groovebox")]
+            voice_activity_queue: Queue<[u8; 6], 8> = Queue::new(),
+            input_snapshot_queue: Queue<ControlInputSnapshot, 8> = Queue::new(),
+            save_queue: Queue<Save, 8> = Queue::new(),
+        ]
+    )]
+    fn init(mut cx: init::Context) -> (Shared, Local, init::Monotonics) {
+        defmt::info!("Starting the firmware, initializing resources");
+
+        if cfg!(feature = "idle-measuring") || cfg!(feature = "profiling") {
+            cx.core.DCB.enable_trace();
+            cx.core.DWT.enable_cycle_counter();
+        }
+
+        #[cfg(not(feature = "groovebox"))]
+        let (dsp_attributes_producer, dsp_attributes_consumer) =
+            cx.local.dsp_attributes_queue.split();
+        #[cfg(feature = "groovebox")]
+        let (groovebox_output_producer, groovebox_output_consumer) =
+            cx.local.groovebox_output_queue.split();
+        #[cfg(feature = "groovebox")]
+        let (voice_activity_producer, voice_activity_consumer) =
+            cx.local.voice_activity_queue.split();
+        #[cfg(feature = "groovebox")]
+        let groovebox_control_endpoint = GrooveboxControlEndpoint {
+            output_producer: groovebox_output_producer,
+            activity_consumer: voice_activity_consumer,
+        };
+        #[cfg(feature = "groovebox")]
+        let groovebox_audio_endpoint = GrooveboxAudioEndpoint {
+            output_consumer: groovebox_output_consumer,
+            activity_producer: voice_activity_producer,
+        };
+        #[cfg(not(feature = "groovebox"))]
+        let groovebox_control_endpoint = GrooveboxControlEndpoint;
+        #[cfg(not(feature = "groovebox"))]
+        let groovebox_audio_endpoint = GrooveboxAudioEndpoint;
+        let (control_input_snapshot_producer, control_input_snapshot_consumer) =
+            cx.local.input_snapshot_queue.split();
+        let (save_producer, save_consumer) = cx.local.save_queue.split();
+
+        let system = System::init(cx.core, cx.device);
+        let mono = system.mono;
+        let mut random_generator = system.random_generator;
+        let mut audio_interface = system.audio_interface;
+        let mut flash_memory_interface = system.flash_memory_interface;
+        let mut control_input_interface = system.control_input_interface;
+        let control_output_interface = system.control_output_interface;
+        let audio_probe_interface = system.audio_probe_interface;
+
+        startup_sequence::warm_up_control_input(&mut control_input_interface);
+        let save = startup_sequence::retrieve_save(
+            &mut control_input_interface,
+            &mut flash_memory_interface,
+        );
+        let seed = u64::from_be_bytes(unsafe {
+            // PANIC: This may fail in case the HAL fails to generate a random
+            // number. In which case, it is ok to fail early here. So far that
+            // never happened to me.
+            core::mem::transmute::<[[u8; 2]; 4], [u8; 8]>([
+                random_generator.u16().unwrap().to_be_bytes(),
+                random_generator.u16().unwrap().to_be_bytes(),
+                random_generator.u16().unwrap().to_be_bytes(),
+                random_generator.u16().unwrap().to_be_bytes(),
+            ])
+        });
+        defmt::debug!("Using seed={:?}", seed);
+        let controller = Controller::new(seed, save);
+        let mut stack_manager = MemoryManager::from(unsafe { &mut MEMORY[..] });
+        #[cfg(not(feature = "groovebox"))]
+        let dsp = Dsp::new(SAMPLE_RATE as f32, &mut stack_manager);
+        #[cfg(feature = "groovebox")]
+        let dsp = match KitEngine::<6>::new(SAMPLE_RATE as f32, &mut stack_manager, &METAL_KIT) {
+            Ok(mut engine) => {
+                if engine.set_macros(MacroValues::default()).is_err() {
+                    defmt::error!("Failed to initialize groovebox macros");
+                }
+                #[cfg(feature = "profiling")]
+                {
+                    let stress_macros = MacroValues {
+                        tune: 1.0,
+                        material: 1.0,
+                        strike: 1.0,
+                        sympathy_body: 1.0,
+                        decay: 1.0,
+                    };
+                    if engine.set_macros(stress_macros).is_err() {
+                        defmt::error!("Failed to set profiling macros");
+                    }
+                    if engine.trigger_all(10.0, &mut random_generator).is_err() {
+                        defmt::error!("Failed to start profiling stress voices");
+                    }
+                }
+                Some(GrooveboxAudio::new(engine))
+            }
+            Err(_) => {
+                defmt::error!("Failed to initialize groovebox engine");
+                None
+            }
+        };
+        let version_indicator = VersionIndicator::new(BLINKS, system.status_led);
+
+        defmt::info!("Spawning tasks");
+
+        audio_interface.spawn();
+        version_indicator_loop::spawn().unwrap();
+        control_loop::spawn().unwrap();
+        input_collection_loop::spawn().unwrap();
+        save_caching_loop::spawn().unwrap();
+        save_pacing_loop::spawn().unwrap();
+
+        (
+            Shared { save_cache: None },
+            Local {
+                audio_interface,
+                random_generator,
+                flash_memory_interface,
+                control_input_interface,
+                control_output_interface,
+                audio_probe_interface,
+                dsp,
+                controller,
+                version_indicator,
+                #[cfg(not(feature = "groovebox"))]
+                dsp_attributes_producer,
+                #[cfg(not(feature = "groovebox"))]
+                dsp_attributes_consumer,
+                groovebox_control_endpoint,
+                groovebox_audio_endpoint,
+                control_input_snapshot_producer,
+                control_input_snapshot_consumer,
+                save_producer,
+                save_consumer,
+            },
+            init::Monotonics(mono),
+        )
+    }
+
+    #[task(
+        local = [
+            control_input_interface,
+            control_input_snapshot_producer,
+        ],
+        priority = 2,
+    )]
+    fn input_collection_loop(cx: input_collection_loop::Context) {
+        let control_input_interface = cx.local.control_input_interface;
+        let control_input_snapshot_producer = cx.local.control_input_snapshot_producer;
+
+        control_input_interface.sample();
+
+        let _ = control_input_snapshot_producer.enqueue(control_input_interface.snapshot());
+
+        // NOTE: This must be timed at the end. Otherwise, this task may get an interrupt
+        // during sampling, which would then follow by immediate second execution of this
+        // task, not giving enough time for the probe signal to propagate.
+        input_collection_loop::spawn_after(1.millis()).ok().unwrap();
+    }
+
+    #[task(
+        local = [
+            controller,
+            control_output_interface,
+            #[cfg(not(feature = "groovebox"))]
+            dsp_attributes_producer,
+            control_input_snapshot_consumer,
+            save_producer,
+            groovebox_control_endpoint,
+        ],
+        priority = 3,
+    )]
+    fn control_loop(cx: control_loop::Context) {
+        control_loop::spawn_after(1.millis()).ok().unwrap();
+
+        let controller = cx.local.controller;
+        let control_output_interface = cx.local.control_output_interface;
+        #[cfg(not(feature = "groovebox"))]
+        let dsp_attributes_producer = cx.local.dsp_attributes_producer;
+        let control_input_snapshot_consumer = cx.local.control_input_snapshot_consumer;
+        let save_producer = cx.local.save_producer;
+        #[cfg(feature = "groovebox")]
+        let groovebox_control_endpoint = cx.local.groovebox_control_endpoint;
+
+        queue_utils::warn_about_capacity("input_snapshot", control_input_snapshot_consumer);
+
+        #[cfg(feature = "groovebox")]
+        if let Some(activity) =
+            queue_utils::dequeue_last(&mut groovebox_control_endpoint.activity_consumer)
+        {
+            controller.set_voice_activity(activity);
+        }
+        if let Some(snapshot) = queue_utils::dequeue_last(control_input_snapshot_consumer) {
+            let result = controller.apply_input_snapshot(snapshot);
+            if let Some(save) = result.save {
+                let _ = save_producer.enqueue(save);
+            }
+            #[cfg(not(feature = "groovebox"))]
+            let _ = dsp_attributes_producer.enqueue(result.dsp_attributes);
+            #[cfg(feature = "groovebox")]
+            {
+                if result.groovebox.fault {
+                    defmt::error!("Groovebox control reported a fault");
+                }
+                if groovebox_control_endpoint
+                    .output_producer
+                    .enqueue(result.groovebox)
+                    .is_err()
+                {
+                    defmt::error!("Groovebox control queue overflow");
+                }
+            }
+        }
+
+        let desired_output_state = controller.tick();
+        #[cfg(not(feature = "groovebox"))]
+        control_output_interface.set_state(&desired_output_state);
+        #[cfg(feature = "groovebox")]
+        control_output_interface.set_groovebox_state(&desired_output_state);
+    }
+
+    #[task(
+        binds = DMA1_STR1,
+        local = [
+            audio_interface,
+            audio_probe_interface,
+            random_generator,
+            dsp,
+            #[cfg(not(feature = "groovebox"))]
+            dsp_attributes_consumer,
+            groovebox_audio_endpoint,
+        ],
+        priority = 4,
+    )]
+    fn dsp_loop(cx: dsp_loop::Context) {
+        let audio_interface = cx.local.audio_interface;
+        let audio_probe_interface = cx.local.audio_probe_interface;
+        let random_generator = cx.local.random_generator;
+        let dsp = cx.local.dsp;
+        #[cfg(not(feature = "groovebox"))]
+        let dsp_attributes_consumer = cx.local.dsp_attributes_consumer;
+        #[cfg(feature = "groovebox")]
+        let groovebox_audio_endpoint = cx.local.groovebox_audio_endpoint;
+
+        #[cfg(not(feature = "groovebox"))]
+        queue_utils::warn_about_capacity("dsp_attributes", dsp_attributes_consumer);
+
+        // XXX: Selection happens already here to put as much distance between
+        // the setting and reading in the next DSP cycle.
+        audio_probe_interface.broadcaster.tick();
+
+        #[cfg(not(feature = "groovebox"))]
+        if let Some(attributes) = queue_utils::dequeue_last(dsp_attributes_consumer) {
+            dsp.set_attributes(attributes, random_generator);
+        }
+        #[cfg(feature = "groovebox")]
+        while let Some(output) = groovebox_audio_endpoint.output_consumer.dequeue() {
+            if let Some(audio) = dsp.as_mut() {
+                audio.enqueue(output);
+            }
+        }
+
+        #[cfg(feature = "profiling")]
+        let profiling_start = arplus_firmware::profiling::cycle_count();
+        audio_interface.update_buffer(|buffer| {
+            audio_probe_interface.detector.write_from_left(buffer);
+            #[cfg(not(feature = "groovebox"))]
+            let input_connected = !audio_probe_interface.detector.detected();
+            #[cfg(not(feature = "groovebox"))]
+            dsp.process(buffer, input_connected, random_generator);
+            #[cfg(feature = "groovebox")]
+            let input_connected = !audio_probe_interface.detector.detected();
+            #[cfg(feature = "groovebox")]
+            if let Some(audio) = dsp.as_mut() {
+                audio.process(buffer, random_generator, input_connected);
+            } else {
+                for sample in buffer.iter_mut() {
+                    *sample = (0.0, 0.0);
+                }
+            }
+        });
+        #[cfg(feature = "groovebox")]
+        if let Some(audio) = dsp.as_mut() {
+            if let Some(activity) = audio.take_voice_activity() {
+                if groovebox_audio_endpoint
+                    .activity_producer
+                    .enqueue(activity)
+                    .is_err()
+                {
+                    defmt::error!("Voice activity queue overflow");
+                }
+            }
+        }
+        #[cfg(feature = "profiling")]
+        arplus_firmware::profiling::record(profiling_start);
+    }
+
+    #[task(
+        local = [
+            save_consumer,
+        ],
+        shared = [
+            save_cache,
+        ],
+        priority = 3,
+    )]
+    fn save_caching_loop(cx: save_caching_loop::Context) {
+        save_caching_loop::spawn_after(1.millis()).ok().unwrap();
+
+        let save_consumer = cx.local.save_consumer;
+        let mut save_cache = cx.shared.save_cache;
+
+        queue_utils::warn_about_capacity("save_consumer", save_consumer);
+
+        if let Some(save) = queue_utils::dequeue_last(save_consumer) {
+            save_cache.lock(|save_cache| {
+                *save_cache = Some(save);
+            });
+        }
+    }
+
+    #[task(
+        shared = [
+            save_cache,
+        ],
+        priority = 3,
+    )]
+    fn save_pacing_loop(mut cx: save_pacing_loop::Context) {
+        save_pacing_loop::spawn_after(10.secs()).ok().unwrap();
+
+        cx.shared.save_cache.lock(|save_cache| {
+            if let Some(save) = save_cache.take() {
+                // NOTE: Lazy evalutation to avoid expensive logging
+                #[allow(clippy::unnecessary_lazy_evaluations)]
+                save_coroutine::spawn(save)
+                    .unwrap_or_else(|_| defmt::warn!("Failed issuing store request"));
+            }
+        });
+    }
+
+    #[task(
+        local = [
+            flash_memory_interface
+        ]
+    )]
+    fn save_coroutine(cx: save_coroutine::Context, save: Save) {
+        let flash_memory_interface = cx.local.flash_memory_interface;
+        flash_memory_interface.save(save);
+    }
+
+    #[task(
+        local = [
+            version_indicator
+        ]
+    )]
+    fn version_indicator_loop(cx: version_indicator_loop::Context) {
+        let version_indicator = cx.local.version_indicator;
+        let required_sleep = version_indicator.cycle();
+        version_indicator_loop::spawn_after(required_sleep).unwrap();
+    }
+
+    #[idle(local = [idling: u32 = 0, start: u32 = 0])]
+    fn idle(cx: idle::Context) -> ! {
+        if cfg!(feature = "idle-measuring") {
+            use core::sync::atomic::{self, Ordering};
+            use daisy::pac::DWT;
+
+            const USECOND: u32 = 480;
+            const TIME_LIMIT: u32 = USECOND * 10_000; // 0.01 second
+
+            defmt::info!("Idle measuring is enabled");
+
+            let idling: &'static mut u32 = cx.local.idling;
+            let start: &'static mut u32 = cx.local.start;
+
+            atomic::compiler_fence(Ordering::Acquire);
+            *start = DWT::cycle_count();
+
+            loop {
+                cortex_m::interrupt::free(|_cs| {
+                    cortex_m::asm::delay(USECOND);
+                    *idling += USECOND;
+                });
+
+                if *idling >= TIME_LIMIT {
+                    let now = DWT::cycle_count();
+                    atomic::compiler_fence(Ordering::Release);
+
+                    let elapsed = calculate_elapsed_dwt_ticks(now, start);
+
+                    #[allow(clippy::cast_precision_loss)]
+                    let idling_relative = *idling as f32 / elapsed as f32;
+                    log_idle_time(idling_relative);
+
+                    atomic::compiler_fence(Ordering::Acquire);
+                    *start = DWT::cycle_count();
+                    *idling = 0;
+                }
+            }
+        } else {
+            loop {
+                cortex_m::asm::nop();
+            }
+        }
+    }
+
+    fn calculate_elapsed_dwt_ticks(now: u32, start: &mut u32) -> u32 {
+        if now >= *start {
+            now - *start
+        } else {
+            now + (u32::MAX - *start)
+        }
+    }
+
+    fn log_idle_time(idling_relative: f32) {
+        const IDLE_LIMIT: f32 = 0.1;
+        let idling_percent = idling_relative * 100.0;
+        if idling_relative < IDLE_LIMIT {
+            defmt::warn!("Idle time={}% is below the limit", idling_percent);
+        } else {
+            defmt::debug!("Idle time={}%", idling_percent);
+        }
+    }
+}

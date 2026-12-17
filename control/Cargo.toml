@@ -1,0 +1,21 @@
+[package]
+name = "arplus-control"
+version = "1.0.1" # hack/release.sh
+edition = "2021"
+authors = ["Petr Horáček <petr@zlosynth.com>"]
+license = "GPL-3.0-or-later"
+publish = false
+
+[features]
+groovebox = []
+
+[dependencies]
+crc = "2"
+arplus-dsp = { path = "../dsp" }
+defmt = "0.3"
+heapless = { version = "0.8", features = [ "defmt-03" ] }
+fastrand = { version = "2.0", default-features = false }
+libm = "0.2"
+
+[dev-dependencies]
+approx = "0.4"

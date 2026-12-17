@@ -1,0 +1,9 @@
+*.pdf
+*.pdf_tex
+*.log
+*.aux
+*.out
+.auctex-auto
+pdf
+pdf-images
+clean
