@@ -17,9 +17,10 @@ mod app {
     use arplus_control::{GrooveboxControlOutput, ScheduledTrigger};
     #[cfg(feature = "groovebox")]
     use arplus_dsp::kit::{KitEngine, MacroValues, METAL_KIT};
-    use arplus_dsp::MemoryManager;
+    use arplus_dsp::Attributes as DspAttributes;
     #[cfg(not(feature = "groovebox"))]
-    use arplus_dsp::{Attributes as DspAttributes, Dsp};
+    use arplus_dsp::Dsp;
+    use arplus_dsp::MemoryManager;
     use arplus_firmware::audio::{AudioInterface, SAMPLE_RATE};
     use arplus_firmware::audio_probe::AudioProbeInterface;
     use arplus_firmware::control_input::ControlInputInterface;
@@ -180,9 +181,7 @@ mod app {
         dsp: AudioDsp,
         controller: Controller,
         version_indicator: VersionIndicator,
-        #[cfg(not(feature = "groovebox"))]
         dsp_attributes_producer: Producer<'static, DspAttributes, 8>,
-        #[cfg(not(feature = "groovebox"))]
         dsp_attributes_consumer: Consumer<'static, DspAttributes, 8>,
         groovebox_control_endpoint: GrooveboxControlEndpoint,
         groovebox_audio_endpoint: GrooveboxAudioEndpoint,
@@ -194,7 +193,6 @@ mod app {
 
     #[init(
         local = [
-            #[cfg(not(feature = "groovebox"))]
             dsp_attributes_queue: Queue<DspAttributes, 8> = Queue::new(),
             #[cfg(feature = "groovebox")]
             groovebox_output_queue: Queue<GrooveboxControlOutput, 8> = Queue::new(),
@@ -212,7 +210,6 @@ mod app {
             cx.core.DWT.enable_cycle_counter();
         }
 
-        #[cfg(not(feature = "groovebox"))]
         let (dsp_attributes_producer, dsp_attributes_consumer) =
             cx.local.dsp_attributes_queue.split();
         #[cfg(feature = "groovebox")]
@@ -321,9 +318,7 @@ mod app {
                 dsp,
                 controller,
                 version_indicator,
-                #[cfg(not(feature = "groovebox"))]
                 dsp_attributes_producer,
-                #[cfg(not(feature = "groovebox"))]
                 dsp_attributes_consumer,
                 groovebox_control_endpoint,
                 groovebox_audio_endpoint,
@@ -361,7 +356,6 @@ mod app {
         local = [
             controller,
             control_output_interface,
-            #[cfg(not(feature = "groovebox"))]
             dsp_attributes_producer,
             control_input_snapshot_consumer,
             save_producer,
@@ -374,8 +368,7 @@ mod app {
 
         let controller = cx.local.controller;
         let control_output_interface = cx.local.control_output_interface;
-        #[cfg(not(feature = "groovebox"))]
-        let dsp_attributes_producer = cx.local.dsp_attributes_producer;
+        let _dsp_attributes_producer = cx.local.dsp_attributes_producer;
         let control_input_snapshot_consumer = cx.local.control_input_snapshot_consumer;
         let save_producer = cx.local.save_producer;
         #[cfg(feature = "groovebox")]
@@ -395,7 +388,7 @@ mod app {
                 let _ = save_producer.enqueue(save);
             }
             #[cfg(not(feature = "groovebox"))]
-            let _ = dsp_attributes_producer.enqueue(result.dsp_attributes);
+            let _ = _dsp_attributes_producer.enqueue(result.dsp_attributes);
             #[cfg(feature = "groovebox")]
             {
                 if result.groovebox.fault {
@@ -425,7 +418,6 @@ mod app {
             audio_probe_interface,
             random_generator,
             dsp,
-            #[cfg(not(feature = "groovebox"))]
             dsp_attributes_consumer,
             groovebox_audio_endpoint,
         ],
@@ -436,12 +428,10 @@ mod app {
         let audio_probe_interface = cx.local.audio_probe_interface;
         let random_generator = cx.local.random_generator;
         let dsp = cx.local.dsp;
-        #[cfg(not(feature = "groovebox"))]
         let dsp_attributes_consumer = cx.local.dsp_attributes_consumer;
         #[cfg(feature = "groovebox")]
         let groovebox_audio_endpoint = cx.local.groovebox_audio_endpoint;
 
-        #[cfg(not(feature = "groovebox"))]
         queue_utils::warn_about_capacity("dsp_attributes", dsp_attributes_consumer);
 
         // XXX: Selection happens already here to put as much distance between
@@ -452,6 +442,8 @@ mod app {
         if let Some(attributes) = queue_utils::dequeue_last(dsp_attributes_consumer) {
             dsp.set_attributes(attributes, random_generator);
         }
+        #[cfg(feature = "groovebox")]
+        let _ = queue_utils::dequeue_last(dsp_attributes_consumer);
         #[cfg(feature = "groovebox")]
         while let Some(output) = groovebox_audio_endpoint.output_consumer.dequeue() {
             if let Some(audio) = dsp.as_mut() {
