@@ -320,19 +320,29 @@ impl<'a, const MODES: usize> KitEngine<'a, MODES> {
         random: &mut impl Random,
     ) -> Result<(), Error> {
         let personality = *self.kit.voices.get(index).ok_or(Error::InvalidVoiceIndex)?;
-        let (mut parameters, tune_semitones) = self.macros.resolve(personality);
-        parameters.strike *= velocity as f32 / u8::MAX as f32;
+        if velocity == 0 {
+            // A zero-velocity hit is silent: no strike, and any ring from
+            // a previous hit is left alone (it is not a mute).
+            return Ok(());
+        }
+        let (parameters, tune_semitones) = self.macros.resolve(personality);
+        // Velocity is amplitude, with a 1.5-power curve for dynamics:
+        // sequencer ghosts (~104) sit about 11 dB under accents (~240),
+        // where the previous strike scaling gave only ~4 dB.
+        let normalized = velocity as f32 / u8::MAX as f32;
+        let amplitude_scale = normalized * libm::sqrtf(normalized);
         let voice = &mut self.voices[index];
         voice.set_pair_side(match personality.role {
             Role::KotekanUpper => PairSide::Upper,
             Role::KotekanLower => PairSide::Lower,
             _ => PairSide::Upper,
         });
-        voice.trigger_with_offsets(
+        voice.trigger_with_amplitude(
             parameters,
             gate_seconds,
             tune_semitones,
             personality.mode_ratio_offset,
+            amplitude_scale,
             random,
         )?;
         Ok(())
@@ -761,6 +771,61 @@ mod tests {
             assert!(
                 *activity < peak_activity[0] * 0.25,
                 "voice {voice} sympathy too loud: {peak_activity:?}"
+            );
+        }
+    }
+    #[test]
+    fn velocity_is_amplitude_and_zero_is_silent() {
+        // Batch 4 (review D-3): velocity used to scale strike, so
+        // velocity 0 still sounded at ~1/3 amplitude and the whole
+        // dynamics range was ~10 dB. Now velocity 0 does not strike,
+        // and amplitude follows a 1.5-power curve.
+        let render_velocity = |velocity: u8| {
+            let mut memory = memory();
+            let mut engine = KitEngine::<6>::new(48_000.0, &mut memory, &METAL_KIT).unwrap();
+            let mut random = TestRandom::new(7);
+            engine
+                .trigger_voice_with_velocity(2, velocity, 2.0, &mut random)
+                .unwrap();
+            let mut output = std::vec![0.0; 24_000];
+            for sample in output.iter_mut() {
+                *sample = engine.next_sample().0;
+            }
+            output
+        };
+        let silent = render_velocity(0);
+        assert!(
+            silent.iter().all(|sample| *sample == 0.0),
+            "velocity 0 must be exactly silent"
+        );
+
+        let rms = |samples: &[f32]| {
+            libm::sqrtf(samples.iter().map(|s| s * s).sum::<f32>() / samples.len() as f32)
+        };
+        let full = render_velocity(255);
+        let ghost = render_velocity(104);
+        let accent = render_velocity(240);
+        let quiet = render_velocity(32);
+        // Ghost vs accent: (104/240)^1.5 = 0.285, about -11 dB.
+        let ghost_ratio = rms(&ghost) / rms(&accent);
+        assert!(
+            (0.22..=0.36).contains(&ghost_ratio),
+            "ghost/accent RMS ratio={ghost_ratio}"
+        );
+        assert!(
+            rms(&quiet) / rms(&full) < 0.1,
+            "velocity 32 RMS ratio={}",
+            rms(&quiet) / rms(&full)
+        );
+        // Same seed: velocity scales amplitude without changing timbre,
+        // so the waveform is an exact scalar multiple.
+        let half = render_velocity(128);
+        let expected = (128.0f32 / 255.0) * libm::sqrtf(128.0 / 255.0);
+        for (scaled, reference) in half.iter().zip(full.iter()) {
+            assert!(
+                (scaled - reference * expected).abs() < 1e-6,
+                "velocity changed the waveform shape: {scaled} vs {}",
+                reference * expected
             );
         }
     }

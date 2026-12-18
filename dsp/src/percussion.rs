@@ -327,6 +327,25 @@ impl<const MODES: usize> Percussion<MODES> {
         mode_ratio_offset: f32,
         random: &mut impl Random,
     ) -> Result<(), Error> {
+        self.trigger_with_amplitude(
+            parameters,
+            gate_seconds,
+            tune_semitones,
+            mode_ratio_offset,
+            1.0,
+            random,
+        )
+    }
+
+    pub(crate) fn trigger_with_amplitude(
+        &mut self,
+        parameters: Parameters,
+        gate_seconds: f32,
+        tune_semitones: f32,
+        mode_ratio_offset: f32,
+        amplitude_scale: f32,
+        random: &mut impl Random,
+    ) -> Result<(), Error> {
         if !parameters.is_valid() {
             return Err(Error::InvalidParameters);
         }
@@ -339,13 +358,20 @@ impl<const MODES: usize> Percussion<MODES> {
         if !gate_seconds.is_finite() || gate_seconds < 0.0 {
             return Err(Error::InvalidGateLength);
         }
+        if !amplitude_scale.is_finite() || !(0.0..=1.0).contains(&amplitude_scale) {
+            return Err(Error::InvalidParameters);
+        }
 
         let position_jitter = bounded_normal(random)? * 0.003;
         let pitch_jitter = bounded_normal(random)? * 0.2;
         let strength_jitter = bounded_normal(random)? * 0.01;
 
         let burst_length = 2 + libm::roundf((1.0 - parameters.strike) * 14.0) as usize;
-        let amplitude = (0.055 + parameters.strike * 0.12) * (1.0 + strength_jitter);
+        // Strike sets exciter hardness (burst length/color, some level);
+        // velocity is a separate amplitude scale, so velocity 0 is silent
+        // instead of the previous ~1/3-amplitude floor (review D-3).
+        let amplitude =
+            (0.055 + parameters.strike * 0.12) * (1.0 + strength_jitter) * amplitude_scale;
         let mut burst = [0.0; MAX_BURST];
         let mut previous_noise = 0.0;
         for (index, sample) in burst.iter_mut().take(burst_length).enumerate() {
