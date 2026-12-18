@@ -62,6 +62,23 @@ check-groovebox-size: build-groovebox
 		$$1 == ".vector_table" || $$1 == ".text" || $$1 == ".rodata" || $$1 == ".data" { total += $$2; printf "%s %d\n", $$1, $$2 } \
 		END { printf "groovebox load size: %d bytes (limit %d, headroom %d)\n", total, limit, limit - total; if (total > limit) exit 1 }'
 
+# Stack-frame gate: measured init/task frames from disassembly must
+# fit the flip-link stack with margin (2026-12-18 boot failure: an
+# 82,880 B init frame against a 47,728 B stack). See
+# hack/check_stack_frames.py.
+.PHONY: check-groovebox-stack
+check-groovebox-stack: build-groovebox
+	python3 ../hack/check_stack_frames.py $(GROOVEBOX_ELF)
+
+.PHONY: check-legacy-stack
+check-legacy-stack: build
+	python3 ../hack/check_stack_frames.py target/thumbv7em-none-eabihf/release/main
+
+# Minimal USER-LED blink diagnostic image (no audio/QSPI/RTIC).
+.PHONY: build-diag-blink
+build-diag-blink:
+	$(CARGO) build --release --bin diag-blink
+
 # Groovebox firmware (Kotekan). The plain flash/flash-dfu/bloat targets
 # above build the LEGACY arplus firmware; use these for the groovebox.
 # Same commands as the legacy ones plus the groovebox feature.

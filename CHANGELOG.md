@@ -7,12 +7,28 @@ backwards compatibility.
 ## Unreleased
 
 * Kotekan: fix first-hardware-boot failure (no LED/sound/clock).
-  Unchanged kit/tuning/macro republication at 1 kHz no longer
-  re-runs routing in the audio interrupt; the harmonic coupling
-  matrix recomputes only when voice pitches move and uses a
-  precomputed ratio table; per-sample constant expf/sinf paths
-  in the voice render are precomputed/short-circuited. Prebuilt
-  bin rebuilt (119,544 bytes).
+  Root cause was stack overflow in RTIC init: the init frame was
+  82,880 bytes against a 47,728-byte flip-link stack, so the first
+  push faulted below DTCM and the board lockuped silently before
+  any LED pin was configured. Large objects (Controller,
+  GrooveboxAudio/KitEngine) and all SPSC queues now live in AXI
+  SRAM statics constructed in place field-by-field
+  (`init_in_place`); trigger kit/tuning/macro snapshots are stored
+  once per output tick instead of per trigger
+  (`ScheduledTrigger` ~120 -> 32 bytes, `GrooveboxOutput`
+  ~4.9 KB -> ~1.6 KB, compile-time size asserts). Measured after
+  the fix (hack/check_stack_frames.py, gated in CI via
+  `make check-groovebox-stack`): stack 128,016 bytes, init path
+  11,880, worst task nesting 15,616. USER LED now lights in
+  `pre_init` via raw GPIO; panic/HardFault blink it (2/3 flashes)
+  instead of halting silently. Prebuilt `kotekan-groovebox.bin`
+  rebuilt groovebox-only (104,960 bytes; idle-measuring is a
+  separate build, see README), plus diagnostic images
+  `kotekan-diag-blink.bin` and `kotekan-diag-legacy.bin` at the
+  repository root. The earlier same-day routing-republication fix
+  (unchanged kit/tuning/macro republication no longer re-runs
+  routing in the audio interrupt; coupling matrix recomputes only
+  when voice pitches move) is kept.
 
 * Kotekan: prebuilt Daisy Patch SM image `kotekan-groovebox.bin`
   committed at the repository root (118,656 bytes, features

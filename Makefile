@@ -72,6 +72,10 @@ build-firmware:
 check-groovebox-size:
 	make -C firmware check-groovebox-size
 
+.PHONY: check-groovebox-stack
+check-groovebox-stack:
+	make -C firmware check-groovebox-stack
+
 # Groovebox firmware (Kotekan). Plain flash/flash-dfu above write the
 # LEGACY arplus firmware; these write the groovebox firmware.
 .PHONY: build-groovebox

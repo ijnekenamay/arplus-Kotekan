@@ -38,7 +38,6 @@ dependencies = [
  "heapless 0.7.17",
  "libm",
  "nb 1.1.0",
- "panic-probe",
  "stm32h7xx-hal",
  "systick-monotonic",
 ]

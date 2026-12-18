@@ -22,7 +22,20 @@ make check-groovebox-size  # build + enforce the 120 KiB flash load gate
 make flash-groovebox       # build and flash via ST-Link/probe-rs
 make flash-dfu-groovebox   # build and flash via DFU (USB)
 make bloat-groovebox       # section/symbol size breakdown, groovebox build
+make check-groovebox-stack # stack-frame gate from ELF disassembly
 ```
+
+`make check-groovebox-stack` runs `hack/check_stack_frames.py` on
+the groovebox ELF: it reads the initial SP (the flip-link stack
+size) and measured function frames from disassembly, and fails if
+the init path or worst task nesting exceeds 75% of the stack. This
+gate exists because the first groovebox image lockuped silently on
+hardware: its RTIC init frame (82,880 B) exceeded the whole stack
+(47,728 B). Keep large state in the AXI SRAM statics in
+`firmware/src/main.rs`, constructed via the `init_in_place`
+helpers, and re-run the gate after touching init/task data. The
+minimal USER-LED blink diagnostic builds with
+`make -C firmware build-diag-blink` (bin target `diag-blink`).
 
 The groovebox image must stay within the 120 KiB (122,880-byte) flash load
 gate: `.vector_table + .text + .rodata + .data`, checked by

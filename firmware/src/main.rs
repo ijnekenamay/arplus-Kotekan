@@ -4,6 +4,18 @@
 
 use arplus_firmware as _; // Global logger and panicking behavior.
 
+/// USER LED on before anything else, via raw GPIO (RTIC 1.x has no
+/// `#[pre_init]`, so this is cortex-m-rt's, which runs before RAM
+/// initialization; the raw register writes touch no statics). If the
+/// board shows no LED at all after flashing, execution never reached
+/// firmware (power/flashing); if it lights and stays lit, init died
+/// before the version blink took over. Legacy firmware gets the
+/// same brief boot LED, then its normal blink pattern.
+#[cortex_m_rt::pre_init]
+unsafe fn pre_init() {
+    arplus_firmware::boot_led::user_led_on();
+}
+
 #[rtic::app(device = stm32h7xx_hal::pac, peripherals = true, dispatchers = [EXTI0, EXTI1, EXTI2])]
 mod app {
     use core::mem::MaybeUninit;
@@ -13,9 +25,9 @@ mod app {
     use heapless::spsc::{Consumer, Producer, Queue};
     use systick_monotonic::Systick;
 
-    use arplus_control::{ControlInputSnapshot, Controller, Save};
+    use arplus_control::{ControlInputSnapshot, Controller, GrooveboxSettings, Save};
     #[cfg(feature = "groovebox")]
-    use arplus_control::{GrooveboxControlOutput, GrooveboxSettings, ScheduledTrigger};
+    use arplus_control::{GrooveboxControlOutput, ScheduledTrigger, TriggerSnapshot};
     #[cfg(feature = "groovebox")]
     use arplus_dsp::kit::{KitEngine, MacroValues, METAL_KIT};
     use arplus_dsp::Attributes as DspAttributes;
@@ -61,14 +73,69 @@ mod app {
     static mut MEMORY: [MaybeUninit<u32>; 96 * 1024] =
         unsafe { MaybeUninit::uninit().assume_init() };
 
+    // Large objects live in AXI SRAM statics, constructed in place
+    // during init, and are handed to RTIC tasks as `&'static mut`.
+    // They must not travel by value through the init frame or sit in
+    // DTCM .bss: flip-link puts the stack below .data/.bss/.uninit
+    // in the 128 KiB DTCM, so every DTCM byte shrinks the stack, and
+    // the 2026-12-18 groovebox image had an 82,880 B init frame
+    // against a 47,728 B stack (silent lockup before the first LED
+    // write). Measured frames are gated by hack/check_stack_frames.py
+    // (`make check-groovebox-stack`); keep new large state here.
+    #[link_section = ".sram"]
+    static mut CONTROLLER: MaybeUninit<Controller> = MaybeUninit::uninit();
+    #[link_section = ".sram"]
+    static mut DSP: MaybeUninit<AudioDsp> = MaybeUninit::uninit();
+    #[link_section = ".sram"]
+    static mut DSP_ATTRIBUTES_QUEUE: MaybeUninit<Queue<DspAttributes, 8>> = MaybeUninit::uninit();
+    #[cfg(feature = "groovebox")]
+    #[link_section = ".sram"]
+    static mut GROOVEBOX_OUTPUT_QUEUE: MaybeUninit<Queue<GrooveboxControlOutput, 8>> =
+        MaybeUninit::uninit();
+    #[cfg(feature = "groovebox")]
+    #[link_section = ".sram"]
+    static mut VOICE_ACTIVITY_QUEUE: MaybeUninit<Queue<[u8; 6], 8>> = MaybeUninit::uninit();
+    #[link_section = ".sram"]
+    static mut INPUT_SNAPSHOT_QUEUE: MaybeUninit<Queue<ControlInputSnapshot, 8>> =
+        MaybeUninit::uninit();
+    #[link_section = ".sram"]
+    static mut SAVE_QUEUE: MaybeUninit<Queue<Save, 8>> = MaybeUninit::uninit();
+    #[cfg(feature = "groovebox")]
+    #[link_section = ".sram"]
+    static mut SETTINGS_QUEUE: MaybeUninit<Queue<GrooveboxSettings, 8>> = MaybeUninit::uninit();
+
+    /// Initialize an SRAM static in place and return it as
+    /// `&'static mut`. A macro, not a function: passing the value
+    /// by value to a helper (even `#[inline(always)]`) materialized
+    /// every large object in the init frame first (72,664 B frame
+    /// measured 2026-12-18); expanding `MaybeUninit::write` at the
+    /// call site lets construction land directly in the static.
+    /// Called exactly once per static, from init, interrupts masked.
+    macro_rules! init_static {
+        ($slot:expr, $value:expr $(,)?) => {
+            unsafe { (*$slot).write($value) }
+        };
+    }
+
     // 1 kHz granularity for task scheduling.
     #[monotonic(binds = SysTick, default = true)]
     type Mono = Systick<1000>;
 
+    /// A scheduled trigger plus the emission snapshot it referenced
+    /// in its output tick, resolved at enqueue time so pending
+    /// triggers keep their kit/tuning/macros across a culture switch
+    /// (spec 4.4.5 ring-out).
+    #[cfg(feature = "groovebox")]
+    #[derive(Clone, Copy, Default)]
+    struct PendingTrigger {
+        trigger: ScheduledTrigger,
+        snapshot: TriggerSnapshot,
+    }
+
     #[cfg(feature = "groovebox")]
     struct GrooveboxAudio {
         engine: KitEngine<'static, 6>,
-        pending: [ScheduledTrigger; MAX_PENDING_TRIGGERS],
+        pending: [PendingTrigger; MAX_PENDING_TRIGGERS],
         pending_len: usize,
         sample_cursor: u64,
         last_activity_tick: u64,
@@ -94,17 +161,7 @@ mod app {
 
     #[cfg(feature = "groovebox")]
     impl GrooveboxAudio {
-        fn new(engine: KitEngine<'static, 6>) -> Self {
-            Self {
-                engine,
-                pending: [ScheduledTrigger::default(); MAX_PENDING_TRIGGERS],
-                pending_len: 0,
-                sample_cursor: 0,
-                last_activity_tick: 0,
-            }
-        }
-
-        fn enqueue(&mut self, output: GrooveboxControlOutput) {
+        fn enqueue(&mut self, output: &GrooveboxControlOutput) {
             // Culture/scale selection (spec 4.4.5): idle voices adopt
             // the new kit/tuning at once; ringing voices ring out
             // with their struck personality inside the engine, and
@@ -126,12 +183,22 @@ mod app {
                     defmt::error!("Groovebox audio trigger queue overflow");
                     break;
                 }
+                let snapshot = output
+                    .snapshots
+                    .get(trigger.snapshot as usize)
+                    .copied()
+                    .unwrap_or_default();
                 let mut index = self.pending_len;
-                while index > 0 && self.pending[index - 1].sample > trigger.sample {
-                    self.pending[index] = self.pending[index - 1];
+                while index > 0 && self.pending[index - 1].trigger.sample > trigger.sample {
                     index -= 1;
                 }
-                self.pending[index] = *trigger;
+                // Block-shift the tail instead of copying element by
+                // element in the audio interrupt.
+                self.pending.copy_within(index..self.pending_len, index + 1);
+                self.pending[index] = PendingTrigger {
+                    trigger: *trigger,
+                    snapshot,
+                };
                 self.pending_len += 1;
             }
         }
@@ -144,26 +211,26 @@ mod app {
         ) {
             for (offset, sample) in buffer.iter_mut().enumerate() {
                 let current_sample = self.sample_cursor + offset as u64;
-                while self.pending_len > 0 && self.pending[0].sample <= current_sample {
-                    let trigger = self.pending[0];
-                    for index in 1..self.pending_len {
-                        self.pending[index - 1] = self.pending[index];
-                    }
+                while self.pending_len > 0 && self.pending[0].trigger.sample <= current_sample {
+                    let pending = self.pending[0];
+                    let trigger = pending.trigger;
+                    let snapshot = pending.snapshot;
+                    self.pending.copy_within(1..self.pending_len, 0);
                     self.pending_len -= 1;
                     // Apply the trigger's kit/tuning snapshot at its
                     // audible time, so a bar-head culture switch
                     // lands exactly on the bar head even though
                     // control emitted it a grid delay earlier.
-                    if self.engine.set_kit(trigger.kit).is_err() {
+                    if self.engine.set_kit(snapshot.kit).is_err() {
                         defmt::error!("Failed to apply scheduled groovebox kit");
                     }
-                    if self.engine.set_tuning(trigger.tuning).is_err() {
+                    if self.engine.set_tuning(snapshot.tuning).is_err() {
                         defmt::error!("Failed to apply scheduled groovebox tuning");
                     }
-                    if self.engine.set_macros(trigger.macros).is_err() {
+                    if self.engine.set_macros(snapshot.macros).is_err() {
                         defmt::error!("Failed to apply scheduled groovebox macros");
                     }
-                    if self.engine.set_width(trigger.width).is_err() {
+                    if self.engine.set_width(snapshot.width).is_err() {
                         defmt::error!("Failed to apply scheduled groovebox width");
                     }
                     if self
@@ -205,7 +272,13 @@ mod app {
     #[cfg(not(feature = "groovebox"))]
     type AudioDsp = Dsp;
     #[cfg(feature = "groovebox")]
-    type AudioDsp = Option<GrooveboxAudio>;
+    type AudioDsp = GrooveboxAudio;
+    /// What RTIC locals hold: a reference into the SRAM static
+    /// (`None` only if groovebox engine construction failed).
+    #[cfg(not(feature = "groovebox"))]
+    type DspLocal = &'static mut AudioDsp;
+    #[cfg(feature = "groovebox")]
+    type DspLocal = Option<&'static mut AudioDsp>;
     #[cfg(feature = "groovebox")]
     type SettingsProducer = Producer<'static, GrooveboxSettings, 8>;
     #[cfg(not(feature = "groovebox"))]
@@ -235,6 +308,122 @@ mod app {
         }
     }
 
+    // In-place initializers for the SRAM statics. Each is
+    // `#[inline(never)]` on purpose: at opt-level "z" the compiler
+    // gives every by-value temporary its own non-overlapping frame
+    // slot, so constructing all large objects inside RTIC init
+    // summed their sizes into one giant frame (72,664 B measured
+    // 2026-12-18 even with the objects themselves in SRAM).
+    // Sequential helper calls reuse the same stack region, so the
+    // init path depth is the largest single helper frame, not the
+    // sum. The stack gate measures the result; keep new large
+    // construction behind helpers like these.
+
+    #[inline(never)]
+    fn init_queue<T, const N: usize>(
+        slot: *mut MaybeUninit<Queue<T, N>>,
+    ) -> (Producer<'static, T, N>, Consumer<'static, T, N>) {
+        init_static!(slot, Queue::new()).split()
+    }
+
+    #[cfg(feature = "groovebox")]
+    #[inline(never)]
+    fn init_controller(
+        seed: u64,
+        save: Save,
+        settings: GrooveboxSettings,
+    ) -> &'static mut Controller {
+        // SAFETY: CONTROLLER is written once, here, during init.
+        unsafe {
+            Controller::init_in_place(
+                &mut *core::ptr::addr_of_mut!(CONTROLLER),
+                seed,
+                save,
+                settings,
+            )
+        }
+    }
+
+    #[cfg(not(feature = "groovebox"))]
+    #[inline(never)]
+    fn init_controller(seed: u64, save: Save) -> &'static mut Controller {
+        // SAFETY: CONTROLLER is written once, here, during init.
+        unsafe {
+            Controller::init_in_place(
+                &mut *core::ptr::addr_of_mut!(CONTROLLER),
+                seed,
+                save,
+                GrooveboxSettings::default(),
+            )
+        }
+    }
+
+    #[cfg(not(feature = "groovebox"))]
+    #[inline(never)]
+    fn init_dsp(memory: &mut MemoryManager) -> DspLocal {
+        init_static!(
+            core::ptr::addr_of_mut!(DSP),
+            Dsp::new(SAMPLE_RATE as f32, memory),
+        )
+    }
+
+    #[cfg(feature = "groovebox")]
+    #[inline(never)]
+    fn init_dsp(memory: &mut MemoryManager, random_generator: &mut RandomGenerator) -> DspLocal {
+        // Field-by-field into the static: only the KitEngine
+        // construction temporary touches this frame.
+        let slot = core::ptr::addr_of_mut!(DSP).cast::<GrooveboxAudio>();
+        unsafe {
+            for index in 0..MAX_PENDING_TRIGGERS {
+                core::ptr::write(
+                    core::ptr::addr_of_mut!((*slot).pending[index]),
+                    PendingTrigger::default(),
+                );
+            }
+            core::ptr::write(core::ptr::addr_of_mut!((*slot).pending_len), 0);
+            core::ptr::write(core::ptr::addr_of_mut!((*slot).sample_cursor), 0);
+            core::ptr::write(core::ptr::addr_of_mut!((*slot).last_activity_tick), 0);
+        }
+        // SAFETY: the engine field is written once, here, during
+        // init; the other GrooveboxAudio fields were written above.
+        let engine_slot = unsafe {
+            &mut *core::ptr::addr_of_mut!((*slot).engine)
+                .cast::<MaybeUninit<KitEngine<'static, 6>>>()
+        };
+        match KitEngine::<6>::init_in_place(engine_slot, SAMPLE_RATE as f32, memory, &METAL_KIT) {
+            Ok(engine) => {
+                if engine.set_macros(MacroValues::default()).is_err() {
+                    defmt::error!("Failed to initialize groovebox macros");
+                }
+                #[cfg(feature = "profiling")]
+                {
+                    let stress_macros = MacroValues {
+                        tune: 1.0,
+                        material: 1.0,
+                        strike: 1.0,
+                        sympathy_body: 1.0,
+                        decay: 1.0,
+                        ombak: 0.5,
+                    };
+                    if engine.set_macros(stress_macros).is_err() {
+                        defmt::error!("Failed to set profiling macros");
+                    }
+                    if engine.trigger_all(10.0, random_generator).is_err() {
+                        defmt::error!("Failed to start profiling stress voices");
+                    }
+                }
+                #[cfg(not(feature = "profiling"))]
+                let _ = random_generator;
+                // SAFETY: all GrooveboxAudio fields are initialized.
+                unsafe { Some(&mut *slot) }
+            }
+            Err(_) => {
+                defmt::error!("Failed to initialize groovebox engine");
+                None
+            }
+        }
+    }
+
     #[shared]
     struct Shared {
         persistence_cache: PersistenceCache,
@@ -248,8 +437,8 @@ mod app {
         control_input_interface: ControlInputInterface,
         control_output_interface: ControlOutputInterface,
         audio_probe_interface: AudioProbeInterface,
-        dsp: AudioDsp,
-        controller: Controller,
+        dsp: DspLocal,
+        controller: &'static mut Controller,
         version_indicator: VersionIndicator,
         dsp_attributes_producer: Producer<'static, DspAttributes, 8>,
         dsp_attributes_consumer: Consumer<'static, DspAttributes, 8>,
@@ -263,19 +452,7 @@ mod app {
         settings_consumer: SettingsConsumer,
     }
 
-    #[init(
-        local = [
-            dsp_attributes_queue: Queue<DspAttributes, 8> = Queue::new(),
-            #[cfg(feature = "groovebox")]
-            groovebox_output_queue: Queue<GrooveboxControlOutput, 8> = Queue::new(),
-            #[cfg(feature = "groovebox")]
-            voice_activity_queue: Queue<[u8; 6], 8> = Queue::new(),
-            input_snapshot_queue: Queue<ControlInputSnapshot, 8> = Queue::new(),
-            save_queue: Queue<Save, 8> = Queue::new(),
-            #[cfg(feature = "groovebox")]
-            settings_queue: Queue<GrooveboxSettings, 8> = Queue::new(),
-        ]
-    )]
+    #[init]
     fn init(mut cx: init::Context) -> (Shared, Local, init::Monotonics) {
         defmt::info!("Starting the firmware, initializing resources");
 
@@ -284,14 +461,17 @@ mod app {
             cx.core.DWT.enable_cycle_counter();
         }
 
+        // Queues are constructed in their SRAM statics (see the
+        // statics above); `split` on a `&'static mut Queue` yields
+        // the `'static` producer/consumer halves RTIC locals need.
         let (dsp_attributes_producer, dsp_attributes_consumer) =
-            cx.local.dsp_attributes_queue.split();
+            init_queue(core::ptr::addr_of_mut!(DSP_ATTRIBUTES_QUEUE));
         #[cfg(feature = "groovebox")]
         let (groovebox_output_producer, groovebox_output_consumer) =
-            cx.local.groovebox_output_queue.split();
+            init_queue(core::ptr::addr_of_mut!(GROOVEBOX_OUTPUT_QUEUE));
         #[cfg(feature = "groovebox")]
         let (voice_activity_producer, voice_activity_consumer) =
-            cx.local.voice_activity_queue.split();
+            init_queue(core::ptr::addr_of_mut!(VOICE_ACTIVITY_QUEUE));
         #[cfg(feature = "groovebox")]
         let groovebox_control_endpoint = GrooveboxControlEndpoint {
             output_producer: groovebox_output_producer,
@@ -307,10 +487,11 @@ mod app {
         #[cfg(not(feature = "groovebox"))]
         let groovebox_audio_endpoint = GrooveboxAudioEndpoint;
         let (control_input_snapshot_producer, control_input_snapshot_consumer) =
-            cx.local.input_snapshot_queue.split();
-        let (save_producer, save_consumer) = cx.local.save_queue.split();
+            init_queue(core::ptr::addr_of_mut!(INPUT_SNAPSHOT_QUEUE));
+        let (save_producer, save_consumer) = init_queue(core::ptr::addr_of_mut!(SAVE_QUEUE));
         #[cfg(feature = "groovebox")]
-        let (settings_producer, settings_consumer) = cx.local.settings_queue.split();
+        let (settings_producer, settings_consumer) =
+            init_queue(core::ptr::addr_of_mut!(SETTINGS_QUEUE));
         #[cfg(not(feature = "groovebox"))]
         let (settings_producer, settings_consumer) = ((), ());
 
@@ -343,42 +524,14 @@ mod app {
         });
         defmt::debug!("Using seed={:?}", seed);
         #[cfg(feature = "groovebox")]
-        let controller = Controller::new_with_groovebox_settings(seed, save, groovebox_settings);
+        let controller = init_controller(seed, save, groovebox_settings);
         #[cfg(not(feature = "groovebox"))]
-        let controller = Controller::new(seed, save);
+        let controller = init_controller(seed, save);
         let mut stack_manager = MemoryManager::from(unsafe { &mut MEMORY[..] });
         #[cfg(not(feature = "groovebox"))]
-        let dsp = Dsp::new(SAMPLE_RATE as f32, &mut stack_manager);
+        let dsp = init_dsp(&mut stack_manager);
         #[cfg(feature = "groovebox")]
-        let dsp = match KitEngine::<6>::new(SAMPLE_RATE as f32, &mut stack_manager, &METAL_KIT) {
-            Ok(mut engine) => {
-                if engine.set_macros(MacroValues::default()).is_err() {
-                    defmt::error!("Failed to initialize groovebox macros");
-                }
-                #[cfg(feature = "profiling")]
-                {
-                    let stress_macros = MacroValues {
-                        tune: 1.0,
-                        material: 1.0,
-                        strike: 1.0,
-                        sympathy_body: 1.0,
-                        decay: 1.0,
-                        ombak: 0.5,
-                    };
-                    if engine.set_macros(stress_macros).is_err() {
-                        defmt::error!("Failed to set profiling macros");
-                    }
-                    if engine.trigger_all(10.0, &mut random_generator).is_err() {
-                        defmt::error!("Failed to start profiling stress voices");
-                    }
-                }
-                Some(GrooveboxAudio::new(engine))
-            }
-            Err(_) => {
-                defmt::error!("Failed to initialize groovebox engine");
-                None
-            }
-        };
+        let dsp = init_dsp(&mut stack_manager, &mut random_generator);
         let version_indicator = VersionIndicator::new(BLINKS, system.status_led);
 
         defmt::info!("Spawning tasks");
@@ -551,8 +704,8 @@ mod app {
         let _ = queue_utils::dequeue_last(dsp_attributes_consumer);
         #[cfg(feature = "groovebox")]
         while let Some(output) = groovebox_audio_endpoint.output_consumer.dequeue() {
-            if let Some(audio) = dsp.as_mut() {
-                audio.enqueue(output);
+            if let Some(audio) = dsp.as_deref_mut() {
+                audio.enqueue(&output);
             }
         }
 
@@ -567,7 +720,7 @@ mod app {
             #[cfg(feature = "groovebox")]
             let input_connected = !audio_probe_interface.detector.detected();
             #[cfg(feature = "groovebox")]
-            if let Some(audio) = dsp.as_mut() {
+            if let Some(audio) = dsp.as_deref_mut() {
                 audio.process(buffer, random_generator, input_connected);
             } else {
                 for sample in buffer.iter_mut() {
@@ -576,7 +729,7 @@ mod app {
             }
         });
         #[cfg(feature = "groovebox")]
-        if let Some(audio) = dsp.as_mut() {
+        if let Some(audio) = dsp.as_deref_mut() {
             publish_audio_sample_cursor(audio.sample_cursor);
             if let Some(activity) = audio.take_voice_activity() {
                 if groovebox_audio_endpoint

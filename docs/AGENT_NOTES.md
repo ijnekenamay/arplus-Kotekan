@@ -489,3 +489,81 @@ three recommended parameters as a separate batch.
   Hardware retest pending: expect panel LED pattern preview at
   boot without click, USER LED blink, click into TRIG jack
   (PPQN 4 default).
+
+## Hardware boot failure: real root cause + stack fix (2026-12-18, later)
+
+- [fact] The routing-starvation diagnosis in the section above was
+  wrong (that fix is kept; it was real CPU waste but not the boot
+  failure). Read-only audit of the shipped ELF proved the actual
+  cause: RTIC init frame `sub.w sp,#0x14200` (82,432 B + pushes =
+  82,880 B measured) against a flip-link stack of only 47,728 B
+  (initial SP 0x2000ba70; .bss 44,084 + .uninit 39,048 filled DTCM
+  above the stack). SP landed ~0x1FFF76AC, below DTCM; the first
+  push in System::init BusFaulted, exception stacking faulted too,
+  silent lockup before any LED pin was configured. Owner had
+  confirmed DFU in FS Mode and legacy arplus working on USB and
+  eurorack power, so board/flashing were already ruled out.
+- [fact] By-value giants in the init frame (opt-z non-overlapping
+  slots): Option<GrooveboxAudio> 23,568 B, Controller 12,784 B,
+  GrooveboxOutput ~4,929 B each (40 triggers x ~120 B, each
+  embedding kit ptr + Tuning 56 B + MacroValues 24 B), and
+  groovebox_output_queue Queue<_,8> 39,432 B in DTCM .bss
+  shrinking the stack via flip-link. Secondary: DMA ISR frame
+  15,384 B, EXTI0 dispatcher 11,048 B, apply_input_snapshot
+  17,056 B; worst nesting 43,744 B vs the 47,728 B stack. Panic
+  handler was bare udf, HardFault `b .` — silent.
+- [fact] Fix: (1) TriggerSnapshot stored once per output tick
+  (max 2 slots; macros/width constant per tick, kit/tuning change
+  at most once at a bar-head commit), triggers carry a u8 index;
+  ScheduledTrigger 32 B, GrooveboxOutput ~1.6 KB, compile-time
+  size asserts (<=32 / <=2048). Audio side resolves the snapshot
+  into PendingTrigger at enqueue, preserving ring-out semantics.
+  (2) Controller, GrooveboxAudio, and all six SPSC queues moved
+  to AXI SRAM (.sram) MaybeUninit statics; RTIC locals hold
+  &'static mut / producer-consumer halves. DTCM .bss 44,084 ->
+  148 B, .uninit 39,048 -> 2,696 B, stack 47,728 -> 128,016 B.
+  (3) Field-by-field init_in_place constructors (KitEngine,
+  Controller, GrooveboxController) behind #[inline(never)] init
+  helpers in firmware main: at opt-z even SRAM-destined by-value
+  construction summed into a 72,664 B init frame; sequential
+  helpers + in-place fields brought the init path to 11,880 B
+  (RTIC init 4,024 + largest helper init_controller 7,856;
+  init_dsp 3,576). DMA1_STR1 3,976 B, EXTI0 4,352 B, largest task
+  callee apply_input_snapshot 7,032 B, worst nesting 15,616 B.
+  Legacy: stack 128,096 B, init path 10,672 B, nesting 4,744 B.
+- [fact] Gate: hack/check_stack_frames.py parses llvm-objdump
+  output (SP-depth simulation per function; note subw/addw
+  encodings), reads initial SP from .vector_table, fails if init
+  path or worst nesting exceeds 75% of stack. Wired as
+  `make check-groovebox-stack` (+ firmware check-legacy-stack)
+  and in CI. It fails on the pre-fix ELF (init 82,880 > 35,796)
+  and passes now. Run it after touching init/task data sizes.
+- [fact] Visibility: #[pre_init] (cortex-m-rt; RTIC 1.1.4 has no
+  pre_init) lights USER LED PC7 via raw RCC/GPIOC registers
+  (firmware/src/boot_led.rs) before RAM init; VersionIndicator
+  takes over later, legacy gets the same brief boot LED. Panic =
+  2-flash repeat, HardFault = 3-flash repeat, replacing
+  panic-probe's udf (RTT panic message lost; defmt logs remain).
+- [fact] Bins at repo root, groovebox-only main bin (no
+  idle-measuring; build command in README, make flash-groovebox
+  still enables it): kotekan-groovebox.bin 104,960 B, load size
+  104,956 / 122,880 (headroom 17,924), SP 0x2001f410, SHA-256
+  64515dc80e778838bd267f576f76a77a3ac4ff83a806d78d60552c47af5a3869.
+  kotekan-diag-legacy.bin 68,576 B, SP 0x2001f460, SHA-256
+  b31d780ec6b07401b79bb1e3866d0e6ccd52d81266d93dde9d4d4a7a8363e7ce.
+  kotekan-diag-blink.bin 1,972 B (firmware bin target diag-blink,
+  no audio/QSPI/RTIC, ~0.5 s USER LED blink at reset HSI clock),
+  SP 0x2001fbc0, SHA-256
+  e0be8f41dd4be7d454258c94f290412af7030e9227f9fc73e55559e889cf7929.
+  Owner test order: diag-blink -> diag-legacy -> groovebox
+  (README "Diagnostic images"). Expected groovebox behavior:
+  USER LED on immediately at power-up, then version blink, panel
+  LED pattern preview without click; click into TRIG (PPQN 4
+  default) starts the sequencer.
+- [fact] Verification: control 117, groovebox control 160, dsp
+  110 passed / 8 ignored + doc 2. Clippy -D warnings clean
+  (make clippy); groovebox clippy back to the 24 pre-existing
+  arplus-control warnings. fmt clean. Legacy + groovebox +
+  idle-measuring,groovebox + diag-blink builds pass; size gate
+  and stack gate pass for groovebox and legacy. Hardware retest
+  pending.

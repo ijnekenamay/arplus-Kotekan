@@ -55,16 +55,25 @@ make flash-dfu-groovebox   # flash groovebox firmware via DFU
 
 A prebuilt groovebox image for the Daisy Patch SM is committed at the
 repository root: [`kotekan-groovebox.bin`](kotekan-groovebox.bin)
-(119,544 bytes, built 2026-12-18 with features
-`idle-measuring,groovebox` — the same feature set as
-`make flash-groovebox`, so CPU idle headroom can be checked on
-hardware; SHA-256
-`72db7c2a7a60fdcff8f2518eeb789b3746c22d0692feb78f29756b935fed4d18`).
+(104,960 bytes, built 2026-12-18 with the `groovebox` feature only;
+SHA-256
+`64515dc80e778838bd267f576f76a77a3ac4ff83a806d78d60552c47af5a3869`).
 Flash it to internal flash at `0x08000000`, e.g. via DFU:
 `dfu-util -a 0 -s 0x08000000:leave -D kotekan-groovebox.bin -d ,0483:df11`,
 or rebuild and flash in one step with `make flash-groovebox` /
-`make flash-dfu-groovebox` (the DFU target rebuilds without
-`idle-measuring`).
+`make flash-dfu-groovebox`. (`make flash-groovebox` additionally
+enables `idle-measuring` for CPU headroom checks over RTT; the
+prebuilt bin is the clean groovebox build. To build the
+idle-measuring variant as a bin:
+`cd firmware && cargo +1.86.0 build --release --features idle-measuring,groovebox`,
+then objcopy `target/thumbv7em-none-eabihf/release/main` to binary.)
+
+On power-up the USER LED lights immediately (raw GPIO in
+`pre_init`, before RTIC init), then the version blink takes over
+and the panel LEDs show the pattern preview even without a click.
+The sequencer itself needs an external click on TRIGGER (PPQN 4 by
+default). A USER LED stuck on means init died; repeating double
+flash = panic, triple flash = HardFault.
 
 With the Daisy Web Programmer (flash.daisy.audio), use the
 **File Upload** tab and put the Patch SM into STM32 ROM DFU mode
@@ -73,13 +82,34 @@ With the Daisy Web Programmer (flash.daisy.audio), use the
 "This file appears to be an invalid Daisy binary." for this image —
 the same warning the upstream arplus release binary triggers. It is
 a validation heuristic that does not expect this Rust/flip-link
-image's vector table (initial SP `0x2000ba70` in DTCM rather than
+image's vector table (initial SP `0x2001f410` in DTCM rather than
 the top of DTCM, reset `0x08000299`); the image itself is a valid
 internal-flash image, so proceed past the warning and flash it.
 Do **not** flash it via the Daisy Bootloader device or the
 Bootloader tab: this image is linked for internal flash
 (`0x08000000`), not for QSPI/SRAM bootloader execution, and the
 firmware uses the QSPI flash for settings/saves.
+
+## Diagnostic images
+
+Two diagnostic images are committed at the repository root, built
+with the same toolchain/objcopy and the same memory layout. Flash
+them the same way (internal flash `0x08000000`, DFU in FS Mode).
+Test order when a board shows nothing:
+
+1. [`kotekan-diag-blink.bin`](kotekan-diag-blink.bin) (1,972 bytes,
+   SHA-256
+   `e0be8f41dd4be7d454258c94f290412af7030e9227f9fc73e55559e889cf7929`):
+   minimal USER LED blink (~0.5 s on/off), no audio/QSPI/RTIC.
+   No blink = board, power, or flashing-path problem, not firmware.
+2. [`kotekan-diag-legacy.bin`](kotekan-diag-legacy.bin) (68,576
+   bytes, SHA-256
+   `b31d780ec6b07401b79bb1e3866d0e6ccd52d81266d93dde9d4d4a7a8363e7ce`):
+   the legacy arplus firmware. If blink works but this does not,
+   suspect audio/QSPI/peripheral setup shared by both firmwares.
+3. `kotekan-groovebox.bin` above. If legacy works but groovebox
+   does not, the groovebox image is at fault; note the USER LED
+   state (stuck on / double / triple flash) when reporting.
 
 Documentation: [specification](docs/groovebox-spec.md) (Japanese),
 [quick manual](docs/quick-manual.md) (Japanese, draft),

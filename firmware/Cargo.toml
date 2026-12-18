@@ -24,6 +24,13 @@ name = "main"
 path = "src/main.rs"
 harness = false
 
+# Minimal USER-LED blink diagnostic (no audio/QSPI/RTIC): proves the
+# board, flashing path, and internal-flash execution in isolation.
+[[bin]]
+name = "diag-blink"
+path = "src/bin/diag_blink.rs"
+harness = false
+
 [[test]]
 name = "diagnostics"
 harness = false
@@ -34,7 +41,7 @@ cortex-m-rtic = "1"
 systick-monotonic = "1"
 defmt = "0.3"
 defmt-rtt = "0.4"
-panic-probe = { version = "0.3", features = ["print-defmt"] }
+cortex-m-rt = "0.7"
 stm32h7xx-hal = { version = "0.16", features = [
   "stm32h750v",
   "rt",
@@ -53,8 +60,6 @@ libm = "0.2"
 arplus-dsp = { path = "../dsp" }
 arplus-control = { path = "../control" }
 
-[dev-dependencies]
-cortex-m-rt = "0.7"
 
 [profile.dev]
 codegen-units = 1 # better optimizations

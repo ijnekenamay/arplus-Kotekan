@@ -43,3 +43,8 @@ jobs:
         run: make build-firmware
       - name: Build firmware (groovebox) and enforce 120KiB size gate
         run: make check-groovebox-size
+      - name: Enforce stack-frame gate (groovebox + legacy)
+        run: |
+          rustup +1.86.0 component add llvm-tools-preview
+          make check-groovebox-stack
+          make -C firmware check-legacy-stack

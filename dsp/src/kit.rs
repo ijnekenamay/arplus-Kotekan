@@ -1123,48 +1123,106 @@ impl<'a, const MODES: usize> KitEngine<'a, MODES> {
         memory: &mut MemoryManager,
         kit: &'a KitDefinition,
     ) -> Result<Self, Error> {
+        let mut slot = core::mem::MaybeUninit::uninit();
+        Self::init_in_place(&mut slot, sample_rate, memory, kit)?;
+        // SAFETY: init_in_place fully initialized the slot.
+        Ok(unsafe { slot.assume_init() })
+    }
+
+    /// Construct in place, field by field, without materializing
+    /// the engine (or its six voices) as a by-value temporary.
+    /// Firmware init uses this for its SRAM static: at opt-level
+    /// "z" by-value construction of large objects summed into an
+    /// init frame that overflowed the flip-link stack (2026-12-18
+    /// hardware boot failure). On error the slot is left partially
+    /// initialized and must not be used or dropped.
+    pub fn init_in_place<'s>(
+        slot: &'s mut core::mem::MaybeUninit<Self>,
+        sample_rate: f32,
+        memory: &mut MemoryManager,
+        kit: &'a KitDefinition,
+    ) -> Result<&'s mut Self, Error> {
         if !kit.is_valid() {
             return Err(Error::InvalidKit);
         }
-
-        let mut engine = Self {
-            voices: [
-                Percussion::new(sample_rate, memory)?,
-                Percussion::new(sample_rate, memory)?,
-                Percussion::new(sample_rate, memory)?,
-                Percussion::new(sample_rate, memory)?,
-                Percussion::new(sample_rate, memory)?,
-                Percussion::new(sample_rate, memory)?,
-            ],
-            kit,
-            tuning: Tuning::default(),
-            active_personalities: kit.voices,
-            active_tunings: [Tuning::default(); VOICE_COUNT],
-            active_characters: [kit.character; VOICE_COUNT],
-            sample_rate,
-            macros: MacroValues::default(),
-            sympathy_sends: [0.0; VOICE_COUNT],
-            sympathy_coupling: [[1.0; VOICE_COUNT]; VOICE_COUNT],
-            coupling_frequencies: [0.0; VOICE_COUNT],
-            routing_idle_state: [true; VOICE_COUNT],
-            routing_dirty: false,
+        let engine = slot.as_mut_ptr();
+        // SAFETY: each field is written exactly once before the
+        // engine reference is formed at the end.
+        unsafe {
+            for index in 0..VOICE_COUNT {
+                core::ptr::write(
+                    core::ptr::addr_of_mut!((*engine).voices[index]),
+                    Percussion::new(sample_rate, memory)?,
+                );
+            }
+            core::ptr::write(core::ptr::addr_of_mut!((*engine).kit), kit);
+            core::ptr::write(core::ptr::addr_of_mut!((*engine).tuning), Tuning::default());
+            core::ptr::write(
+                core::ptr::addr_of_mut!((*engine).active_personalities),
+                kit.voices,
+            );
+            core::ptr::write(
+                core::ptr::addr_of_mut!((*engine).active_tunings),
+                [Tuning::default(); VOICE_COUNT],
+            );
+            core::ptr::write(
+                core::ptr::addr_of_mut!((*engine).active_characters),
+                [kit.character; VOICE_COUNT],
+            );
+            core::ptr::write(core::ptr::addr_of_mut!((*engine).sample_rate), sample_rate);
+            core::ptr::write(
+                core::ptr::addr_of_mut!((*engine).macros),
+                MacroValues::default(),
+            );
+            core::ptr::write(
+                core::ptr::addr_of_mut!((*engine).sympathy_sends),
+                [0.0; VOICE_COUNT],
+            );
+            core::ptr::write(
+                core::ptr::addr_of_mut!((*engine).sympathy_coupling),
+                [[1.0; VOICE_COUNT]; VOICE_COUNT],
+            );
+            core::ptr::write(
+                core::ptr::addr_of_mut!((*engine).coupling_frequencies),
+                [0.0; VOICE_COUNT],
+            );
+            core::ptr::write(
+                core::ptr::addr_of_mut!((*engine).routing_idle_state),
+                [true; VOICE_COUNT],
+            );
+            core::ptr::write(core::ptr::addr_of_mut!((*engine).routing_dirty), false);
             #[cfg(test)]
-            routing_update_count: 0,
-            last_struck: -1,
-            pan_gains: [[0.0; 2]; VOICE_COUNT],
-            activity: [0.0; VOICE_COUNT],
-            width: 0.5,
-            bridge: SympathyBus::new(sample_rate),
-            side_delay: [0.0; 64],
-            side_delay_index: 0,
-            side_delay_samples: ((sample_rate * 0.00025) as usize).clamp(1, 63),
-            dc_blockers: [
-                DCBlocker::with_sample_rate(sample_rate),
-                DCBlocker::with_sample_rate(sample_rate),
-            ],
-        };
-        engine.update_routing();
-        Ok(engine)
+            core::ptr::write(core::ptr::addr_of_mut!((*engine).routing_update_count), 0);
+            core::ptr::write(core::ptr::addr_of_mut!((*engine).last_struck), -1);
+            core::ptr::write(
+                core::ptr::addr_of_mut!((*engine).pan_gains),
+                [[0.0; 2]; VOICE_COUNT],
+            );
+            core::ptr::write(
+                core::ptr::addr_of_mut!((*engine).activity),
+                [0.0; VOICE_COUNT],
+            );
+            core::ptr::write(core::ptr::addr_of_mut!((*engine).width), 0.5);
+            core::ptr::write(
+                core::ptr::addr_of_mut!((*engine).bridge),
+                SympathyBus::new(sample_rate),
+            );
+            core::ptr::write(core::ptr::addr_of_mut!((*engine).side_delay), [0.0; 64]);
+            core::ptr::write(core::ptr::addr_of_mut!((*engine).side_delay_index), 0);
+            core::ptr::write(
+                core::ptr::addr_of_mut!((*engine).side_delay_samples),
+                ((sample_rate * 0.00025) as usize).clamp(1, 63),
+            );
+            for index in 0..2 {
+                core::ptr::write(
+                    core::ptr::addr_of_mut!((*engine).dc_blockers[index]),
+                    DCBlocker::with_sample_rate(sample_rate),
+                );
+            }
+            let engine = &mut *engine;
+            engine.update_routing();
+            Ok(engine)
+        }
     }
 
     pub fn kit_name(&self) -> &'static str {

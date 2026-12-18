@@ -42,9 +42,9 @@ use crate::display::{Display, Screen};
 #[cfg(feature = "groovebox")]
 pub use crate::groovebox::GrooveboxOutput as GrooveboxControlOutput;
 #[cfg(feature = "groovebox")]
-pub use crate::groovebox::ScheduledTrigger;
-#[cfg(feature = "groovebox")]
 use crate::groovebox::{GrooveboxController, GrooveboxOutput};
+#[cfg(feature = "groovebox")]
+pub use crate::groovebox::{ScheduledTrigger, TriggerSnapshot};
 use crate::inputs::{Button, Inputs};
 use crate::parameters::{CvAssignment, Parameters, SCALE_OFFSET_MAX_STEPS};
 use crate::quantized_output::QuantizedOutput;
@@ -109,26 +109,84 @@ impl Controller {
     }
 
     fn new_with_settings(seed: u64, save: Save, settings: GrooveboxSettings) -> Self {
+        let mut slot = core::mem::MaybeUninit::uninit();
+        Self::init_in_place(&mut slot, seed, save, settings);
+        // SAFETY: init_in_place fully initialized the slot.
+        unsafe { slot.assume_init() }
+    }
+
+    /// Construct in place, field by field, without materializing
+    /// the controller as a by-value temporary. Firmware init uses
+    /// this for its SRAM static: at opt-level "z" by-value
+    /// construction of large objects summed into an init frame that
+    /// overflowed the flip-link stack (2026-12-18 hardware boot
+    /// failure; see hack/check_stack_frames.py).
+    pub fn init_in_place(
+        slot: &mut core::mem::MaybeUninit<Self>,
+        seed: u64,
+        save: Save,
+        settings: GrooveboxSettings,
+    ) -> &mut Self {
         #[cfg(not(feature = "groovebox"))]
         let _ = settings;
-        let mut parameters = Parameters::new(save.parameters, Chords::new(), Scales::new());
-
-        Self {
-            display: Display::new(),
-            arp: Arpeggiator::with_config(build_arp_config(&mut parameters)),
-            parameters,
-            inputs: Inputs::new(save.inputs),
-            quantized_output: QuantizedOutput::with_config(save.quantized_output),
-            random_generator: RandomGenerator::with_seed(seed),
-            state: State::Normal,
-            pending_replay_trigger: false,
-            rsnx_other_button_used: false,
+        let controller = slot.as_mut_ptr();
+        // SAFETY: each field is written exactly once before the
+        // controller reference is formed at the end. `parameters`
+        // is written first because the arpeggiator config is built
+        // from it in place.
+        unsafe {
+            core::ptr::write(
+                core::ptr::addr_of_mut!((*controller).parameters),
+                Parameters::new(save.parameters, Chords::new(), Scales::new()),
+            );
+            let arp_config = build_arp_config(&mut (*controller).parameters);
+            core::ptr::write(
+                core::ptr::addr_of_mut!((*controller).arp),
+                Arpeggiator::with_config(arp_config),
+            );
+            core::ptr::write(
+                core::ptr::addr_of_mut!((*controller).display),
+                Display::new(),
+            );
+            core::ptr::write(
+                core::ptr::addr_of_mut!((*controller).inputs),
+                Inputs::new(save.inputs),
+            );
+            core::ptr::write(
+                core::ptr::addr_of_mut!((*controller).quantized_output),
+                QuantizedOutput::with_config(save.quantized_output),
+            );
+            core::ptr::write(
+                core::ptr::addr_of_mut!((*controller).random_generator),
+                RandomGenerator::with_seed(seed),
+            );
+            core::ptr::write(core::ptr::addr_of_mut!((*controller).state), State::Normal);
+            core::ptr::write(
+                core::ptr::addr_of_mut!((*controller).pending_replay_trigger),
+                false,
+            );
+            core::ptr::write(
+                core::ptr::addr_of_mut!((*controller).rsnx_other_button_used),
+                false,
+            );
             #[cfg(feature = "groovebox")]
-            groovebox: GrooveboxController::with_settings(seed, settings),
-            #[cfg(feature = "groovebox")]
-            groovebox_output: GrooveboxOutput::default(),
-            #[cfg(feature = "groovebox")]
-            preserved_parameters: save.parameters,
+            {
+                GrooveboxController::init_in_place(
+                    &mut *core::ptr::addr_of_mut!((*controller).groovebox)
+                        .cast::<core::mem::MaybeUninit<GrooveboxController>>(),
+                    seed,
+                    settings,
+                );
+                core::ptr::write(
+                    core::ptr::addr_of_mut!((*controller).groovebox_output),
+                    GrooveboxOutput::default(),
+                );
+                core::ptr::write(
+                    core::ptr::addr_of_mut!((*controller).preserved_parameters),
+                    save.parameters,
+                );
+            }
+            &mut *controller
         }
     }
 

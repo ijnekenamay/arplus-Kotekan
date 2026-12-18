@@ -3,11 +3,11 @@
 #![no_std]
 
 use defmt_rtt as _;
-use panic_probe as _;
 use stm32h7xx_hal as _;
 
 pub mod audio;
 pub mod audio_probe;
+pub mod boot_led;
 pub mod control_input;
 pub mod control_output;
 pub mod flash_memory;
@@ -19,9 +19,23 @@ pub mod startup_sequence;
 pub mod system;
 pub mod version_indicator;
 
-// Same panicking *behavior* as `panic-probe` but doesn't print a panic message
-// this prevents the panic message being printed *twice* when `defmt::panic` is invoked.
+// Fault visibility without a probe: the previous handlers were a
+// bare `udf` (panic-probe / defmt) and cortex-m-rt's default
+// HardFault `b .`, both silent on hardware. Blink the USER LED
+// instead: 2 flashes = panic, 3 flashes = HardFault. The trade-off
+// is losing panic-probe's printed panic message over RTT; defmt
+// logging up to the fault still works.
+#[panic_handler]
+fn panic_handler(_info: &core::panic::PanicInfo) -> ! {
+    boot_led::fault_blink(2)
+}
+
 #[defmt::panic_handler]
-fn panic() -> ! {
-    cortex_m::asm::udf()
+fn defmt_panic() -> ! {
+    boot_led::fault_blink(2)
+}
+
+#[cortex_m_rt::exception]
+unsafe fn HardFault(_frame: &cortex_m_rt::ExceptionFrame) -> ! {
+    boot_led::fault_blink(3)
 }

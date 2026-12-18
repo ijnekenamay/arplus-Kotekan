@@ -127,6 +127,58 @@ impl Gesture for StubGesture {
     fn on_bar_head(&mut self, _irama: &mut u8) {}
 }
 
+/// Kit/tuning/macro snapshot a trigger was emitted with. A culture
+/// switch committed at the bar head applies to bar-head hits at
+/// their audible time, while already-queued hits keep the kit they
+/// were emitted with (spec 4.4.5 ring-out).
+///
+/// Snapshots live once per output tick (at most two: macros/width
+/// are constant within a tick and kit/tuning change at most once,
+/// at a bar-head commit), and each trigger references one by index.
+/// Embedding the snapshot in every trigger made `ScheduledTrigger`
+/// ~120 B and `GrooveboxOutput` ~4.9 KB; by-value copies of those
+/// through the RTIC init/control/audio frames overflowed the
+/// flip-link stack and the groovebox image never booted on hardware
+/// (2026-12-18). Keep this type small; see
+/// hack/check_stack_frames.py.
+#[derive(Clone, Copy, Debug)]
+pub struct TriggerSnapshot {
+    pub macros: MacroValues,
+    pub width: f32,
+    pub kit: &'static KitDefinition,
+    pub tuning: Tuning,
+}
+
+impl TriggerSnapshot {
+    fn same_as(self, other: Self) -> bool {
+        core::ptr::eq(self.kit, other.kit)
+            && self.tuning == other.tuning
+            && self.macros == other.macros
+            && self.width == other.width
+    }
+}
+
+impl Default for TriggerSnapshot {
+    fn default() -> Self {
+        Self {
+            macros: MacroValues::default(),
+            width: 0.0,
+            kit: &CULTURES[STARTUP_CULTURE].kit.definition,
+            tuning: Tuning::default(),
+        }
+    }
+}
+
+/// Snapshot slots per output tick; see `TriggerSnapshot`.
+pub const MAX_TRIGGER_SNAPSHOTS: usize = 2;
+
+// Stack-safety size budgets (2026-12-18 boot failure): these types
+// travel by value through task frames and queues, so their sizes
+// are capped at compile time. Raise only with a fresh stack-frame
+// measurement (hack/check_stack_frames.py).
+const _: () = assert!(core::mem::size_of::<ScheduledTrigger>() <= 32);
+const _: () = assert!(core::mem::size_of::<GrooveboxOutput>() <= 2048);
+
 #[derive(Clone, Copy, Debug)]
 pub struct ScheduledTrigger {
     pub sample: u64,
@@ -140,14 +192,8 @@ pub struct ScheduledTrigger {
     pub articulation: Articulation,
     /// Flam/drag grace note preceding its accent (item 5).
     pub ornament: bool,
-    pub macros: MacroValues,
-    pub width: f32,
-    /// Kit/tuning snapshot at emission, like `macros`: a culture
-    /// switch committed at the bar head applies to bar-head hits at
-    /// their audible time, while already-queued hits keep the kit
-    /// they were emitted with (spec 4.4.5 ring-out).
-    pub kit: &'static KitDefinition,
-    pub tuning: Tuning,
+    /// Index into `GrooveboxOutput::snapshots`.
+    pub snapshot: u8,
 }
 
 impl Default for ScheduledTrigger {
@@ -159,10 +205,7 @@ impl Default for ScheduledTrigger {
             gate_seconds: 0.1,
             articulation: Articulation::default(),
             ornament: false,
-            macros: MacroValues::default(),
-            width: 0.0,
-            kit: &CULTURES[STARTUP_CULTURE].kit.definition,
-            tuning: Tuning::default(),
+            snapshot: 0,
         }
     }
 }
@@ -204,6 +247,9 @@ pub struct GrooveboxOutput {
     pub width: f32,
     pub triggers: [ScheduledTrigger; MAX_TICK_EVENTS],
     pub trigger_count: u8,
+    /// Emission snapshots referenced by `ScheduledTrigger::snapshot`.
+    pub snapshots: [TriggerSnapshot; MAX_TRIGGER_SNAPSHOTS],
+    pub snapshot_count: u8,
     /// Binary LEDs: the hardware is a shift register with no PWM
     /// path and the spec decision is binary (section 10.1), so no
     /// brightness levels are computed only to be discarded at the
@@ -244,6 +290,8 @@ impl Default for GrooveboxOutput {
             width: 0.5,
             triggers: [ScheduledTrigger::default(); MAX_TICK_EVENTS],
             trigger_count: 0,
+            snapshots: [TriggerSnapshot::default(); MAX_TRIGGER_SNAPSHOTS],
+            snapshot_count: 0,
             leds: [false; 8],
             quant_gate: false,
             felt_tempo_milli_bpm: DEFAULT_TEMPO_MILLI_BPM,
@@ -336,6 +384,21 @@ pub struct GrooveboxController {
 
 impl GrooveboxController {
     pub fn with_settings(seed: u64, settings: GrooveboxSettings) -> Self {
+        let mut slot = core::mem::MaybeUninit::uninit();
+        Self::init_in_place(&mut slot, seed, settings);
+        // SAFETY: init_in_place fully initialized the slot.
+        unsafe { slot.assume_init() }
+    }
+
+    /// Construct in place, field by field, without materializing
+    /// the controller as a by-value temporary. Firmware init uses
+    /// this for its SRAM static (see `KitEngine::init_in_place`
+    /// for the stack-overflow background).
+    pub fn init_in_place(
+        slot: &mut core::mem::MaybeUninit<Self>,
+        seed: u64,
+        settings: GrooveboxSettings,
+    ) -> &mut Self {
         let (mut clock, clock_failed) = match ClockEngine::new(SAMPLE_RATE) {
             Ok(clock) => (Some(clock), false),
             Err(_) => (None, true),
@@ -374,56 +437,108 @@ impl GrooveboxController {
             sequencer.restore(settings.window, settings.lock);
         }
 
-        Self {
-            clock,
-            sequencer,
-            seed: seed as u32,
-            sample: 0,
-            poll_horizon: 0,
-            quant_queue: [(0, 0); 4],
-            quant_queue_len: 0,
-            quant_until_sample: 0,
-            macros: MacroValues::default(),
-            width: 0.5,
-            density: u8::MAX,
-            density_value: 1.0,
-            density_target: 1.0,
-            density_initialized: false,
-            scene: 0,
-            pocket: 0.5,
-            pocket_target: 0.5,
-            pocket_initialized: false,
-            pattern_index: 0,
-            pending_pattern: None,
-            template: settings
-                .lock
-                .map(|lock| lock.template)
-                .unwrap_or(Template::Straight),
-            template_display_ticks: 0,
-            scales,
-            culture,
-            pending_culture: None,
-            scale,
-            pending_scale: None,
-            switch_display: None,
-            activity: [0; 6],
-            tick: 0,
-            settings_mode: false,
-            reset_long_press_handled: false,
-            reset_pressed_in_settings: false,
-            settings_item: 0,
-            ombak: settings.ombak as f32 / 255.0,
-            rotation: settings.rotation.min(15),
-            probability: settings.probability,
-            settings,
-            settings_dirty: false,
-            irama: IRAMA_UNITY,
-            metal_gesture: MetalGesture::default(),
-            layakari_gesture: LayakariGesture::default(),
-            sequence_position: (0, 15),
-            last_clock_step: None,
-            fault: clock_failed || sequencer_failed,
-            stereo_chord_used: false,
+        let controller = slot.as_mut_ptr();
+        // SAFETY: each field is written exactly once before the
+        // controller reference is formed at the end.
+        unsafe {
+            core::ptr::write(core::ptr::addr_of_mut!((*controller).clock), clock);
+            core::ptr::write(core::ptr::addr_of_mut!((*controller).sequencer), sequencer);
+            core::ptr::write(core::ptr::addr_of_mut!((*controller).seed), seed as u32);
+            core::ptr::write(core::ptr::addr_of_mut!((*controller).sample), 0);
+            core::ptr::write(core::ptr::addr_of_mut!((*controller).poll_horizon), 0);
+            core::ptr::write(
+                core::ptr::addr_of_mut!((*controller).quant_queue),
+                [(0, 0); 4],
+            );
+            core::ptr::write(core::ptr::addr_of_mut!((*controller).quant_queue_len), 0);
+            core::ptr::write(core::ptr::addr_of_mut!((*controller).quant_until_sample), 0);
+            core::ptr::write(
+                core::ptr::addr_of_mut!((*controller).macros),
+                MacroValues::default(),
+            );
+            core::ptr::write(core::ptr::addr_of_mut!((*controller).width), 0.5);
+            core::ptr::write(core::ptr::addr_of_mut!((*controller).density), u8::MAX);
+            core::ptr::write(core::ptr::addr_of_mut!((*controller).density_value), 1.0);
+            core::ptr::write(core::ptr::addr_of_mut!((*controller).density_target), 1.0);
+            core::ptr::write(
+                core::ptr::addr_of_mut!((*controller).density_initialized),
+                false,
+            );
+            core::ptr::write(core::ptr::addr_of_mut!((*controller).scene), 0);
+            core::ptr::write(core::ptr::addr_of_mut!((*controller).pocket), 0.5);
+            core::ptr::write(core::ptr::addr_of_mut!((*controller).pocket_target), 0.5);
+            core::ptr::write(
+                core::ptr::addr_of_mut!((*controller).pocket_initialized),
+                false,
+            );
+            core::ptr::write(core::ptr::addr_of_mut!((*controller).pattern_index), 0);
+            core::ptr::write(core::ptr::addr_of_mut!((*controller).pending_pattern), None);
+            core::ptr::write(
+                core::ptr::addr_of_mut!((*controller).template),
+                settings
+                    .lock
+                    .map(|lock| lock.template)
+                    .unwrap_or(Template::Straight),
+            );
+            core::ptr::write(
+                core::ptr::addr_of_mut!((*controller).template_display_ticks),
+                0,
+            );
+            core::ptr::write(core::ptr::addr_of_mut!((*controller).scales), scales);
+            core::ptr::write(core::ptr::addr_of_mut!((*controller).culture), culture);
+            core::ptr::write(core::ptr::addr_of_mut!((*controller).pending_culture), None);
+            core::ptr::write(core::ptr::addr_of_mut!((*controller).scale), scale);
+            core::ptr::write(core::ptr::addr_of_mut!((*controller).pending_scale), None);
+            core::ptr::write(core::ptr::addr_of_mut!((*controller).switch_display), None);
+            core::ptr::write(core::ptr::addr_of_mut!((*controller).activity), [0; 6]);
+            core::ptr::write(core::ptr::addr_of_mut!((*controller).tick), 0);
+            core::ptr::write(core::ptr::addr_of_mut!((*controller).settings_mode), false);
+            core::ptr::write(
+                core::ptr::addr_of_mut!((*controller).reset_long_press_handled),
+                false,
+            );
+            core::ptr::write(
+                core::ptr::addr_of_mut!((*controller).reset_pressed_in_settings),
+                false,
+            );
+            core::ptr::write(core::ptr::addr_of_mut!((*controller).settings_item), 0);
+            core::ptr::write(
+                core::ptr::addr_of_mut!((*controller).ombak),
+                settings.ombak as f32 / 255.0,
+            );
+            core::ptr::write(
+                core::ptr::addr_of_mut!((*controller).rotation),
+                settings.rotation.min(15),
+            );
+            core::ptr::write(
+                core::ptr::addr_of_mut!((*controller).probability),
+                settings.probability,
+            );
+            core::ptr::write(core::ptr::addr_of_mut!((*controller).settings), settings);
+            core::ptr::write(core::ptr::addr_of_mut!((*controller).settings_dirty), false);
+            core::ptr::write(core::ptr::addr_of_mut!((*controller).irama), IRAMA_UNITY);
+            core::ptr::write(
+                core::ptr::addr_of_mut!((*controller).metal_gesture),
+                MetalGesture::default(),
+            );
+            core::ptr::write(
+                core::ptr::addr_of_mut!((*controller).layakari_gesture),
+                LayakariGesture::default(),
+            );
+            core::ptr::write(
+                core::ptr::addr_of_mut!((*controller).sequence_position),
+                (0, 15),
+            );
+            core::ptr::write(core::ptr::addr_of_mut!((*controller).last_clock_step), None);
+            core::ptr::write(
+                core::ptr::addr_of_mut!((*controller).fault),
+                clock_failed || sequencer_failed,
+            );
+            core::ptr::write(
+                core::ptr::addr_of_mut!((*controller).stereo_chord_used),
+                false,
+            );
+            &mut *controller
         }
     }
 
@@ -1206,6 +1321,30 @@ fn push_trigger(
     if index >= output.triggers.len() {
         return false;
     }
+    let snapshot = TriggerSnapshot {
+        macros,
+        width,
+        kit,
+        tuning,
+    };
+    let snapshot_index = match output.snapshots[..output.snapshot_count as usize]
+        .iter()
+        .position(|existing| existing.same_as(snapshot))
+    {
+        Some(existing) => existing,
+        None => {
+            let slot = output.snapshot_count as usize;
+            if slot >= output.snapshots.len() {
+                // A third distinct snapshot in one tick would need
+                // two kit/tuning commits inside a single update,
+                // which the bar-head commit path cannot produce.
+                return false;
+            }
+            output.snapshots[slot] = snapshot;
+            output.snapshot_count += 1;
+            slot
+        }
+    };
     // Audible time = grid + Pocket offset + grid delay. The grid delay is
     // the maximum negative offset magnitude, so this is never before the
     // grid sample and negative offsets sound early relative to the delayed
@@ -1219,10 +1358,7 @@ fn push_trigger(
         gate_seconds: gate_seconds * event.gate_scale_milli as f32 / 1000.0,
         articulation: event.articulation,
         ornament: event.gate_scale_milli < 1000,
-        macros,
-        width,
-        kit,
-        tuning,
+        snapshot: snapshot_index as u8,
     };
     output.trigger_count += 1;
     if event.voice == 0 && *quant_queue_len < quant_queue.len() {
