@@ -1,5 +1,38 @@
 # Development
 
+This repository contains two firmwares for the same arplus hardware:
+
+* **Kotekan groovebox** — the alternative firmware under active development
+  (6-voice physical-modeling ethnic percussion groovebox; see
+  [docs/groovebox-spec.md](docs/groovebox-spec.md)). It is selected with the
+  `groovebox` Cargo feature and the `*-groovebox` make targets.
+* **Legacy arplus** — the original upstream firmware (quantizer, arpeggiator,
+  string synthesizer), built when the `groovebox` feature is off.
+
+> **Warning:** the plain `make flash` / `make flash-dfu` targets write the
+> **legacy** firmware. To write the groovebox firmware, use
+> `make flash-groovebox` / `make flash-dfu-groovebox`.
+
+## Groovebox (Kotekan) commands
+
+```sh
+make test-groovebox        # control tests with the groovebox feature
+make build-groovebox       # release build, groovebox feature, no flashing
+make check-groovebox-size  # build + enforce the 120 KiB flash load gate
+make flash-groovebox       # build and flash via ST-Link/probe-rs
+make flash-dfu-groovebox   # build and flash via DFU (USB)
+make bloat-groovebox       # section/symbol size breakdown, groovebox build
+```
+
+The groovebox image must stay within the 120 KiB (122,880-byte) flash load
+gate: `.vector_table + .text + .rodata + .data`, checked by
+`make check-groovebox-size` and in CI. The groovebox flash targets mirror
+the legacy ones with the `groovebox` feature added; they have not yet been
+verified on hardware.
+
+The groovebox sequencer is click-driven: it only runs while an external
+clock is present on TRIGGER (no tap tempo / internal clock; see spec §3.3).
+
 ## Environment setup
 
 Follow [Rust's installation guide](https://www.rust-lang.org/tools/install).
@@ -52,7 +85,8 @@ Then install Rust dependencies of probe-rs:
 cargo +1.86.0 install probe-rs --features cli
 ```
 
-To flash the project, call this make target:
+To flash the project, call this make target (legacy firmware; for the
+groovebox firmware use `make flash-groovebox`):
 
 ```sh
 make flash
@@ -80,7 +114,8 @@ rustup +1.86.0 component add llvm-tools-preview
 ```
 
 Click the RESET button while holding the BOOT button of the Daisy Patch SM to
-enter the bootloader. Then call this make target:
+enter the bootloader. Then call this make target (legacy firmware; for the
+groovebox firmware use `make flash-dfu-groovebox`):
 
 ```sh
 make flash-dfu
@@ -113,8 +148,13 @@ Run the following command often to make sure no unnecessary heavy dependencies
 are brought in:
 
 ```sh
-make bloat
+make bloat            # legacy firmware
+make bloat-groovebox  # groovebox firmware
 ```
+
+The groovebox image additionally has a hard 120 KiB flash load gate
+(`.vector_table + .text + .rodata + .data` ≤ 122,880 bytes), enforced by
+`make check-groovebox-size` and in CI.
 
 ## Gerbers, BOM and CPL
 

@@ -61,3 +61,23 @@ check-groovebox-size: build-groovebox
 	@size -A $(GROOVEBOX_ELF) | awk -v limit=$(GROOVEBOX_SIZE_LIMIT) ' \
 		$$1 == ".vector_table" || $$1 == ".text" || $$1 == ".rodata" || $$1 == ".data" { total += $$2; printf "%s %d\n", $$1, $$2 } \
 		END { printf "groovebox load size: %d bytes (limit %d, headroom %d)\n", total, limit, limit - total; if (total > limit) exit 1 }'
+
+# Groovebox firmware (Kotekan). The plain flash/flash-dfu/bloat targets
+# above build the LEGACY arplus firmware; use these for the groovebox.
+# Same commands as the legacy ones plus the groovebox feature.
+# NOTE: not yet verified on hardware (no board was flashed while adding
+# these); they are correct by construction from the legacy targets.
+
+.PHONY: flash-groovebox
+flash-groovebox:
+	$(CARGO) run --release --features idle-measuring,groovebox
+
+.PHONY: flash-dfu-groovebox
+flash-dfu-groovebox:
+	$(CARGO) objcopy --release --features groovebox -- -O binary target/arplus-groovebox.bin
+	dfu-util -a 0 -s 0x08000000:leave -D target/arplus-groovebox.bin -d ,0483:df11
+
+.PHONY: bloat-groovebox
+bloat-groovebox:
+	$(CARGO) size --bin main --release --features groovebox -- -m
+	$(CARGO) bloat --release --features groovebox
