@@ -465,6 +465,115 @@ pub const TAIKO_KANE_KIT: KitDefinition = KitDefinition {
     ],
 };
 
+/// Arab culture kit (Phase 11, spec 4.4.3): "Skin", hand-played
+/// membranes at the center. Voice sketch from the spec: 1 large
+/// low membrane (udu-pot-like), 2 mid-low conga, 3 mid-high
+/// bongo, 4 dry wood click, 5 tuned blip (key/tongue), 6 metal
+/// shimmer. Roles keep the shared skeleton; the kotekan pair is
+/// bongo (upper) against rim click (lower) — the dum/tak contrast
+/// of spec 6.6.3 mapped onto low membrane vs edge click. Degrees
+/// are chosen for the home scale (Hijaz, cents
+/// 0/100/400/500/700/800/1000): tonic low with a pot-like pitch
+/// bend, fifth foundation, major-third/fourth pair, minor-sixth
+/// tongue, flat-second shimmer. Membranes are body-heavy with
+/// the lowest material biases of any kit; only the tongue and
+/// shimmer ring metallic.
+pub const SKIN_KIT: KitDefinition = KitDefinition {
+    name: "Skin",
+    voices: [
+        VoicePersonality {
+            // Large low membrane (udu pot): tonic, pitch bend.
+            base_size: 0.70,
+            scale_degree: 0,
+            octave: 0,
+            material_bias: 0.04,
+            mode_ratio_offset: -0.04,
+            exciter: 0.45,
+            body: 0.70,
+            sympathy_send: 0.45,
+            pitch_glide: 0.28,
+            pan: 0.0,
+            priority: 6,
+            role: Role::Colotomic,
+        },
+        VoicePersonality {
+            // Mid-low conga foundation on the fifth.
+            base_size: 0.50,
+            scale_degree: 4,
+            octave: 1,
+            material_bias: 0.06,
+            mode_ratio_offset: -0.02,
+            exciter: 0.65,
+            body: 0.55,
+            sympathy_send: 0.40,
+            pitch_glide: 0.08,
+            pan: -0.25,
+            priority: 5,
+            role: Role::Foundation,
+        },
+        VoicePersonality {
+            // Mid-high bongo, kotekan upper (major third).
+            base_size: 0.32,
+            scale_degree: 2,
+            octave: 2,
+            material_bias: 0.10,
+            mode_ratio_offset: 0.0,
+            exciter: 0.80,
+            body: 0.35,
+            sympathy_send: 0.30,
+            pitch_glide: 0.03,
+            pan: -0.40,
+            priority: 4,
+            role: Role::KotekanUpper,
+        },
+        VoicePersonality {
+            // Dry rim click, kotekan lower (fourth): the tak.
+            base_size: 0.16,
+            scale_degree: 3,
+            octave: 2,
+            material_bias: 0.25,
+            mode_ratio_offset: 0.04,
+            exciter: 0.92,
+            body: 0.10,
+            sympathy_send: 0.15,
+            pitch_glide: 0.0,
+            pan: 0.40,
+            priority: 4,
+            role: Role::KotekanLower,
+        },
+        VoicePersonality {
+            // Tuned tongue blip (minor sixth).
+            base_size: 0.30,
+            scale_degree: 5,
+            octave: 2,
+            material_bias: 0.45,
+            mode_ratio_offset: 0.05,
+            exciter: 0.65,
+            body: 0.20,
+            sympathy_send: 0.35,
+            pitch_glide: 0.04,
+            pan: 0.20,
+            priority: 2,
+            role: Role::Key,
+        },
+        VoicePersonality {
+            // Metal shimmer on the flat second, high register.
+            base_size: 0.18,
+            scale_degree: 1,
+            octave: 3,
+            material_bias: 0.50,
+            mode_ratio_offset: 0.10,
+            exciter: 0.50,
+            body: 0.28,
+            sympathy_send: 0.30,
+            pitch_glide: 0.05,
+            pan: -0.10,
+            priority: 1,
+            role: Role::Shimmer,
+        },
+    ],
+};
+
 #[derive(Clone, Copy, Debug)]
 pub struct MacroValues {
     pub tune: f32,
@@ -1467,6 +1576,18 @@ mod tests {
         // dBFS, worst case -8.5 dBFS, faintest sympathy ~7e-4
         // against 0.073 struck.
         measure_kit(&TAIKO_KANE_KIT, hirajoshi, [55.0, 164.8, 349.2]);
+    }
+
+    #[test]
+    fn skin_kit_levels_pitches_and_sympathy() {
+        // Phase 11 (Arab slice): Skin in its home tuning (Hijaz,
+        // cents 0/100/400/500/700/800/1000).
+        let hijaz = Tuning::new(55.0, &[0, 100, 400, 500, 700, 800, 1000]).unwrap();
+        assert_kit_pitches(&SKIN_KIT, hijaz, [55.0, 164.8, 277.2, 293.7, 349.2, 466.2]);
+        // Measured 2026-12-18: solo peaks -23/-24/-24/-24/-22/-22
+        // dBFS, worst case -9.5 dBFS, faintest sympathy ~4.5e-4
+        // against 0.071 struck.
+        measure_kit(&SKIN_KIT, hijaz, [55.0, 164.8, 349.2]);
     }
 
     #[test]

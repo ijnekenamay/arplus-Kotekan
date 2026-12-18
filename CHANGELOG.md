@@ -15,7 +15,8 @@ backwards compatibility.
   GROUP culture-sphere linkage (kit + scale group) and Phase 7
   tuning connection (scale degrees, slendro/pelog approximations),
   the Western Wood & Blip kit (Phase 9), and the Japanese
-  Taiko & Kane kit (Phase 10; remaining kits pending Phases 11-12).
+  Taiko & Kane kit (Phase 10), and the Arab Skin kit (Phase 11;
+  remaining kit pending Phase 12).
   Fix batches 1-9 (2026-12-18, see docs/AGENT_NOTES.md): CI with
   groovebox build and 120 KiB size gate; lookahead timing and single
   time source; external-clock robustness; gain normalization, gate

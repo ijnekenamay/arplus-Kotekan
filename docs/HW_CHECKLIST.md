@@ -158,3 +158,17 @@ with every result.
     over low / minimal triangle), sympathy present, external
     burst/drone bounded. Switch back to Microtonal, Metal
     unchanged.
+
+## Arab slice / Skin (Phase 11)
+
+25. GROUP to Arab: even-silhouette blinks pending, kit lands on
+    the next bar head with scale reset to Hijaz, previous kit
+    rings out. Voices: 1 large low membrane (55 Hz tonic, pot
+    pitch bend), 2 conga fifth, 3 bongo, 4 rim click (the tak),
+    5 tongue blip (349 Hz), 6 metal shimmer (466 Hz at Tune
+    center — tuner spot-check; Hijaz augmented second between
+    voices 3/4 region). Judge: membrane body vs Metal ring,
+    dum/tak contrast (low vs rim click), tongue/shimmer not
+    piercing, scenes (full / membranes / dum-tak skeleton /
+    tongue over low), sympathy present, external burst/drone
+    bounded. Switch back to Microtonal, Metal unchanged.
