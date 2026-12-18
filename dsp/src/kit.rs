@@ -250,6 +250,114 @@ pub const METAL_KIT: KitDefinition = KitDefinition {
     ],
 };
 
+/// Western culture kit (Phase 9, spec 4.4.3): "Wood & Blip", the
+/// minimal-house slice. Voice sketch from the spec: 1 short dry
+/// low, 2/3 wood, 4 click, 5/6 high tuned blips. Roles keep the
+/// shared template skeleton (colotomic / foundation / kotekan pair
+/// / key / shimmer) so templates, gate lengths, and scenes work
+/// unchanged; the kotekan pair is wood (upper) against click
+/// (lower), a complementary wood/click line. Degrees are chosen
+/// for the culture's home scale (Ionian): tonic low, fifth
+/// foundation, third/fifth wood-click pair, tonic/third blips.
+/// Sizes are small (short decays) and sympathy sends low: dry and
+/// sparse against Metal's long ring (spec 4.4.4 silhouette).
+pub const WOOD_BLIP_KIT: KitDefinition = KitDefinition {
+    name: "Wood & Blip",
+    voices: [
+        VoicePersonality {
+            // Short, dry low: tonic with a pitch-drop glide.
+            base_size: 0.35,
+            scale_degree: 0,
+            octave: 0,
+            material_bias: 0.08,
+            mode_ratio_offset: -0.04,
+            exciter: 0.55,
+            body: 0.45,
+            sympathy_send: 0.35,
+            pitch_glide: 0.30,
+            pan: 0.0,
+            priority: 6,
+            role: Role::Colotomic,
+        },
+        VoicePersonality {
+            // Wood foundation on the fifth.
+            base_size: 0.30,
+            scale_degree: 4,
+            octave: 1,
+            material_bias: 0.10,
+            mode_ratio_offset: -0.02,
+            exciter: 0.65,
+            body: 0.30,
+            sympathy_send: 0.30,
+            pitch_glide: 0.04,
+            pan: -0.20,
+            priority: 5,
+            role: Role::Foundation,
+        },
+        VoicePersonality {
+            // Wood block, kotekan upper (third).
+            base_size: 0.22,
+            scale_degree: 2,
+            octave: 2,
+            material_bias: 0.14,
+            mode_ratio_offset: 0.0,
+            exciter: 0.72,
+            body: 0.22,
+            sympathy_send: 0.20,
+            pitch_glide: 0.02,
+            pan: -0.40,
+            priority: 4,
+            role: Role::KotekanUpper,
+        },
+        VoicePersonality {
+            // Dry click, kotekan lower (fifth): hardest exciter,
+            // almost no body, shortest decay in the kit.
+            base_size: 0.05,
+            scale_degree: 4,
+            octave: 2,
+            material_bias: 0.28,
+            mode_ratio_offset: 0.06,
+            exciter: 0.95,
+            body: 0.05,
+            sympathy_send: 0.10,
+            pitch_glide: 0.0,
+            pan: 0.40,
+            priority: 4,
+            role: Role::KotekanLower,
+        },
+        VoicePersonality {
+            // Tuned blip on the tonic, two octaves over the low.
+            base_size: 0.18,
+            scale_degree: 0,
+            octave: 3,
+            material_bias: 0.38,
+            mode_ratio_offset: 0.04,
+            exciter: 0.82,
+            body: 0.10,
+            sympathy_send: 0.20,
+            pitch_glide: 0.03,
+            pan: 0.20,
+            priority: 2,
+            role: Role::Key,
+        },
+        VoicePersonality {
+            // High tuned blip (third), the shimmer role.
+            base_size: 0.15,
+            scale_degree: 2,
+            octave: 3,
+            material_bias: 0.48,
+            mode_ratio_offset: 0.08,
+            exciter: 0.78,
+            body: 0.12,
+            sympathy_send: 0.15,
+            pitch_glide: 0.05,
+            pan: -0.10,
+            priority: 1,
+            role: Role::Shimmer,
+        },
+    ],
+};
+
 #[derive(Clone, Copy, Debug)]
 pub struct MacroValues {
     pub tune: f32,
@@ -1016,6 +1124,160 @@ mod tests {
             }
             let tail_rms = libm::sqrtf(tail_energy / 48_000.0);
             assert!(tail_rms < 0.0005, "tune={tune}, tail RMS={tail_rms}");
+        }
+    }
+
+    #[test]
+    fn wood_blip_kit_levels_pitches_and_sympathy() {
+        // Phase 9 (Western slice): Wood & Blip in its home tuning
+        // (Ionian). Pitches follow the scale degrees exactly; solo
+        // peaks sit in the same musical band as Metal (batch 4);
+        // the worst case stays clear of clipping; sympathy rings
+        // faintly despite the dry, low-send personalities.
+        // Measured 2026-12-18: solo peaks at vel 255 are
+        // -32/-26/-28/-23/-24/-25 dBFS (voices 1-6), worst case
+        // (max macros, 50 ms retrigger) -12 dBFS, faintest
+        // sympathy activity ~1e-4 against 0.034 struck.
+        let ionian = Tuning::new(55.0, &[0, 200, 400, 500, 700, 900, 1100]).unwrap();
+        let expected_hz = [55.0, 164.8, 277.2, 329.6, 440.0, 554.4];
+        for (voice, want) in WOOD_BLIP_KIT.voices.iter().zip(expected_hz) {
+            let got = ionian.frequency(voice.scale_degree, voice.octave, 0.0);
+            assert!((got - want).abs() < 0.5, "got {got}, want {want}");
+        }
+        // Role skeleton matches the shared templates.
+        let roles: [Role; VOICE_COUNT] = WOOD_BLIP_KIT.voices.map(|voice| voice.role);
+        assert_eq!(
+            roles,
+            [
+                Role::Colotomic,
+                Role::Foundation,
+                Role::KotekanUpper,
+                Role::KotekanLower,
+                Role::Key,
+                Role::Shimmer,
+            ]
+        );
+
+        let mut solo_peaks = [0.0f32; VOICE_COUNT];
+        for voice in 0..VOICE_COUNT {
+            let mut memory = memory();
+            let mut engine = KitEngine::<6>::new(48_000.0, &mut memory, &WOOD_BLIP_KIT).unwrap();
+            engine.set_tuning(ionian).unwrap();
+            let mut random = TestRandom::new(7);
+            engine
+                .trigger_voice_with_velocity(voice, 255, 2.0, &mut random)
+                .unwrap();
+            for _ in 0..48_000 {
+                let (left, right) = engine.next_sample();
+                solo_peaks[voice] = solo_peaks[voice].max(left.abs()).max(right.abs());
+            }
+        }
+        for (voice, peak) in solo_peaks.iter().enumerate() {
+            assert!(
+                (0.01..=0.12).contains(peak),
+                "voice {voice} solo peak={peak}"
+            );
+        }
+
+        // Worst case: max macros, width 1, all voices retriggered
+        // every 50 ms, Tune at both ends.
+        for tune in [0.0, 1.0] {
+            let mut memory = memory();
+            let mut engine = KitEngine::<6>::new(48_000.0, &mut memory, &WOOD_BLIP_KIT).unwrap();
+            engine.set_tuning(ionian).unwrap();
+            engine
+                .set_macros(MacroValues {
+                    tune,
+                    material: 1.0,
+                    strike: 1.0,
+                    sympathy_body: 1.0,
+                    decay: 1.0,
+                    ombak: 1.0,
+                })
+                .unwrap();
+            engine.set_width(1.0).unwrap();
+            let mut random = TestRandom::new(1234);
+            let mut peak = 0.0f32;
+            for index in 0..192_000 {
+                if index % 2_400 == 0 {
+                    for voice in 0..VOICE_COUNT {
+                        engine
+                            .trigger_voice_with_velocity(voice, 255, 2.0, &mut random)
+                            .unwrap();
+                    }
+                }
+                let (left, right) = engine.next_sample();
+                assert!(left.is_finite() && right.is_finite());
+                peak = peak.max(left.abs()).max(right.abs());
+            }
+            assert!(peak < 0.5, "tune={tune}, worst-case peak={peak}");
+            for _ in 0..48_000 {
+                engine.next_sample();
+            }
+            let mut tail_energy = 0.0f32;
+            for _ in 0..48_000 {
+                let (left, _) = engine.next_sample();
+                tail_energy += left * left;
+            }
+            let tail_rms = libm::sqrtf(tail_energy / 48_000.0);
+            assert!(tail_rms < 0.0005, "tune={tune}, tail RMS={tail_rms}");
+        }
+
+        // Sympathy: strike the low, the rest ring faintly (spec
+        // 4.3.4) even with this kit's low sends.
+        let mut sympathy_memory = memory();
+        let mut engine =
+            KitEngine::<6>::new(48_000.0, &mut sympathy_memory, &WOOD_BLIP_KIT).unwrap();
+        engine.set_tuning(ionian).unwrap();
+        engine
+            .set_macros(MacroValues {
+                sympathy_body: 1.0,
+                decay: 1.0,
+                ..MacroValues::default()
+            })
+            .unwrap();
+        let mut random = TestRandom::new(7);
+        engine
+            .trigger_voice_with_velocity(0, 255, 2.0, &mut random)
+            .unwrap();
+        let mut peak_activity = [0.0f32; VOICE_COUNT];
+        for index in 0..96_000 {
+            engine.next_sample();
+            if index % 480 == 0 {
+                for (peak, level) in peak_activity.iter_mut().zip(engine.voice_activity()) {
+                    *peak = peak.max(level);
+                }
+            }
+        }
+        assert!(peak_activity[0] > 0.01, "struck activity={peak_activity:?}");
+        for (voice, activity) in peak_activity.iter().enumerate().skip(1) {
+            assert!(
+                *activity > 0.00005,
+                "voice {voice} did not ring sympathetically: {peak_activity:?}"
+            );
+            assert!(
+                *activity < peak_activity[0] * 0.25,
+                "voice {voice} sympathy too loud: {peak_activity:?}"
+            );
+        }
+
+        // External excitation stays bounded on this kit too
+        // (batch 6.5 budget limiter, resonant sustained input).
+        for frequency in [55.0, 164.8, 440.0] {
+            let mut external_memory = memory();
+            let mut engine =
+                KitEngine::<6>::new(95_586.0, &mut external_memory, &WOOD_BLIP_KIT).unwrap();
+            engine.set_tuning(ionian).unwrap();
+            let mut peak = 0.0f32;
+            for index in 0..95_586 {
+                let input =
+                    libm::sinf(2.0 * core::f32::consts::PI * frequency * index as f32 / 95_586.0);
+                engine.inject_external_excitation(input);
+                let (left, right) = engine.next_sample();
+                assert!(left.is_finite() && right.is_finite());
+                peak = peak.max(left.abs()).max(right.abs());
+            }
+            assert!(peak < 0.9, "external {frequency} Hz peak={peak}");
         }
     }
 
