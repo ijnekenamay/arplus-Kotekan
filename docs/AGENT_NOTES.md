@@ -833,4 +833,7 @@ three recommended parameters as a separate batch.
   curve, same ceiling, continuity test added. Modal
   Nyquist fade squared. Output limiters were identity at
   typical/worst peaks, so they were not the distortion
-  source. Bin 113,152 B SHA-256 516b7c1d91fabbb2f09e943f2b733174668b8aa0d5260be4ce78e640bfeef33e.
+  source. Catmull-Rom upsampling replaced with 4x polyphase
+  windowed-sinc (audit: images -29..-14 dBc at 5-8 kHz;
+  sinc ~-60 dBc, ~32 MAC/frame). Bin 113,344 B SHA-256
+  44ba6d918a09ca82ce9469f8aacf39fd36bc9a1decd7ce3f9869088996255b99.

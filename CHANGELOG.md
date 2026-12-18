@@ -21,8 +21,10 @@ backwards compatibility.
   with a continuity/monotonicity regression test. Modal
   Nyquist fade squared (stronger suppression of partials in
   the 6.5-10 kHz fade band at quarter rate). Level-test
-  bounds scaled x1.41. New `kotekan-groovebox.bin`
-  (113,152 bytes).
+  bounds scaled x1.41. Catmull-Rom upsampling replaced
+  with 4x polyphase windowed-sinc (16 taps/phase, images
+  roughly -60 dBc vs -29..-14 dBc). New
+  `kotekan-groovebox.bin` (113,344 bytes).
 
 * Kotekan: hardware round 10 gain-up — owner auditioned the
   round-9 bin on hardware and asked for more level. Mix gain,

@@ -153,9 +153,12 @@ mod app {
         /// (23,896 Hz) puts the engine at ~1.4x legacy cost
         /// instead of ~2.8x; kit lowpass cutoffs are <= 9 kHz,
         /// under the 11.9 kHz engine Nyquist. Cubic (not
-        /// linear) interpolation keeps upsampling images down.
-        /// One engine sample of latency (~42 us) is inaudible.
-        interp_hist: [(f32, f32); 3],
+        /// Round 11: 4x polyphase windowed-sinc interpolation
+        /// (16 taps/phase) replaces Catmull-Rom, whose images
+        /// of 5-8 kHz content were only -29..-14 dBc (audit
+        /// simulation) -- an always-present inharmonic sheen.
+        /// ~8 engine samples of latency (~0.33 ms) is inaudible.
+        interp_hist: [(f32, f32); 16],
         /// Last snapshot actually applied to the engine; trigger
         /// application skips the setter chain when unchanged
         /// (routing is the expensive part in the audio ISR).
@@ -326,17 +329,11 @@ mod app {
                     self.engine.inject_external_excitation(excitation);
                 }
                 let current = self.engine.next_sample();
-                // Catmull-Rom segment hist[1] -> hist[2] with
-                // neighbours hist[0] and the new sample.
-                let [p0, p1, p2] = self.interp_hist;
+                self.interp_hist.copy_within(1.., 0);
+                self.interp_hist[15] = current;
                 for (offset, frame) in group.iter_mut().enumerate() {
-                    let t = offset as f32 * 0.25;
-                    *frame = (
-                        catmull_rom(p0.0, p1.0, p2.0, current.0, t),
-                        catmull_rom(p0.1, p1.1, p2.1, current.1, t),
-                    );
+                    *frame = polyphase_upsample(&self.interp_hist, offset);
                 }
-                self.interp_hist = [p1, p2, current];
             }
             // Startup mute + fade-in: the first ~0.25 s after audio
             // start is silent, then gain ramps over ~0.25 s, so a
@@ -366,18 +363,51 @@ mod app {
         }
     }
 
-    /// Catmull-Rom cubic interpolation between p1 (t=0) and
-    /// p2 (t=1) with neighbours p0/p3. Much lower upsampling
-    /// images than linear interpolation at negligible cost
-    /// (a few multiplies per output frame, stereo).
+    /// 4x polyphase windowed-sinc upsampling coefficients
+    /// (Blackman window, 10.5 kHz cutoff at the 23,896 Hz
+    /// engine rate, each phase normalized to unity DC gain).
+    /// Replaces Catmull-Rom (round 11 distortion audit: its
+    /// first image of 5-8 kHz content was only -29..-14 dBc,
+    /// returning exciter/mechanical-noise HF as inharmonic
+    /// 15.9-18.9 kHz sheen; windowed sinc pushes images to
+    /// roughly -60 dBc). 16 taps/phase stereo is ~32 MAC per
+    /// output frame, negligible against the block budget.
     #[cfg(feature = "groovebox")]
-    fn catmull_rom(p0: f32, p1: f32, p2: f32, p3: f32, t: f32) -> f32 {
-        let t2 = t * t;
-        let t3 = t2 * t;
-        0.5 * ((2.0 * p1)
-            + (-p0 + p2) * t
-            + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t2
-            + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * t3)
+    const POLYPHASE: [[f32; 16]; 4] = [
+        [
+            -0.0000000, -0.0006841, 0.0047210, -0.0162485, 0.0387184, -0.0704483, 0.1022903,
+            0.8787854, 0.1183015, -0.0949632, 0.0619082, -0.0318878, 0.0122979, -0.0031463,
+            0.0003555, 0.0000000,
+        ],
+        [
+            -0.0000000, -0.0008571, 0.0043980, -0.0111765, 0.0169370, -0.0063857, -0.0661446,
+            0.7997814, 0.3674987, -0.1540656, 0.0707546, -0.0268950, 0.0070343, -0.0007109,
+            -0.0001687, -0.0000000,
+        ],
+        [
+            -0.0000000, -0.0006450, 0.0022301, -0.0020207, -0.0084488, 0.0465295, -0.1516043,
+            0.6139593, 0.6139593, -0.1516043, 0.0465295, -0.0084488, -0.0020207, 0.0022301,
+            -0.0006450, -0.0000000,
+        ],
+        [
+            -0.0000000, -0.0001687, -0.0007109, 0.0070343, -0.0268950, 0.0707546, -0.1540656,
+            0.3674987, 0.7997814, -0.0661446, -0.0063857, 0.0169370, -0.0111765, 0.0043980,
+            -0.0008571, -0.0000000,
+        ],
+    ];
+
+    /// One upsampled frame: `phase` 0..4 interpolates between
+    /// hist[7] and hist[8] (8 engine samples of latency).
+    #[cfg(feature = "groovebox")]
+    fn polyphase_upsample(hist: &[(f32, f32); 16], phase: usize) -> (f32, f32) {
+        let coeffs = &POLYPHASE[phase];
+        let mut left = 0.0f32;
+        let mut right = 0.0f32;
+        for (sample, coeff) in hist.iter().zip(coeffs.iter()) {
+            left += sample.0 * coeff;
+            right += sample.1 * coeff;
+        }
+        (left, right)
     }
 
     /// Startup mute/fade gain from the audio sample cursor:
@@ -564,7 +594,7 @@ mod app {
             core::ptr::write(core::ptr::addr_of_mut!((*slot).last_activity_tick), 0);
             core::ptr::write(
                 core::ptr::addr_of_mut!((*slot).interp_hist),
-                [(0.0, 0.0); 3],
+                [(0.0, 0.0); 16],
             );
             core::ptr::write(core::ptr::addr_of_mut!((*slot).last_snapshot), None);
         }
