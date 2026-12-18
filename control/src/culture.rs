@@ -3,9 +3,10 @@
 //! which links a kit and a scale group. SCALE then cycles every
 //! scale across all groups without changing the kit.
 //!
-//! Metal (microtonal) and Wood & Blip (Western, Phase 9) kits
-//! exist; the remaining cultures map to the Metal kit definition
-//! until their slices land (Phases 10-12), but their scale group
+//! Metal (microtonal), Wood & Blip (Western, Phase 9), and
+//! Taiko & Kane (Japanese, Phase 10) kits exist; the remaining
+//! cultures map to the Metal kit definition
+//! until their slices land (Phases 11-12), but their scale group
 //! applies immediately, so GROUP is audibly meaningful today.
 //! Adding a kit later is a table change here (one `kit` field),
 //! not a code change.
@@ -13,7 +14,9 @@
 use arplus_dsp::kit::Tuning;
 
 use crate::scales::{GroupId, Scales};
-use crate::sequencer::{SequencerKit, METAL_SEQUENCER_KIT, WOOD_BLIP_SEQUENCER_KIT};
+use crate::sequencer::{
+    SequencerKit, METAL_SEQUENCER_KIT, TAIKO_KANE_SEQUENCER_KIT, WOOD_BLIP_SEQUENCER_KIT,
+};
 
 /// Kit tonic reference. Voice 0 of the Metal kit sits on the tonic
 /// (degree 0, octave 0); the sympathy bus modes are 2x/4x/6x this.
@@ -87,7 +90,7 @@ pub const CULTURES: [CultureSphere; 5] = [
     CultureSphere {
         name: "Japanese",
         kit_name: "Taiko & Kane",
-        kit: METAL_SEQUENCER_KIT, // Phase 10
+        kit: TAIKO_KANE_SEQUENCER_KIT,
         scale_group: GroupId::Japanese,
         default_scale: 0, // Hirajoshi (spec 5 example)
         silhouette: silhouette(0b1001_0010),
@@ -200,8 +203,8 @@ mod tests {
     #[test]
     fn western_culture_plays_wood_blip_kit() {
         // Phase 9: the Western slice drops its own kit into the
-        // table; the remaining cultures still fall back to Metal
-        // until Phases 10-12.
+        // table; Arab/Indian still fall back to Metal until
+        // Phases 11-12 (Japanese landed in Phase 10).
         let western = &CULTURES[0];
         assert_eq!(western.name, "Western");
         assert_eq!(western.kit_name, "Wood & Blip");
@@ -215,10 +218,28 @@ mod tests {
         {
             assert_ne!(mask & 0b00_0001, 0, "scene {mask:06b} drops voice 0");
         }
-        for culture in &CULTURES[1..4] {
+        for culture in &CULTURES[1..3] {
             assert_eq!(culture.kit.definition.name, "Metal", "{}", culture.name);
         }
         assert_eq!(CULTURES[STARTUP_CULTURE].kit.definition.name, "Metal");
+    }
+
+    #[test]
+    fn japanese_culture_plays_taiko_kane_kit() {
+        // Phase 10: the Japanese slice drops its own kit into the
+        // table; every scene keeps the colotomic low (spec 6.5).
+        let japanese = &CULTURES[3];
+        assert_eq!(japanese.name, "Japanese");
+        assert_eq!(japanese.kit_name, "Taiko & Kane");
+        assert_eq!(japanese.kit.definition.name, "Taiko & Kane");
+        for mask in japanese
+            .kit
+            .scene_masks
+            .iter()
+            .take(japanese.kit.scene_count as usize)
+        {
+            assert_ne!(mask & 0b00_0001, 0, "scene {mask:06b} drops voice 0");
+        }
     }
 
     #[test]

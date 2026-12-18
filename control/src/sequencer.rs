@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Fixed-capacity, host-testable sequencing transforms for the groovebox.
 
-use arplus_dsp::kit::{KitDefinition, Role, METAL_KIT, VOICE_COUNT, WOOD_BLIP_KIT};
+use arplus_dsp::kit::{KitDefinition, Role, METAL_KIT, TAIKO_KANE_KIT, VOICE_COUNT, WOOD_BLIP_KIT};
 
 pub const STEPS_PER_BAR: u8 = 16;
 pub const MAX_SCENES: usize = 8;
@@ -217,6 +217,18 @@ pub const METAL_SEQUENCER_KIT: SequencerKit = SequencerKit {
 pub const WOOD_BLIP_SEQUENCER_KIT: SequencerKit = SequencerKit {
     definition: WOOD_BLIP_KIT,
     scene_masks: [0b11_1111, 0b00_1111, 0b11_0101, 0b10_0101, 0, 0, 0, 0],
+    scene_count: 4,
+    colotomic_voices: [Some(5), Some(1), Some(0)],
+};
+
+/// Japanese slice (Phase 10): Taiko & Kane. Scenes: full kit,
+/// taiko trio + wood (skin/wood groove without bells), kane and
+/// shimmer over the large taiko, and a minimal low/shime/kane
+/// triangle. Every scene keeps voice 0 (spec 6.5); colotomic
+/// hierarchy mirrors Metal.
+pub const TAIKO_KANE_SEQUENCER_KIT: SequencerKit = SequencerKit {
+    definition: TAIKO_KANE_KIT,
+    scene_masks: [0b11_1111, 0b00_1111, 0b11_0001, 0b01_0101, 0, 0, 0, 0],
     scene_count: 4,
     colotomic_voices: [Some(5), Some(1), Some(0)],
 };

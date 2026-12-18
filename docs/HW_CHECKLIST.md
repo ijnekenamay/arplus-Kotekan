@@ -144,3 +144,17 @@ with every result.
     enough (full / groove / blips / minimal), sympathy faint but
     present, external burst/drone input bounded. Switch back to
     Microtonal and confirm Metal is unchanged.
+
+## Japanese slice / Taiko & Kane (Phase 10)
+
+24. GROUP to Japanese: silhouette (3+3+2) blinks pending, kit
+    lands on the next bar head with scale reset to Hirajoshi,
+    previous kit rings out. Voices: 1 large taiko (55 Hz tonic),
+    2 mid taiko (fifth), 3 shime skin, 4 wood, 5 kane bell
+    (349 Hz), 6 high metal (440 Hz at Tune center — tuner
+    spot-check). Judge: skin/wood body against Metal's ring,
+    kane bell not piercing, shime/wood kotekan pair reads as
+    complementary line, scenes (full / skin-wood groove / bells
+    over low / minimal triangle), sympathy present, external
+    burst/drone bounded. Switch back to Microtonal, Metal
+    unchanged.

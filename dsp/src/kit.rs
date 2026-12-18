@@ -358,6 +358,113 @@ pub const WOOD_BLIP_KIT: KitDefinition = KitDefinition {
     ],
 };
 
+/// Japanese culture kit (Phase 10, spec 4.4.3): "Taiko & Kane".
+/// Voice sketch from the spec: 1 large taiko low, 2 mid taiko,
+/// 3 shime-daiko high skin, 4 wood, 5 kane (metal bell), 6 high
+/// metal. Roles keep the shared skeleton; the kotekan pair is
+/// shime skin (upper) against wood (lower). Degrees are chosen
+/// for the home scale (Hirajoshi, cents 0/200/300/700/800):
+/// tonic low, fifth foundation, second/third pair, flattened
+/// sixth kane, tonic shimmer two registers up. Skin voices are
+/// large-bodied with low material bias; the kane pair carries the
+/// metal ring and the sympathy sends, so the kit reads as skin
+/// and wood punctuated by bell metal.
+pub const TAIKO_KANE_KIT: KitDefinition = KitDefinition {
+    name: "Taiko & Kane",
+    voices: [
+        VoicePersonality {
+            // Large taiko: tonic, biggest body in the kit.
+            base_size: 0.85,
+            scale_degree: 0,
+            octave: 0,
+            material_bias: 0.05,
+            mode_ratio_offset: -0.03,
+            exciter: 0.50,
+            body: 0.65,
+            sympathy_send: 0.50,
+            pitch_glide: 0.10,
+            pan: 0.0,
+            priority: 6,
+            role: Role::Colotomic,
+        },
+        VoicePersonality {
+            // Mid taiko foundation on the fifth.
+            base_size: 0.60,
+            scale_degree: 3,
+            octave: 1,
+            material_bias: 0.08,
+            mode_ratio_offset: -0.02,
+            exciter: 0.60,
+            body: 0.50,
+            sympathy_send: 0.40,
+            pitch_glide: 0.05,
+            pan: -0.20,
+            priority: 5,
+            role: Role::Foundation,
+        },
+        VoicePersonality {
+            // Shime-daiko: tight high skin, kotekan upper.
+            base_size: 0.35,
+            scale_degree: 1,
+            octave: 2,
+            material_bias: 0.12,
+            mode_ratio_offset: 0.0,
+            exciter: 0.80,
+            body: 0.30,
+            sympathy_send: 0.30,
+            pitch_glide: 0.02,
+            pan: -0.40,
+            priority: 4,
+            role: Role::KotekanUpper,
+        },
+        VoicePersonality {
+            // Wood (hyoshigi-like), kotekan lower: dry, hard.
+            base_size: 0.22,
+            scale_degree: 2,
+            octave: 2,
+            material_bias: 0.20,
+            mode_ratio_offset: 0.02,
+            exciter: 0.88,
+            body: 0.18,
+            sympathy_send: 0.20,
+            pitch_glide: 0.0,
+            pan: 0.40,
+            priority: 4,
+            role: Role::KotekanLower,
+        },
+        VoicePersonality {
+            // Kane bell: flattened sixth, long metal ring.
+            base_size: 0.45,
+            scale_degree: 4,
+            octave: 2,
+            material_bias: 0.50,
+            mode_ratio_offset: 0.06,
+            exciter: 0.70,
+            body: 0.25,
+            sympathy_send: 0.45,
+            pitch_glide: 0.03,
+            pan: 0.20,
+            priority: 2,
+            role: Role::Key,
+        },
+        VoicePersonality {
+            // High metal shimmer on the tonic.
+            base_size: 0.16,
+            scale_degree: 0,
+            octave: 3,
+            material_bias: 0.45,
+            mode_ratio_offset: 0.10,
+            exciter: 0.45,
+            body: 0.22,
+            sympathy_send: 0.35,
+            pitch_glide: 0.05,
+            pan: -0.10,
+            priority: 1,
+            role: Role::Shimmer,
+        },
+    ],
+};
+
 #[derive(Clone, Copy, Debug)]
 pub struct MacroValues {
     pub tune: f32,
@@ -1155,25 +1262,17 @@ mod tests {
         }
     }
 
-    #[test]
-    fn wood_blip_kit_levels_pitches_and_sympathy() {
-        // Phase 9 (Western slice): Wood & Blip in its home tuning
-        // (Ionian). Pitches follow the scale degrees exactly; solo
-        // peaks sit in the same musical band as Metal (batch 4);
-        // the worst case stays clear of clipping; sympathy rings
-        // faintly despite the dry, low-send personalities.
-        // Measured 2026-12-18: solo peaks at vel 255 are
-        // -32/-26/-28/-23/-24/-25 dBFS (voices 1-6), worst case
-        // (max macros, 50 ms retrigger) -12 dBFS, faintest
-        // sympathy activity ~1e-4 against 0.034 struck.
-        let ionian = Tuning::new(55.0, &[0, 200, 400, 500, 700, 900, 1100]).unwrap();
-        let expected_hz = [55.0, 164.8, 277.2, 329.6, 440.0, 554.4];
-        for (voice, want) in WOOD_BLIP_KIT.voices.iter().zip(expected_hz) {
-            let got = ionian.frequency(voice.scale_degree, voice.octave, 0.0);
-            assert!((got - want).abs() < 0.5, "got {got}, want {want}");
-        }
-        // Role skeleton matches the shared templates.
-        let roles: [Role; VOICE_COUNT] = WOOD_BLIP_KIT.voices.map(|voice| voice.role);
+    /// Shared kit measurement (Phases 9-12): solo peaks at vel 255
+    /// in the kit's home tuning, worst-case retrigger peak and tail,
+    /// faintest sympathy activity against the struck voice, and
+    /// bounded sustained external excitation. Asserts the batch 4 /
+    /// 6.5 / sound-batch bars; returns the numbers for the record.
+    fn measure_kit(
+        kit: &KitDefinition,
+        tuning: Tuning,
+        external_frequencies: [f32; 3],
+    ) -> ([f32; VOICE_COUNT], f32, f32, f32) {
+        let roles: [Role; VOICE_COUNT] = kit.voices.map(|voice| voice.role);
         assert_eq!(
             roles,
             [
@@ -1183,36 +1282,40 @@ mod tests {
                 Role::KotekanLower,
                 Role::Key,
                 Role::Shimmer,
-            ]
+            ],
+            "{} role skeleton",
+            kit.name
         );
-
         let mut solo_peaks = [0.0f32; VOICE_COUNT];
         for voice in 0..VOICE_COUNT {
             let mut memory = memory();
-            let mut engine = KitEngine::<6>::new(48_000.0, &mut memory, &WOOD_BLIP_KIT).unwrap();
-            engine.set_tuning(ionian).unwrap();
+            let mut engine = KitEngine::<6>::new(48_000.0, &mut memory, kit).unwrap();
+            engine.set_tuning(tuning).unwrap();
             let mut random = TestRandom::new(7);
             engine
                 .trigger_voice_with_velocity(voice, 255, 2.0, &mut random)
                 .unwrap();
             for _ in 0..48_000 {
                 let (left, right) = engine.next_sample();
+                assert!(left.is_finite() && right.is_finite());
                 solo_peaks[voice] = solo_peaks[voice].max(left.abs()).max(right.abs());
             }
         }
         for (voice, peak) in solo_peaks.iter().enumerate() {
             assert!(
                 (0.01..=0.12).contains(peak),
-                "voice {voice} solo peak={peak}"
+                "{} voice {voice} solo peak={peak}",
+                kit.name
             );
         }
 
         // Worst case: max macros, width 1, all voices retriggered
-        // every 50 ms, Tune at both ends.
+        // every 50 ms, Tune at both ends; tail must decay.
+        let mut worst_peak = 0.0f32;
         for tune in [0.0, 1.0] {
             let mut memory = memory();
-            let mut engine = KitEngine::<6>::new(48_000.0, &mut memory, &WOOD_BLIP_KIT).unwrap();
-            engine.set_tuning(ionian).unwrap();
+            let mut engine = KitEngine::<6>::new(48_000.0, &mut memory, kit).unwrap();
+            engine.set_tuning(tuning).unwrap();
             engine
                 .set_macros(MacroValues {
                     tune,
@@ -1238,7 +1341,8 @@ mod tests {
                 assert!(left.is_finite() && right.is_finite());
                 peak = peak.max(left.abs()).max(right.abs());
             }
-            assert!(peak < 0.5, "tune={tune}, worst-case peak={peak}");
+            assert!(peak < 0.5, "{} tune={tune} worst peak={peak}", kit.name);
+            worst_peak = worst_peak.max(peak);
             for _ in 0..48_000 {
                 engine.next_sample();
             }
@@ -1248,15 +1352,17 @@ mod tests {
                 tail_energy += left * left;
             }
             let tail_rms = libm::sqrtf(tail_energy / 48_000.0);
-            assert!(tail_rms < 0.0005, "tune={tune}, tail RMS={tail_rms}");
+            assert!(
+                tail_rms < 0.0005,
+                "{} tune={tune} tail RMS={tail_rms}",
+                kit.name
+            );
         }
 
-        // Sympathy: strike the low, the rest ring faintly (spec
-        // 4.3.4) even with this kit's low sends.
+        // Sympathy: strike the low, the rest ring faintly (spec 4.3.4).
         let mut sympathy_memory = memory();
-        let mut engine =
-            KitEngine::<6>::new(48_000.0, &mut sympathy_memory, &WOOD_BLIP_KIT).unwrap();
-        engine.set_tuning(ionian).unwrap();
+        let mut engine = KitEngine::<6>::new(48_000.0, &mut sympathy_memory, kit).unwrap();
+        engine.set_tuning(tuning).unwrap();
         engine
             .set_macros(MacroValues {
                 sympathy_body: 1.0,
@@ -1277,25 +1383,31 @@ mod tests {
                 }
             }
         }
-        assert!(peak_activity[0] > 0.01, "struck activity={peak_activity:?}");
+        assert!(
+            peak_activity[0] > 0.01,
+            "{} struck activity={peak_activity:?}",
+            kit.name
+        );
+        let mut faintest = f32::MAX;
         for (voice, activity) in peak_activity.iter().enumerate().skip(1) {
             assert!(
                 *activity > 0.00005,
-                "voice {voice} did not ring sympathetically: {peak_activity:?}"
+                "{} voice {voice} did not ring sympathetically: {peak_activity:?}",
+                kit.name
             );
             assert!(
                 *activity < peak_activity[0] * 0.25,
-                "voice {voice} sympathy too loud: {peak_activity:?}"
+                "{} voice {voice} sympathy too loud: {peak_activity:?}",
+                kit.name
             );
+            faintest = faintest.min(*activity);
         }
 
-        // External excitation stays bounded on this kit too
-        // (batch 6.5 budget limiter, resonant sustained input).
-        for frequency in [55.0, 164.8, 440.0] {
+        // External excitation stays bounded (batch 6.5 budget limiter).
+        for frequency in external_frequencies {
             let mut external_memory = memory();
-            let mut engine =
-                KitEngine::<6>::new(95_586.0, &mut external_memory, &WOOD_BLIP_KIT).unwrap();
-            engine.set_tuning(ionian).unwrap();
+            let mut engine = KitEngine::<6>::new(95_586.0, &mut external_memory, kit).unwrap();
+            engine.set_tuning(tuning).unwrap();
             let mut peak = 0.0f32;
             for index in 0..95_586 {
                 let input =
@@ -1305,8 +1417,56 @@ mod tests {
                 assert!(left.is_finite() && right.is_finite());
                 peak = peak.max(left.abs()).max(right.abs());
             }
-            assert!(peak < 0.9, "external {frequency} Hz peak={peak}");
+            assert!(
+                peak < 0.9,
+                "{} external {frequency} Hz peak={peak}",
+                kit.name
+            );
         }
+        (solo_peaks, worst_peak, faintest, peak_activity[0])
+    }
+
+    fn assert_kit_pitches(kit: &KitDefinition, tuning: Tuning, expected_hz: [f32; VOICE_COUNT]) {
+        for (voice, want) in kit.voices.iter().zip(expected_hz) {
+            let got = tuning.frequency(voice.scale_degree, voice.octave, 0.0);
+            assert!(
+                (got - want).abs() < 0.5,
+                "{} pitch got {got}, want {want}",
+                kit.name
+            );
+        }
+    }
+
+    #[test]
+    fn wood_blip_kit_levels_pitches_and_sympathy() {
+        // Phase 9 (Western slice): Wood & Blip in its home tuning
+        // (Ionian). Measured 2026-12-18: solo peaks at vel 255 are
+        // -32/-26/-28/-23/-24/-25 dBFS (voices 1-6), worst case
+        // (max macros, 50 ms retrigger) -12 dBFS, faintest
+        // sympathy activity ~1e-4 against 0.034 struck.
+        let ionian = Tuning::new(55.0, &[0, 200, 400, 500, 700, 900, 1100]).unwrap();
+        assert_kit_pitches(
+            &WOOD_BLIP_KIT,
+            ionian,
+            [55.0, 164.8, 277.2, 329.6, 440.0, 554.4],
+        );
+        measure_kit(&WOOD_BLIP_KIT, ionian, [55.0, 164.8, 440.0]);
+    }
+
+    #[test]
+    fn taiko_kane_kit_levels_pitches_and_sympathy() {
+        // Phase 10 (Japanese slice): Taiko & Kane in its home
+        // tuning (Hirajoshi, cents 0/200/300/700/800).
+        let hirajoshi = Tuning::new(55.0, &[0, 200, 300, 700, 800]).unwrap();
+        assert_kit_pitches(
+            &TAIKO_KANE_KIT,
+            hirajoshi,
+            [55.0, 164.8, 246.9, 261.6, 349.2, 440.0],
+        );
+        // Measured 2026-12-18: solo peaks -23/-22/-25/-25/-23/-21
+        // dBFS, worst case -8.5 dBFS, faintest sympathy ~7e-4
+        // against 0.073 struck.
+        measure_kit(&TAIKO_KANE_KIT, hirajoshi, [55.0, 164.8, 349.2]);
     }
 
     #[test]
