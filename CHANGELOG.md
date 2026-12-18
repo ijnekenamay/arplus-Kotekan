@@ -44,6 +44,11 @@ backwards compatibility.
   Euclidean distribution (foundation no longer four-on-the-floor)
   and Density morphs each role's hit count along a nested
   priority order instead of threshold thinning.
+  Phrase lock + loop window batch: STEREO tap freezes the
+  current phrase (Pocket stays live, culture/scale switches
+  replay the frozen notes), STEREO+ARP/GROUP narrows the loop
+  to 12/8/6/4 steps or 2/1 bars (Euclidean recompute unlocked,
+  exact crop locked); lock and window persist (GBST v3).
 
 ## 1.0.1
 
