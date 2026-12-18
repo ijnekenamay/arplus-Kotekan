@@ -126,6 +126,14 @@ pub(crate) struct ModalMode {
     coefficient: f32,
     radius_squared: f32,
     input_gain: f32,
+    /// Targets the coefficients slew toward per sample, so a
+    /// retrigger with changed macros (Material/Tune/Decay) does not
+    /// jump the pole positions of a ringing mode and click
+    /// (review D-7). Snapped instantly only while the mode state is
+    /// exactly at rest, where a jump cannot click.
+    target_coefficient: f32,
+    target_radius_squared: f32,
+    target_input_gain: f32,
     y1: f32,
     y2: f32,
 }
@@ -136,6 +144,9 @@ impl ModalMode {
             coefficient: 0.0,
             radius_squared: 0.0,
             input_gain: 0.0,
+            target_coefficient: 0.0,
+            target_radius_squared: 0.0,
+            target_input_gain: 0.0,
             y1: 0.0,
             y2: 0.0,
         }
@@ -145,8 +156,12 @@ impl ModalMode {
         let radius = libm::expf(-LN_1000 / (sample_rate * decay_seconds));
         let frequency = frequency.min(sample_rate * 0.45);
         let theta = TWO_PI * frequency / sample_rate;
-        self.coefficient = 2.0 * radius * libm::cosf(theta);
-        self.radius_squared = radius * radius;
+        self.target_coefficient = 2.0 * radius * libm::cosf(theta);
+        self.target_radius_squared = radius * radius;
+        if self.y1 == 0.0 && self.y2 == 0.0 {
+            self.coefficient = self.target_coefficient;
+            self.radius_squared = self.target_radius_squared;
+        }
         // sin(theta) for the gain normalizations below; the frequency clamp
         // above keeps theta inside (0, 0.9*pi), so this stays positive.
         libm::sinf(theta).max(1e-6)
@@ -163,7 +178,10 @@ impl ModalMode {
         peak: f32,
     ) {
         let sin_theta = self.configure_poles(frequency, decay_seconds, sample_rate);
-        self.input_gain = peak * sin_theta;
+        self.target_input_gain = peak * sin_theta;
+        if self.y1 == 0.0 && self.y2 == 0.0 {
+            self.input_gain = self.target_input_gain;
+        }
     }
 
     /// Configure for continuous drive: the steady-state gain at resonance
@@ -178,10 +196,19 @@ impl ModalMode {
     ) {
         let radius = libm::expf(-LN_1000 / (sample_rate * decay_seconds));
         let sin_theta = self.configure_poles(frequency, decay_seconds, sample_rate);
-        self.input_gain = peak_gain * (1.0 - radius) * 2.0 * sin_theta;
+        self.target_input_gain = peak_gain * (1.0 - radius) * 2.0 * sin_theta;
+        if self.y1 == 0.0 && self.y2 == 0.0 {
+            self.input_gain = self.target_input_gain;
+        }
     }
 
     pub(crate) fn tick(&mut self, input: f32) -> f32 {
+        // Slew coefficients toward their targets (~10 ms time
+        // constant at 48 kHz); no transcendentals per sample.
+        const SLEW: f32 = 0.002;
+        self.coefficient += (self.target_coefficient - self.coefficient) * SLEW;
+        self.radius_squared += (self.target_radius_squared - self.radius_squared) * SLEW;
+        self.input_gain += (self.target_input_gain - self.input_gain) * SLEW;
         let output =
             self.coefficient * self.y1 - self.radius_squared * self.y2 + self.input_gain * input;
         self.y2 = self.y1;
@@ -206,6 +233,7 @@ impl ModalMode {
 #[derive(Clone, Copy)]
 struct Allpass {
     coefficient: f32,
+    target_coefficient: f32,
     x1: f32,
     y1: f32,
 }
@@ -214,12 +242,14 @@ impl Allpass {
     const fn new() -> Self {
         Self {
             coefficient: 0.0,
+            target_coefficient: 0.0,
             x1: 0.0,
             y1: 0.0,
         }
     }
 
     fn tick(&mut self, input: f32) -> f32 {
+        self.coefficient += (self.target_coefficient - self.coefficient) * 0.002;
         let output = self.coefficient * input + self.x1 - self.coefficient * self.y1;
         self.x1 = input;
         self.y1 = output;
@@ -247,7 +277,7 @@ pub struct Percussion<const MODES: usize = 6> {
     target_frequency: f32,
     glide_samples: usize,
     glide_remaining: usize,
-    glide_step: f32,
+    glide_initial_delay: f32,
     glide_depth: f32,
     feedback: f32,
     feedback_target: f32,
@@ -258,6 +288,7 @@ pub struct Percussion<const MODES: usize = 6> {
     allpass: [Allpass; 2],
     modes: [ModalMode; MODES],
     mode_gains: [f32; MODES],
+    mode_gain_targets: [f32; MODES],
     mode_frequencies: [f32; MODES],
     body_modes: [ModalMode; BODY_MODE_COUNT],
     body_frequencies: [f32; BODY_MODE_COUNT],
@@ -279,6 +310,9 @@ pub struct Percussion<const MODES: usize = 6> {
     /// update does not re-run the full mode configuration (dozens of
     /// transcendentals) inside the audio interrupt when nothing changed.
     idle_config: Option<(Parameters, f32, f32)>,
+    /// Last parameters applied by `configure`, for continuous-macro
+    /// change detection on a ringing voice.
+    applied: Option<(Parameters, f32, f32)>,
     #[cfg(test)]
     idle_configure_count: usize,
     /// 0 = muted, 1 = gate open; output gain is sin^2(pi/2 * phase) so
@@ -313,7 +347,7 @@ impl<const MODES: usize> Percussion<MODES> {
             target_frequency: MIN_FREQUENCY,
             glide_samples: 0,
             glide_remaining: 0,
-            glide_step: 0.0,
+            glide_initial_delay: 2.0,
             glide_depth: 0.0,
             feedback: 0.0,
             feedback_target: 0.0,
@@ -324,6 +358,7 @@ impl<const MODES: usize> Percussion<MODES> {
             allpass: [Allpass::new(); 2],
             modes: [ModalMode::new(); MODES],
             mode_gains: [0.0; MODES],
+            mode_gain_targets: [0.0; MODES],
             mode_frequencies: [0.0; MODES],
             body_modes: [ModalMode::new(); BODY_MODE_COUNT],
             body_frequencies: [0.0; BODY_MODE_COUNT],
@@ -338,6 +373,7 @@ impl<const MODES: usize> Percussion<MODES> {
             gate_remaining: 0,
             idle: true,
             idle_config: None,
+            applied: None,
             #[cfg(test)]
             idle_configure_count: 0,
             gain_phase: 0.0,
@@ -449,6 +485,7 @@ impl<const MODES: usize> Percussion<MODES> {
             mode_ratio_offset,
             position_jitter,
             pitch_jitter,
+            true,
         );
 
         for (index, sample) in burst.iter().take(burst_length).enumerate() {
@@ -517,7 +554,14 @@ impl<const MODES: usize> Percussion<MODES> {
         {
             self.idle_configure_count += 1;
         }
-        self.configure(parameters, tune_semitones, mode_ratio_offset, 0.0, 0.0);
+        self.configure(
+            parameters,
+            tune_semitones,
+            mode_ratio_offset,
+            0.0,
+            0.0,
+            false,
+        );
         self.glide_remaining = 0;
         self.write_delay = self.target_delay;
         self.gate_remaining = usize::MAX;
@@ -531,6 +575,12 @@ impl<const MODES: usize> Percussion<MODES> {
         self.idle_configure_count
     }
 
+    /// Apply parameters. With `strike_glide`, the pitch-glide
+    /// trajectory of a strike is armed; without it (idle/continuous
+    /// macro updates) the delay simply slews to the new target.
+    /// Nothing jumps while the voice is ringing: delay, mode
+    /// coefficients/gains, allpass, feedback, and body amount all
+    /// slew toward their targets per sample (review D-7).
     fn configure(
         &mut self,
         parameters: Parameters,
@@ -538,7 +588,9 @@ impl<const MODES: usize> Percussion<MODES> {
         mode_ratio_offset: f32,
         position_jitter: f32,
         pitch_jitter_cents: f32,
+        strike_glide: bool,
     ) {
+        self.applied = Some((parameters, tune_semitones, mode_ratio_offset));
         let size_frequency = MAX_FREQUENCY
             * libm::expf(libm::logf(SIZE_MIN_FREQUENCY / MAX_FREQUENCY) * parameters.size);
         // Ombak: up to +-20 cents per voice (pair difference 40 cents,
@@ -557,19 +609,25 @@ impl<const MODES: usize> Percussion<MODES> {
         let decay_seconds = base_decay * decay_multiplier * material_decay;
         self.decay_base_seconds = base_decay * material_decay;
         self.last_decay = parameters.decay;
-        self.feedback = self.feedback_for_decay(parameters.decay);
-        self.feedback_target = self.feedback;
+        self.feedback_target = self.feedback_for_decay(parameters.decay);
+        if self.rested {
+            self.feedback = self.feedback_target;
+        }
 
         self.glide_samples = (self.sample_rate * 0.02) as usize;
         self.glide_depth = parameters.glide * 0.03;
-        self.glide_remaining = if parameters.glide > 0.0 {
+        self.glide_remaining = if strike_glide && parameters.glide > 0.0 {
             self.glide_samples
         } else {
             0
         };
         let initial_frequency = self.target_frequency * (1.0 + self.glide_depth);
-        self.write_delay = delay_for_frequency(self.sample_rate, initial_frequency);
-        self.glide_step = (self.target_delay - self.write_delay) / self.glide_samples as f32;
+        self.glide_initial_delay = delay_for_frequency(self.sample_rate, initial_frequency);
+        if self.rested {
+            // Silent string: snapping the read position cannot click
+            // and keeps the strike glide's starting pitch exact.
+            self.write_delay = self.glide_initial_delay;
+        }
 
         self.configure_modes(
             parameters,
@@ -579,11 +637,17 @@ impl<const MODES: usize> Percussion<MODES> {
         );
         self.configure_body_modes(decay_seconds);
         let dispersion = 0.05 + parameters.material * 0.6;
-        self.allpass[0].coefficient = dispersion;
-        self.allpass[1].coefficient = -dispersion * 0.55;
+        self.allpass[0].target_coefficient = dispersion;
+        self.allpass[1].target_coefficient = -dispersion * 0.55;
+        if self.rested {
+            self.allpass[0].coefficient = dispersion;
+            self.allpass[1].coefficient = -dispersion * 0.55;
+        }
 
-        self.body_amount = parameters.body;
         self.body_amount_target = parameters.body;
+        if self.rested {
+            self.body_amount = parameters.body;
+        }
         self.update_decay_compensation(decay_seconds);
     }
 
@@ -618,14 +682,22 @@ impl<const MODES: usize> Percussion<MODES> {
     /// `MUTE_FADE_SECONDS` and the internal resonance is damped to rest,
     /// so re-triggering does not resurrect the old ring.
     pub fn next_sample(&mut self) -> f32 {
-        if self.glide_remaining > 0 {
-            if self.glide_remaining < self.glide_samples {
-                self.write_delay += self.glide_step;
-            }
+        // Desired delay follows the strike-glide trajectory; the
+        // actual read position slews toward it with a bounded step
+        // so a retrigger with changed Tune/glide never jumps the
+        // read position and clicks (review D-7). The bound is
+        // fractional (pitch-rate limited), with a floor for high
+        // voices.
+        let desired_delay = if self.glide_remaining > 0 {
+            let fraction = self.glide_remaining as f32 / self.glide_samples.max(1) as f32;
             self.glide_remaining -= 1;
+            self.target_delay + (self.glide_initial_delay - self.target_delay) * fraction
         } else {
-            self.write_delay = self.target_delay;
-        }
+            self.target_delay
+        };
+        let max_delay_step = (self.write_delay * 0.0005).max(0.02);
+        self.write_delay +=
+            (desired_delay - self.write_delay).clamp_f32(-max_delay_step, max_delay_step);
 
         let gate_open = self.gate_remaining > 0;
         if self.gate_remaining != usize::MAX {
@@ -649,6 +721,13 @@ impl<const MODES: usize> Percussion<MODES> {
         self.string.write(loop_sample + excitation);
         self.previous_delayed = delayed;
 
+        for (gain, target) in self
+            .mode_gains
+            .iter_mut()
+            .zip(self.mode_gain_targets.iter())
+        {
+            *gain += (*target - *gain) * 0.002;
+        }
         let modal = self
             .modes
             .iter_mut()
@@ -810,6 +889,57 @@ impl<const MODES: usize> Percussion<MODES> {
         }
     }
 
+    /// Continuous macros (review D-4 remainder): Tune, Material,
+    /// Strike, and Ombak act on a ringing voice, not only at the
+    /// next trigger. Tune bends the string/modal pitch (delay and
+    /// coefficients slew per sample, so it glides instead of
+    /// clicking); Material moves mode ratios, dispersion, and the
+    /// decay base; Strike rebalances mode coupling gains. Decay and
+    /// Body keep their dedicated continuous paths.
+    ///
+    /// Cost control (batch 6.5 lesson): reconfiguration runs
+    /// transcendentals, so it only happens when a relevant macro
+    /// moved past a deadband since the last applied values; the
+    /// 1 kHz macro update with a still knob is a comparison only.
+    pub(crate) fn set_continuous_macros(
+        &mut self,
+        parameters: Parameters,
+        tune_semitones: f32,
+        mode_ratio_offset: f32,
+    ) {
+        if !parameters.is_valid() || !tune_semitones.is_finite() {
+            return;
+        }
+        if self.idle {
+            self.configure_idle(parameters, tune_semitones, mode_ratio_offset);
+            self.set_decay(parameters.decay);
+            self.set_body_amount(parameters.body);
+            return;
+        }
+        self.set_decay(parameters.decay);
+        self.set_body_amount(parameters.body);
+        let Some((applied, applied_tune, applied_offset)) = self.applied else {
+            return;
+        };
+        let changed = (parameters.size - applied.size).abs() >= 0.01
+            || (parameters.material - applied.material).abs() >= 0.01
+            || (parameters.strike - applied.strike).abs() >= 0.01
+            || (parameters.glide - applied.glide).abs() >= 0.01
+            || (parameters.ombak - applied.ombak).abs() >= 0.01
+            || (tune_semitones - applied_tune).abs() >= 0.05
+            || (mode_ratio_offset - applied_offset).abs() >= 0.01;
+        if changed {
+            self.configure(
+                parameters,
+                tune_semitones,
+                mode_ratio_offset,
+                0.0,
+                0.0,
+                false,
+            );
+        }
+    }
+
     fn configure_modes(
         &mut self,
         parameters: Parameters,
@@ -845,7 +975,11 @@ impl<const MODES: usize> Percussion<MODES> {
             };
             let strike_coupling =
                 libm::fabsf(libm::sinf(core::f32::consts::PI * ratio * strike_position));
-            self.mode_gains[index] = MODE_WEIGHTS[index] * material_presence * strike_coupling;
+            self.mode_gain_targets[index] =
+                MODE_WEIGHTS[index] * material_presence * strike_coupling;
+            if self.modes[index].y1 == 0.0 && self.modes[index].y2 == 0.0 {
+                self.mode_gains[index] = self.mode_gain_targets[index];
+            }
         }
     }
 
@@ -1256,21 +1390,132 @@ mod tests {
         };
         voice.trigger(parameters, 1.0, &mut random).unwrap();
         let glide_samples = voice.glide_samples;
-        let initial_delay = voice.write_delay;
         let target_delay = voice.target_delay;
-        let step = voice.glide_step;
+        assert!(voice.write_delay < target_delay, "glide starts sharp");
 
-        voice.next_sample();
-        assert_eq!(voice.write_delay, initial_delay);
-        for _ in 1..glide_samples {
+        let mut previous = voice.write_delay;
+        for _ in 0..glide_samples + 4_800 {
             voice.next_sample();
+            // The read position never jumps: per-sample movement is
+            // bounded by the fractional slew limit.
+            assert!(
+                (voice.write_delay - previous).abs() <= (previous * 0.0005).max(0.02) + 1e-6,
+                "delay jumped {previous} -> {}",
+                voice.write_delay
+            );
+            previous = voice.write_delay;
         }
         assert_eq!(voice.glide_remaining, 0);
-        assert!((voice.write_delay - target_delay).abs() <= step.abs() * 1.5 + 1e-4);
-
-        voice.next_sample();
-        assert_eq!(voice.write_delay, target_delay);
+        assert!(
+            (voice.write_delay - target_delay).abs() < 0.05,
+            "write_delay {} vs target {target_delay}",
+            voice.write_delay
+        );
     }
+
+    #[test]
+    fn retrigger_with_changed_macros_does_not_click() {
+        // Review D-7 / batch 6.5 audit: retriggering while macros had
+        // moved jumped write_delay and snapped body/feedback, with a
+        // sample-to-sample delta ~12x the same-macro retrigger.
+        let measure = |second: Parameters, second_tune: f32| {
+            let mut voice = voice::<6>();
+            let mut random = TestRandom::new(7);
+            voice
+                .trigger(Parameters::default(), 2.0, &mut random)
+                .unwrap();
+            for _ in 0..512 {
+                voice.next_sample();
+            }
+            // Identical burst randomness for both retriggers.
+            let mut retrigger_random = TestRandom::new(99);
+            voice
+                .trigger_with_offsets(second, 2.0, second_tune, 0.0, &mut retrigger_random)
+                .unwrap();
+            let mut previous = voice.next_sample();
+            let mut max_delta = 0.0_f32;
+            for _ in 0..4_800 {
+                let sample = voice.next_sample();
+                max_delta = max_delta.max((sample - previous).abs());
+                previous = sample;
+            }
+            max_delta
+        };
+        let same = measure(Parameters::default(), 0.0);
+        let changed = measure(
+            Parameters {
+                material: 1.0,
+                strike: 1.0,
+                decay: 1.0,
+                body: 1.0,
+                glide: 1.0,
+                ombak: 1.0,
+                ..Parameters::default()
+            },
+            12.0,
+        );
+        assert!(
+            changed < same * 3.0 && changed < 0.05,
+            "changed-macro retrigger delta {changed} vs same-macro {same}"
+        );
+    }
+
+    #[test]
+    fn continuous_macros_bend_ringing_voice_without_jumps() {
+        let mut voice = voice::<6>();
+        let mut random = TestRandom::new(11);
+        voice
+            .trigger(Parameters::default(), 2.0, &mut random)
+            .unwrap();
+        for _ in 0..512 {
+            voice.next_sample();
+        }
+        let delay_before = voice.write_delay;
+        let frequency_before = voice.target_frequency;
+        // Tune up an octave, Material and Strike to extremes, while
+        // ringing: targets move, the read position does not jump.
+        voice.set_continuous_macros(
+            Parameters {
+                material: 1.0,
+                strike: 1.0,
+                ..Parameters::default()
+            },
+            12.0,
+            0.0,
+        );
+        assert_eq!(voice.write_delay, delay_before);
+        assert!(voice.target_frequency > frequency_before * 1.9);
+        let mut previous = voice.next_sample();
+        let mut max_delta = 0.0_f32;
+        for _ in 0..24_000 {
+            let sample = voice.next_sample();
+            assert!(sample.is_finite());
+            max_delta = max_delta.max((sample - previous).abs());
+            previous = sample;
+        }
+        assert!(max_delta < 0.05, "continuous macro delta {max_delta}");
+        // Delay slewed to roughly half (octave up).
+        assert!(
+            voice.write_delay < delay_before * 0.6,
+            "delay {} -> {}",
+            delay_before,
+            voice.write_delay
+        );
+        // A still knob is a no-op: applied values unchanged, no
+        // reconfiguration (deadband).
+        let applied_before = voice.applied;
+        voice.set_continuous_macros(
+            Parameters {
+                material: 1.0,
+                strike: 1.0,
+                ..Parameters::default()
+            },
+            12.0,
+            0.0,
+        );
+        assert_eq!(voice.applied, applied_before);
+    }
+
     fn component_rms(parameters: Parameters) -> (f32, f32, f32) {
         // The voice is linear for fixed parameters, so component signals
         // are exact differences of renders with parts zeroed after trigger.
@@ -1280,6 +1525,7 @@ mod tests {
             voice.trigger(parameters, 2.0, &mut random).unwrap();
             if zero_modes {
                 voice.mode_gains = [0.0; 6];
+                voice.mode_gain_targets = [0.0; 6];
             }
             if zero_body {
                 voice.body_amount = 0.0;

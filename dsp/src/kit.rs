@@ -438,12 +438,14 @@ impl<'a, const MODES: usize> KitEngine<'a, MODES> {
                 Role::KotekanLower => PairSide::Lower,
                 _ => PairSide::Upper,
             });
-            voice.configure_idle(parameters, tune_semitones, personality.mode_ratio_offset);
-            // Decay and Body macros act continuously on ringing voices
-            // (review D-4); Tune/Material/Strike remain trigger-time.
-            // Sympathy sends above are already continuous.
-            voice.set_decay(parameters.decay);
-            voice.set_body_amount(parameters.body);
+            // All macros act continuously (review D-4): idle voices
+            // are configured for sympathy, ringing voices glide to
+            // the new Tune/Material/Strike/Ombak, and Decay/Body use
+            // their smoothed paths. Sympathy sends above are already
+            // continuous. Ombak has no panel control (spec undecided
+            // item 14: material-linked vs independent); it follows
+            // this path whenever the macro value changes.
+            voice.set_continuous_macros(parameters, tune_semitones, personality.mode_ratio_offset);
         }
     }
 }
