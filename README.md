@@ -53,6 +53,19 @@ make flash-dfu-groovebox   # flash groovebox firmware via DFU
 > **Warning:** plain `make flash` / `make flash-dfu` write the **legacy**
 > arplus firmware, not Kotekan.
 
+A prebuilt groovebox image for the Daisy Patch SM is committed at the
+repository root: [`kotekan-groovebox.bin`](kotekan-groovebox.bin)
+(118,656 bytes, built 2026-12-18 from `c133f9d` with features
+`idle-measuring,groovebox` — the same feature set as
+`make flash-groovebox`, so CPU idle headroom can be checked on
+hardware; SHA-256
+`71325d03365b560e1cf6a24bc1fd1994303c5d438447c85cdefcb1f090a365cd`).
+Flash it to internal flash at `0x08000000`, e.g. via DFU:
+`dfu-util -a 0 -s 0x08000000:leave -D kotekan-groovebox.bin -d ,0483:df11`,
+or rebuild and flash in one step with `make flash-groovebox` /
+`make flash-dfu-groovebox` (the DFU target rebuilds without
+`idle-measuring`).
+
 Documentation: [specification](docs/groovebox-spec.md) (Japanese),
 [quick manual](docs/quick-manual.md) (Japanese, draft),
 [agent notes](docs/AGENT_NOTES.md),

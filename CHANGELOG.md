@@ -6,6 +6,10 @@ backwards compatibility.
 
 ## Unreleased
 
+* Kotekan: prebuilt Daisy Patch SM image `kotekan-groovebox.bin`
+  committed at the repository root (118,656 bytes, features
+  `idle-measuring,groovebox`, from `c133f9d`) for first hardware
+  installation; see README for checksum and flashing commands.
 * Kotekan: Ombak / Rotation / Probability parameters. Ombak (pair
   detune, spec undecided item 14) is now an independent playable
   parameter; Rotation turns the Euclidean placement (colotomic

@@ -411,3 +411,22 @@ three recommended parameters as a separate batch.
   CV assignment cycling to the three new targets, Ombak audibility
   range, Rotation vs click gravity, Probability feel at 0.65,
   base-value persistence across power cycle.
+
+## Prebuilt bin at repo root (2026-12-18)
+
+- [fact] Owner asked for a Daisy Patch SM .bin at the project root to
+  install on hardware. Built from c133f9d:
+  `cargo +1.86.0 build --release --features idle-measuring,groovebox`
+  in firmware/, then rust-objcopy -O binary (cargo-objcopy not
+  installed on the build VM; rust-objcopy from llvm-tools is the same
+  conversion `make flash-dfu-groovebox` performs via cargo objcopy).
+  Features match `make flash-groovebox` (idle-measuring included so
+  CPU headroom of the dsp opt-level "z" build can be checked on
+  hardware; `make flash-dfu-groovebox` rebuilds without it).
+- [fact] `kotekan-groovebox.bin`: 118,656 bytes (flash load sections
+  118,652 = vector_table 664 + text 99,796 + rodata 17,984 + data
+  208; gate 122,880, headroom 4,228). Initial SP 0x2000bad0, reset
+  0x08000299. SHA-256
+  71325d03365b560e1cf6a24bc1fd1994303c5d438447c85cdefcb1f090a365cd.
+  Flash to 0x08000000 (DFU command in README). Plain `make flash`
+  remains legacy firmware.
