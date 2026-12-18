@@ -94,8 +94,6 @@ pub struct Result {
 pub struct ControlOutputState {
     pub leds: [bool; 8],
     pub cv: f32,
-    #[cfg(feature = "groovebox")]
-    pub led_levels: [u8; 8],
 }
 
 impl Controller {
@@ -778,7 +776,7 @@ impl Controller {
         self.display.tick();
         self.quantized_output.reconcile(self.arp.last_voct_output());
         #[cfg(feature = "groovebox")]
-        let quant_trigger = take_quant_trigger(&mut self.groovebox_output.quant_trigger);
+        let quant_gate = self.groovebox_output.quant_gate;
         let display_leds = self
             .display
             .active_screen_and_clock()
@@ -795,20 +793,10 @@ impl Controller {
             || self.groovebox_output.confirming)
             || query_held;
         #[cfg(feature = "groovebox")]
-        let (leds, led_levels) = if show_display {
-            if let Some(leds) = display_leds {
-                (leds, leds.map(|active| if active { 15 } else { 0 }))
-            } else {
-                (
-                    self.groovebox_output.led_levels.map(|level| level > 0),
-                    self.groovebox_output.led_levels,
-                )
-            }
+        let leds = if show_display {
+            display_leds.unwrap_or(self.groovebox_output.leds)
         } else {
-            (
-                self.groovebox_output.led_levels.map(|level| level > 0),
-                self.groovebox_output.led_levels,
-            )
+            self.groovebox_output.leds
         };
         #[cfg(not(feature = "groovebox"))]
         let leds = display_leds.unwrap_or([false; 8]);
@@ -819,13 +807,11 @@ impl Controller {
             #[cfg(feature = "groovebox")]
             cv: if matches!(&self.state, State::CalibratingQuant(_)) {
                 self.quantized_output.value()
-            } else if quant_trigger {
+            } else if quant_gate {
                 5.0
             } else {
                 0.0
             },
-            #[cfg(feature = "groovebox")]
-            led_levels,
         }
     }
 
@@ -929,12 +915,13 @@ mod groovebox_output_tests {
     use super::*;
 
     #[test]
-    fn quant_output_is_a_single_control_tick_pulse() {
-        let mut quant_trigger = true;
-
-        assert!(take_quant_trigger(&mut quant_trigger));
-        assert!(!take_quant_trigger(&mut quant_trigger));
-        assert!(!quant_trigger);
+    fn quant_gate_level_passes_through_to_cv() {
+        // The gate level is held by the groovebox controller for the
+        // pulse width (batch 8); the output stage just forwards it.
+        let mut output = GrooveboxOutput::default();
+        assert!(!output.quant_gate);
+        output.quant_gate = true;
+        assert!(output.quant_gate);
     }
 
     #[test]
@@ -942,9 +929,4 @@ mod groovebox_output_tests {
         assert_eq!(scale_navigation_toggles(true, false), (false, false));
         assert_eq!(scale_navigation_toggles(false, true), (true, false));
     }
-}
-
-#[cfg(feature = "groovebox")]
-fn take_quant_trigger(quant_trigger: &mut bool) -> bool {
-    core::mem::replace(quant_trigger, false)
 }

@@ -7,8 +7,8 @@ use crate::groovebox_settings::{GrooveboxSettings, RsnxJackMode};
 use crate::inputs::Inputs;
 use crate::parameters::CvAssignment;
 use crate::sequencer::{
-    max_pocket_offset_samples, PatternSource, SequenceEvent, SequenceParameters, Sequencer,
-    Template, MAX_EVENTS_PER_STEP, METAL_SEQUENCER_KIT,
+    felt_tempo_milli_bpm, max_pocket_offset_samples, PatternSource, SequenceEvent,
+    SequenceParameters, Sequencer, Template, MAX_EVENTS_PER_STEP, METAL_SEQUENCER_KIT,
 };
 
 const SAMPLE_RATE: u32 = 95_586;
@@ -23,8 +23,19 @@ const SETTINGS_HOLD_TICKS: usize = 1_000;
 const EMISSION_MARGIN_SAMPLES: u64 = (SAMPLE_RATE / 1_000 + 1) as u64 + 64;
 
 const METAL_GROUP: u8 = 0;
+/// Irama states (spec 6.6.2): half-time, unity, double-time. The
+/// Next gesture cycles unity -> double -> half -> unity at bar
+/// heads, so 1x is always reachable again (review K-5: the old
+/// half/double toggle could never return to 1x).
 const IRAMA_HALF: u8 = 0;
+const IRAMA_UNITY: u8 = 128;
 const IRAMA_DOUBLE: u8 = u8::MAX;
+/// QUANT gate width bounds: at least 10 ms so modules that ignore
+/// 1 ms pulses still register it (review F-5), at most 25 ms, and
+/// otherwise a quarter of the step so it stays a pulse at slow
+/// tempos. Aligned to the audible voice-0 trigger (batch 2).
+const QUANT_MIN_SAMPLES: u64 = SAMPLE_RATE as u64 / 100;
+const QUANT_MAX_SAMPLES: u64 = SAMPLE_RATE as u64 / 40;
 
 trait Gesture {
     fn request(&mut self);
@@ -33,29 +44,29 @@ trait Gesture {
 
 #[derive(Default)]
 struct MetalGesture {
-    queued_toggle: bool,
+    queued_steps: u8,
 }
 
 impl MetalGesture {
     fn cancel_pending(&mut self) {
-        self.queued_toggle = false;
+        self.queued_steps = 0;
     }
 }
 
 impl Gesture for MetalGesture {
     fn request(&mut self) {
-        self.queued_toggle = !self.queued_toggle;
+        self.queued_steps = self.queued_steps.saturating_add(1);
     }
 
     fn on_bar_head(&mut self, irama: &mut u8) {
-        if self.queued_toggle {
-            *irama = if *irama > 127 {
-                IRAMA_HALF
-            } else {
-                IRAMA_DOUBLE
+        for _ in 0..self.queued_steps {
+            *irama = match *irama {
+                IRAMA_UNITY => IRAMA_DOUBLE,
+                IRAMA_DOUBLE => IRAMA_HALF,
+                _ => IRAMA_UNITY,
             };
-            self.queued_toggle = false;
         }
+        self.queued_steps = 0;
     }
 }
 
@@ -125,8 +136,16 @@ pub struct GrooveboxOutput {
     pub width: f32,
     pub triggers: [ScheduledTrigger; MAX_TICK_EVENTS],
     pub trigger_count: u8,
-    pub led_levels: [u8; 8],
-    pub quant_trigger: bool,
+    /// Binary LEDs: the hardware is a shift register with no PWM
+    /// path and the spec decision is binary (section 10.1), so no
+    /// brightness levels are computed only to be discarded at the
+    /// output stage (review F-4).
+    pub leds: [bool; 8],
+    /// QUANT gate level (held for the pulse width, not one tick).
+    pub quant_gate: bool,
+    /// Felt tempo including the Irama ratio (spec 6.6.2), for
+    /// display/diagnostics; the click period itself never changes.
+    pub felt_tempo_milli_bpm: u64,
     pub fault: bool,
     pub pending_switch: bool,
     pub confirming: bool,
@@ -140,8 +159,9 @@ impl Default for GrooveboxOutput {
             width: 0.5,
             triggers: [ScheduledTrigger::default(); MAX_TICK_EVENTS],
             trigger_count: 0,
-            led_levels: [0; 8],
-            quant_trigger: false,
+            leds: [false; 8],
+            quant_gate: false,
+            felt_tempo_milli_bpm: DEFAULT_TEMPO_MILLI_BPM,
             fault: false,
             pending_switch: false,
             confirming: false,
@@ -163,16 +183,26 @@ pub struct GrooveboxController {
     poll_horizon: u64,
     /// Audible sample of the next voice-0 trigger, for aligning the QUANT
     /// pulse with the delayed grid instead of the emission tick.
-    quant_due_sample: Option<u64>,
+    /// Pending QUANT pulses as (audible due sample, gate end sample).
+    /// A small queue, not a single slot, so two voice-0 hits inside
+    /// one lookahead window each produce their pulse.
+    quant_queue: [(u64, u64); 4],
+    quant_queue_len: usize,
+    quant_until_sample: u64,
     macros: MacroValues,
     width: f32,
     density: u8,
+    density_value: f32,
+    density_target: f32,
+    density_initialized: bool,
     scene: u8,
     pocket: f32,
     pocket_target: f32,
     pocket_initialized: bool,
     pattern_index: u8,
+    pending_pattern: Option<u8>,
     template: Template,
+    template_display_ticks: u16,
     pending_group: Option<u8>,
     group: u8,
     activity: [u8; 6],
@@ -219,16 +249,23 @@ impl GrooveboxController {
             seed: seed as u32,
             sample: 0,
             poll_horizon: 0,
-            quant_due_sample: None,
+            quant_queue: [(0, 0); 4],
+            quant_queue_len: 0,
+            quant_until_sample: 0,
             macros: MacroValues::default(),
             width: 0.5,
             density: u8::MAX,
+            density_value: 1.0,
+            density_target: 1.0,
+            density_initialized: false,
             scene: 0,
             pocket: 0.5,
             pocket_target: 0.5,
             pocket_initialized: false,
             pattern_index: 0,
+            pending_pattern: None,
             template: Template::Straight,
+            template_display_ticks: 0,
             pending_group: None,
             group: 0,
             activity: [0; 6],
@@ -240,7 +277,7 @@ impl GrooveboxController {
             settings_select_rsnx: false,
             settings,
             settings_dirty: false,
-            irama: 128,
+            irama: IRAMA_UNITY,
             metal_gesture: MetalGesture::default(),
             sequence_position: (0, 15),
             last_clock_step: None,
@@ -292,7 +329,7 @@ impl GrooveboxController {
             width: self.width,
             ..GrooveboxOutput::default()
         };
-        if let (Some(clock), Some(sequencer)) = (self.clock.as_mut(), self.sequencer.as_ref()) {
+        if let (Some(clock), Some(sequencer)) = (self.clock.as_mut(), self.sequencer.as_mut()) {
             let tempo = clock
                 .tempo_milli_bpm()
                 .unwrap_or(DEFAULT_TEMPO_MILLI_BPM)
@@ -303,6 +340,7 @@ impl GrooveboxController {
             // schedulable; polled ahead by the same amount plus the emission
             // margin so the trigger is emitted before it must sound.
             let grid_delay = max_pocket_offset_samples(step_length_samples) as u64;
+            output.felt_tempo_milli_bpm = felt_tempo_milli_bpm(tempo, self.irama).unwrap_or(tempo);
             self.poll_horizon = self
                 .poll_horizon
                 .max(self.sample + grid_delay + EMISSION_MARGIN_SAMPLES);
@@ -319,6 +357,19 @@ impl GrooveboxController {
                     if let Some(group) = self.pending_group.take() {
                         self.group = group;
                         self.confirm_ticks = 20;
+                    }
+                    // Pattern changes commit at the bar head (review
+                    // K-8), so a pot move mid-bar never tears the
+                    // current bar's pattern.
+                    if let Some(pattern) = self.pending_pattern.take() {
+                        if sequencer
+                            .set_pattern(PatternSource::Preset(pattern), self.seed)
+                            .is_err()
+                        {
+                            self.fault = true;
+                        } else {
+                            self.pattern_index = pattern;
+                        }
                     }
                 }
                 apply_bar_head_gesture(event, self.group, &mut self.irama, &mut self.metal_gesture);
@@ -341,21 +392,31 @@ impl GrooveboxController {
                     self.macros,
                     self.width,
                     grid_delay,
-                    &mut self.quant_due_sample,
+                    &mut self.quant_queue,
+                    &mut self.quant_queue_len,
                 ) {
                     self.fault = true;
                 }
             }
         }
 
-        // Fire the QUANT pulse when the voice-0 trigger actually sounds on
-        // the delayed grid, not when it was emitted into the lookahead.
-        if self.quant_due_sample.is_some_and(|due| due <= self.sample) {
-            output.quant_trigger = true;
-            self.quant_due_sample = None;
+        // QUANT gate: rises when a voice-0 trigger actually sounds
+        // on the delayed grid (not at emission into the lookahead)
+        // and holds for the pulse width queued with it.
+        let mut index = 0;
+        while index < self.quant_queue_len {
+            let (due, until) = self.quant_queue[index];
+            if due <= self.sample {
+                self.quant_until_sample = self.quant_until_sample.max(until);
+                self.quant_queue_len -= 1;
+                self.quant_queue[index] = self.quant_queue[self.quant_queue_len];
+            } else {
+                index += 1;
+            }
         }
+        output.quant_gate = self.sample < self.quant_until_sample;
 
-        output.led_levels = self.led_levels();
+        output.leds = self.led_state();
         output.fault = self.fault;
         output.pending_switch = self.pending_group.is_some();
         output.confirming = self.confirm_ticks > 0;
@@ -366,6 +427,19 @@ impl GrooveboxController {
 
     pub fn set_voice_activity(&mut self, activity: [u8; 6]) {
         self.activity = activity;
+    }
+
+    /// Set clock subdivisions per step (3/5/7/9 for mixed tuplets,
+    /// spec 3.1). No panel UI exists yet — the India slice
+    /// (Phase 12) is their spec'd home — but the path is reachable
+    /// and audible (subdivision ornament ghosts) instead of the
+    /// clock code being test-only (review K-7). Takes effect at
+    /// the next bar head, per the clock engine.
+    pub fn set_subdivisions_per_step(&mut self, subdivisions: u32) -> bool {
+        match self.clock.as_mut() {
+            Some(clock) => clock.set_subdivisions_per_step(subdivisions).is_ok(),
+            None => false,
+        }
     }
 
     pub fn take_settings_update(&mut self) -> Option<GrooveboxSettings> {
@@ -390,9 +464,7 @@ impl GrooveboxController {
         let mut scene = inputs.pots.strings.value();
         let mut pocket_target = inputs.pots.tonic.value();
         let mut width = inputs.pots.width.value();
-        let pattern =
-            (libm::floorf(sum_cv(inputs.pots.chord.value(), inputs.cvs.chord.value()) * 2.0) as u8)
-                .min(1);
+        let pattern_value = sum_cv(inputs.pots.chord.value(), inputs.cvs.chord.value());
 
         if let Some(value) = inputs.cvs.tone.value() {
             self.macros.tune = (tone + value * 0.5).clamp_f32(0.0, 1.0);
@@ -429,24 +501,43 @@ impl GrooveboxController {
         self.macros.sympathy_body = sympathy_body;
         self.macros.decay = decay.clamp_f32(0.0, 1.0);
         self.width = width.clamp_f32(0.0, 1.0);
-        self.density = (density.clamp_f32(0.0, 1.0) * u8::MAX as f32) as u8;
-        self.scene = ((scene.clamp_f32(0.0, 1.0) * 4.0) as u8).min(3);
-
-        if pattern != self.pattern_index {
-            if let Some(sequencer) = self.sequencer.as_mut() {
-                if sequencer
-                    .set_pattern(PatternSource::Preset(pattern), self.seed)
-                    .is_err()
-                {
-                    self.fault = true;
-                } else {
-                    self.pattern_index = pattern;
-                }
+        // Density gets the same treatment Pocket already had
+        // (review K-8): a deadband against ADC jitter plus smoothing,
+        // so the thinning boundary does not flicker at 31 Hz pot
+        // sampling.
+        let density = density.clamp_f32(0.0, 1.0);
+        if !self.density_initialized {
+            self.density_target = density;
+            self.density_value = density;
+            self.density_initialized = true;
+        } else {
+            if (density - self.density_target).abs() >= 0.02 {
+                self.density_target = density;
             }
+            self.density_value += (self.density_target - self.density_value) * 0.1;
+        }
+        self.density = (self.density_value * u8::MAX as f32) as u8;
+        // Quantized pots (Scene, Pattern) switch with hysteresis
+        // around each boundary instead of raw-value quantization.
+        self.scene = quantized_with_hysteresis(scene, self.scene, 4);
+        let pattern = quantized_with_hysteresis(
+            pattern_value,
+            self.pending_pattern.unwrap_or(self.pattern_index),
+            2,
+        );
+        if pattern != self.pattern_index {
+            // Committed at the next bar head in `update`.
+            self.pending_pattern = Some(pattern);
+        } else {
+            self.pending_pattern = None;
         }
         if inputs.buttons.arp.clicked() {
-            self.template =
-                Template::from_slot(self.template.slot() % 8 + 1).unwrap_or(Template::Straight);
+            // Cycle implemented templates only (slots 1-6); reserved
+            // slots 7/8 are excluded so every press changes the
+            // groove audibly, and the slot is shown on the LED row
+            // for half a second (review K-6).
+            self.template = self.template.next_implemented();
+            self.template_display_ticks = 500;
             if let Some(sequencer) = self.sequencer.as_mut() {
                 sequencer.set_template(self.template);
             }
@@ -531,47 +622,59 @@ impl GrooveboxController {
         }
     }
 
-    fn led_levels(&mut self) -> [u8; 8] {
+    /// Binary LED row (spec 10.1 decision; the shift-register
+    /// hardware has no PWM path, review F-4).
+    fn led_state(&mut self) -> [bool; 8] {
         if self.settings_mode {
-            let mut levels = [0; 8];
+            let mut leds = [false; 8];
             if self.settings_select_rsnx {
-                levels[if self.settings.rsnx_jack_mode == RsnxJackMode::Gesture {
+                leds[if self.settings.rsnx_jack_mode == RsnxJackMode::Gesture {
                     1
                 } else {
                     0
-                }] = 15;
-                levels[6] = 15;
+                }] = true;
+                leds[6] = true;
             } else {
                 let ppqn = self.clock.as_ref().map(|clock| clock.ppqn()).unwrap_or(4);
                 let index = PPQN_OPTIONS
                     .iter()
                     .position(|value| *value == ppqn)
                     .unwrap_or(2);
-                levels[index] = 15;
-                levels[7] = 15;
+                leds[index] = true;
+                leds[7] = true;
             }
-            return levels;
+            return leds;
+        }
+        if self.template_display_ticks > 0 {
+            self.template_display_ticks -= 1;
+            let mut leds = [false; 8];
+            leds[(self.template.slot() - 1) as usize] = true;
+            return leds;
         }
         if self.pending_group.is_some() && self.tick % 500 < 250 {
-            return [0; 8];
+            return [false; 8];
         }
         if self.confirm_ticks > 0 {
             self.confirm_ticks -= 1;
-            return [0; 8];
+            return [false; 8];
         }
-        let mut levels = [0; 8];
+        let mut leds = [false; 8];
         if self.activity.iter().any(|level| *level > 0) {
-            levels[..6].copy_from_slice(&self.activity);
+            for (led, level) in leds[..6].iter_mut().zip(self.activity.iter()) {
+                *led = *level > 0;
+            }
         } else if let Some(sequencer) = self.sequencer.as_ref() {
-            for (step, level) in levels.iter_mut().enumerate() {
+            for (step, led) in leds.iter_mut().enumerate() {
                 let mask = (1_u16 << (step * 2)) | (1_u16 << (step * 2 + 1));
-                if sequencer.pattern().hits.iter().any(|hits| hits & mask != 0) {
-                    *level = 8;
-                }
+                *led = sequencer.pattern().hits.iter().any(|hits| hits & mask != 0);
             }
         }
-        levels
+        leds
     }
+}
+
+fn quant_width_samples(step_length_samples: u32) -> u64 {
+    (step_length_samples as u64 / 4).clamp(QUANT_MIN_SAMPLES, QUANT_MAX_SAMPLES)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -583,7 +686,9 @@ fn push_trigger(
     width: f32,
     grid_delay: u64,
     gate_seconds: f32,
-    quant_due_sample: &mut Option<u64>,
+    quant_width_samples: u64,
+    quant_queue: &mut [(u64, u64); 4],
+    quant_queue_len: &mut usize,
 ) -> bool {
     let index = output.trigger_count as usize;
     if index >= output.triggers.len() {
@@ -604,11 +709,9 @@ fn push_trigger(
         width,
     };
     output.trigger_count += 1;
-    if event.voice == 0 {
-        *quant_due_sample = Some(match *quant_due_sample {
-            Some(due) => due.min(audible_sample),
-            None => audible_sample,
-        });
+    if event.voice == 0 && *quant_queue_len < quant_queue.len() {
+        quant_queue[*quant_queue_len] = (audible_sample, audible_sample + quant_width_samples);
+        *quant_queue_len += 1;
     }
     true
 }
@@ -649,7 +752,8 @@ fn append_sequence_events(
     macros: MacroValues,
     width: f32,
     grid_delay: u64,
-    quant_due_sample: &mut Option<u64>,
+    quant_queue: &mut [(u64, u64); 4],
+    quant_queue_len: &mut usize,
 ) -> bool {
     let Ok(events) = sequencer.process(event, parameters) else {
         return false;
@@ -670,12 +774,31 @@ fn append_sequence_events(
             width,
             grid_delay,
             gate,
-            quant_due_sample,
+            quant_width_samples(parameters.step_length_samples),
+            quant_queue,
+            quant_queue_len,
         ) {
             return false;
         }
     }
     true
+}
+
+/// Quantized pot selection with hysteresis: the current index only
+/// changes when the value crosses a boundary by more than the
+/// deadband, so a pot resting near a boundary does not flicker
+/// between selections (review K-8).
+fn quantized_with_hysteresis(value: f32, current: u8, count: u8) -> u8 {
+    const DEADBAND: f32 = 0.03;
+    let value = value.clamp_f32(0.0, 1.0);
+    let mut index = current.min(count - 1);
+    while index + 1 < count && value > (index + 1) as f32 / count as f32 + DEADBAND {
+        index += 1;
+    }
+    while index > 0 && value < index as f32 / count as f32 - DEADBAND {
+        index -= 1;
+    }
+    index
 }
 
 fn sum_cv(pot: f32, cv: Option<f32>) -> f32 {
@@ -744,7 +867,7 @@ mod tests {
         // The bar-head voice-0 trigger sounds one grid delay after the grid
         // (955 samples at the default tempo); QUANT aligns with the audible
         // time, not with the emission tick.
-        assert!(!output.quant_trigger);
+        assert!(!output.quant_gate);
         let voice0 = output
             .triggers
             .iter()
@@ -754,7 +877,21 @@ mod tests {
         assert_eq!(voice0.sample, 6_000 + TEST_GRID_DELAY);
         inputs.apply_input_snapshot(snapshot([0.5; 10], [false; 7]));
         let output = controller.update(&inputs, CvAssignment::Tonic, 6_000 + TEST_GRID_DELAY);
-        assert!(output.quant_trigger);
+        assert!(output.quant_gate);
+        // The gate holds for the pulse width (10-25 ms), not one
+        // control tick (review F-5), then falls.
+        let output = controller.update(
+            &inputs,
+            CvAssignment::Tonic,
+            6_000 + TEST_GRID_DELAY + QUANT_MIN_SAMPLES - 1,
+        );
+        assert!(output.quant_gate);
+        let output = controller.update(
+            &inputs,
+            CvAssignment::Tonic,
+            6_000 + TEST_GRID_DELAY + QUANT_MAX_SAMPLES + 1,
+        );
+        assert!(!output.quant_gate);
     }
 
     #[test]
@@ -1087,7 +1224,8 @@ mod tests {
             (955, 101_910),
         ] {
             let mut output = GrooveboxOutput::default();
-            let mut quant_due = None;
+            let mut quant_queue = [(0, 0); 4];
+            let mut quant_queue_len = 0;
             assert!(push_trigger(
                 &mut output,
                 100_000,
@@ -1100,11 +1238,13 @@ mod tests {
                 0.5,
                 TEST_GRID_DELAY,
                 0.25,
-                &mut quant_due,
+                1_000,
+                &mut quant_queue,
+                &mut quant_queue_len,
             ));
             assert_eq!(output.triggers[0].sample, expected);
             assert_eq!(output.triggers[0].gate_seconds, 0.25);
-            assert_eq!(quant_due, None);
+            assert_eq!(quant_queue_len, 0);
         }
     }
 
@@ -1176,7 +1316,8 @@ mod tests {
         // The gate is captured into the trigger at emission; a later push
         // at a different tempo must not retime the earlier trigger.
         let mut output = GrooveboxOutput::default();
-        let mut quant_due = None;
+        let mut quant_queue = [(0, 0); 4];
+        let mut quant_queue_len = 0;
         let event = SequenceEvent {
             voice: 2,
             velocity: 100,
@@ -1192,7 +1333,9 @@ mod tests {
             0.5,
             0,
             slow_gate,
-            &mut quant_due,
+            1_000,
+            &mut quant_queue,
+            &mut quant_queue_len,
         ));
         assert!(push_trigger(
             &mut output,
@@ -1202,7 +1345,9 @@ mod tests {
             0.5,
             0,
             fast_gate,
-            &mut quant_due,
+            1_000,
+            &mut quant_queue,
+            &mut quant_queue_len,
         ));
         assert_eq!(output.triggers[0].gate_seconds, slow_gate);
         assert_eq!(output.triggers[1].gate_seconds, fast_gate);
@@ -1340,34 +1485,123 @@ mod tests {
     }
 
     #[test]
-    fn metal_gesture_applies_only_at_bar_heads_and_toggles_half_double() {
-        let mut irama = IRAMA_HALF;
+    fn metal_gesture_cycles_irama_through_unity_at_bar_heads() {
+        // Batch 8 (review K-5): unity -> double -> half -> unity, so
+        // 1x is always reachable; changes land only at bar heads.
+        let mut irama = IRAMA_UNITY;
         let mut gesture = MetalGesture::default();
         request_gesture(METAL_GROUP, &mut gesture);
-        assert_eq!(irama, IRAMA_HALF);
-
         apply_bar_head_gesture(clock_event(1, 1), METAL_GROUP, &mut irama, &mut gesture);
-        assert_eq!(irama, IRAMA_HALF);
+        assert_eq!(irama, IRAMA_UNITY);
         apply_bar_head_gesture(clock_event(1, 0), METAL_GROUP, &mut irama, &mut gesture);
         assert_eq!(irama, IRAMA_DOUBLE);
-
         request_gesture(METAL_GROUP, &mut gesture);
         apply_bar_head_gesture(clock_event(2, 0), METAL_GROUP, &mut irama, &mut gesture);
+        assert_eq!(irama, IRAMA_HALF);
+        request_gesture(METAL_GROUP, &mut gesture);
+        apply_bar_head_gesture(clock_event(3, 0), METAL_GROUP, &mut irama, &mut gesture);
+        assert_eq!(irama, IRAMA_UNITY);
+    }
+
+    #[test]
+    fn repeated_gesture_requests_advance_multiple_states() {
+        let mut irama = IRAMA_UNITY;
+        let mut gesture = MetalGesture::default();
+        request_gesture(METAL_GROUP, &mut gesture);
+        request_gesture(METAL_GROUP, &mut gesture);
+        apply_bar_head_gesture(clock_event(1, 0), METAL_GROUP, &mut irama, &mut gesture);
+        assert_eq!(irama, IRAMA_HALF);
+        // Other groups remain no-ops and cancel pending metal steps.
+        request_gesture(METAL_GROUP, &mut gesture);
+        apply_bar_head_gesture(clock_event(2, 0), 1, &mut irama, &mut gesture);
         assert_eq!(irama, IRAMA_HALF);
     }
 
     #[test]
-    fn repeated_gesture_requests_coalesce_and_other_groups_are_noops() {
-        let mut irama = IRAMA_HALF;
-        let mut gesture = MetalGesture::default();
-        request_gesture(METAL_GROUP, &mut gesture);
-        request_gesture(METAL_GROUP, &mut gesture);
-        apply_bar_head_gesture(clock_event(1, 0), METAL_GROUP, &mut irama, &mut gesture);
-        assert_eq!(irama, IRAMA_HALF);
+    fn quantized_pots_have_hysteresis() {
+        // Scene boundary at 0.25: jitter around it must not flicker.
+        assert_eq!(quantized_with_hysteresis(0.26, 0, 4), 0);
+        assert_eq!(quantized_with_hysteresis(0.29, 0, 4), 1);
+        assert_eq!(quantized_with_hysteresis(0.24, 1, 4), 1);
+        assert_eq!(quantized_with_hysteresis(0.21, 1, 4), 0);
+        assert_eq!(quantized_with_hysteresis(1.0, 0, 4), 3);
+        assert_eq!(quantized_with_hysteresis(0.0, 3, 4), 0);
+        // Pattern boundary at 0.5.
+        assert_eq!(quantized_with_hysteresis(0.52, 0, 2), 0);
+        assert_eq!(quantized_with_hysteresis(0.54, 0, 2), 1);
+        assert_eq!(quantized_with_hysteresis(0.48, 1, 2), 1);
+    }
 
-        request_gesture(1, &mut gesture);
-        apply_bar_head_gesture(clock_event(2, 0), 1, &mut irama, &mut gesture);
-        assert_eq!(irama, IRAMA_HALF);
+    #[test]
+    fn quant_width_is_musical_and_bounded() {
+        assert_eq!(quant_width_samples(11_948), QUANT_MAX_SAMPLES); // 120 BPM: step/4 capped at 25 ms
+        assert_eq!(quant_width_samples(8_000), 2_000); // step/4 inside bounds
+        assert_eq!(quant_width_samples(1_000), QUANT_MIN_SAMPLES);
+        assert_eq!(quant_width_samples(1_000_000), QUANT_MAX_SAMPLES);
+        assert!(QUANT_MIN_SAMPLES >= SAMPLE_RATE as u64 / 100);
+    }
+
+    #[test]
+    fn pattern_change_commits_at_bar_head_and_template_cycle_shows_led() {
+        let (mut controller, mut inputs) = started_controller(Template::Straight);
+        // Move the Pattern pot (chord, index 1) to the second preset
+        // mid-bar: it must pend, not tear the current bar.
+        let mut pots = TEST_POTS;
+        pots[1] = 0.9;
+        inputs.apply_input_snapshot(snapshot(pots, [false; 7]));
+        controller.update(&inputs, CvAssignment::Tonic, TEST_QUARTER + 96);
+        assert_eq!(controller.pattern_index, 0);
+        assert_eq!(controller.pending_pattern, Some(1));
+        // Run to the next bar head (4 quarters from 0); pattern
+        // commits there.
+        let mut sample = TEST_QUARTER + 192;
+        let mut next_pulse = 2 * TEST_QUARTER;
+        while sample <= 4 * TEST_QUARTER + 200 {
+            let mut snap = snapshot(pots, [false; 7]);
+            if sample >= next_pulse {
+                snap.gates[1] = true;
+                next_pulse += TEST_QUARTER;
+            }
+            inputs.apply_input_snapshot(snap);
+            controller.update(&inputs, CvAssignment::Tonic, sample);
+            sample += 96;
+        }
+        assert_eq!(controller.pattern_index, 1);
+        assert_eq!(controller.pending_pattern, None);
+
+        // ARP button cycles implemented templates and shows the slot
+        // on the LED row; reserved slots never appear.
+        let mut seen = [0_u8; 6];
+        for slot in seen.iter_mut() {
+            let mut buttons = [false; 7];
+            buttons[2] = true;
+            inputs.apply_input_snapshot(snapshot(TEST_POTS, buttons));
+            let output = controller.update(&inputs, CvAssignment::Tonic, sample);
+            sample += 96;
+            *slot = controller.template.slot();
+            assert!(
+                output.leds[(*slot - 1) as usize],
+                "slot {slot} LED not shown"
+            );
+            inputs.apply_input_snapshot(snapshot(TEST_POTS, [false; 7]));
+            controller.update(&inputs, CvAssignment::Tonic, sample);
+            sample += 96;
+        }
+        assert_eq!(seen, [2, 3, 4, 5, 6, 1]);
+    }
+
+    #[test]
+    fn felt_tempo_follows_irama_state() {
+        let (mut controller, mut inputs) = started_controller(Template::Straight);
+        inputs.apply_input_snapshot(snapshot(TEST_POTS, [false; 7]));
+        let output = controller.update(&inputs, CvAssignment::Tonic, TEST_QUARTER + 96);
+        assert_eq!(output.felt_tempo_milli_bpm, 120_000);
+        controller.irama = IRAMA_DOUBLE;
+        let output = controller.update(&inputs, CvAssignment::Tonic, TEST_QUARTER + 192);
+        assert_eq!(output.felt_tempo_milli_bpm, 240_000);
+        controller.irama = IRAMA_HALF;
+        let output = controller.update(&inputs, CvAssignment::Tonic, TEST_QUARTER + 288);
+        assert_eq!(output.felt_tempo_milli_bpm, 60_000);
     }
 
     fn clock_event(bar: u64, step: u8) -> ClockEvent {

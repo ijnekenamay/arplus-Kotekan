@@ -27,12 +27,12 @@ const TEMPLATE_PARAMETERS: TemplateParameters = TemplateParameters {
 pub enum Template {
     Straight,
     RominimalWobble,
-    Stub3,
-    Stub4,
+    Broken,
+    Polymeter,
     Kotekan,
     ColotomicCycle,
-    Stub7,
-    Stub8,
+    Reserved7,
+    Reserved8,
 }
 
 impl Template {
@@ -40,12 +40,12 @@ impl Template {
         match slot {
             1 => Ok(Self::Straight),
             2 => Ok(Self::RominimalWobble),
-            3 => Ok(Self::Stub3),
-            4 => Ok(Self::Stub4),
+            3 => Ok(Self::Broken),
+            4 => Ok(Self::Polymeter),
             5 => Ok(Self::Kotekan),
             6 => Ok(Self::ColotomicCycle),
-            7 => Ok(Self::Stub7),
-            8 => Ok(Self::Stub8),
+            7 => Ok(Self::Reserved7),
+            8 => Ok(Self::Reserved8),
             _ => Err(SequencerError::InvalidTemplate),
         }
     }
@@ -54,12 +54,31 @@ impl Template {
         match self {
             Self::Straight => 1,
             Self::RominimalWobble => 2,
-            Self::Stub3 => 3,
-            Self::Stub4 => 4,
+            Self::Broken => 3,
+            Self::Polymeter => 4,
             Self::Kotekan => 5,
             Self::ColotomicCycle => 6,
-            Self::Stub7 => 7,
-            Self::Stub8 => 8,
+            Self::Reserved7 => 7,
+            Self::Reserved8 => 8,
+        }
+    }
+    /// Slots 7/8 are undecided in the spec (section 6.3) and are not
+    /// implemented; they stay addressable by slot for compatibility
+    /// but are excluded from button cycling so no press is a silent
+    /// no-op indistinguishable from Straight (review K-6).
+    pub const fn is_implemented(self) -> bool {
+        !matches!(self, Self::Reserved7 | Self::Reserved8)
+    }
+
+    /// Next implemented template in button-cycle order (1..=6).
+    pub const fn next_implemented(self) -> Self {
+        match self {
+            Self::Straight => Self::RominimalWobble,
+            Self::RominimalWobble => Self::Broken,
+            Self::Broken => Self::Polymeter,
+            Self::Polymeter => Self::Kotekan,
+            Self::Kotekan => Self::ColotomicCycle,
+            Self::ColotomicCycle | Self::Reserved7 | Self::Reserved8 => Self::Straight,
         }
     }
 }
@@ -341,9 +360,6 @@ impl Sequencer {
         }
 
         let mut output = SequenceEvents::new();
-        if clock_event.subdivision != 0 {
-            return Ok(output);
-        }
         let absolute_step = clock_event
             .bar
             .checked_mul(STEPS_PER_BAR as u64)
@@ -352,49 +368,83 @@ impl Sequencer {
         let step_bit = 1_u16 << clock_event.step;
         let mut candidates = [CandidateEvent::EMPTY; MAX_EVENTS_PER_STEP];
         let mut candidate_count = 0;
-        let kotekan_pair = if self.template == Template::Kotekan {
-            self.kit.kotekan_pair()
-        } else {
-            None
-        };
-
-        if let Some((upper, lower)) = kotekan_pair {
-            self.add_pattern_voices(
-                clock_event.step,
-                step_bit,
-                Some((upper, lower)),
-                &mut candidates,
-                &mut candidate_count,
-            )?;
-        } else {
-            self.add_pattern_voices(
-                clock_event.step,
-                step_bit,
-                None,
-                &mut candidates,
-                &mut candidate_count,
-            )?;
-        }
-
-        if self.template == Template::RominimalWobble
-            && clock_event.step % 4 == 2
-            && !candidates[..candidate_count]
-                .iter()
-                .any(|candidate| candidate.voice == 5)
-        {
-            self.push_candidate(
-                &mut candidates,
-                &mut candidate_count,
-                self.candidate(5, 40, true, false, clock_event.step, None),
-            )?;
-        }
-
-        if self.template == Template::ColotomicCycle {
-            self.add_colotomic_boundaries(absolute_step, &mut candidates, &mut candidate_count)?;
-        }
-
-        let effective_density = effective_density(parameters.density, parameters.irama);
         let scene_mask = self.kit.scene_masks[parameters.scene_index as usize];
+        let effective_density = effective_density(parameters.density, parameters.irama);
+
+        if clock_event.subdivision != 0 {
+            // Subdivision events (3/5/7/9 per step, spec 3.1/6.6.3)
+            // carry a quiet ornament ghost on the shimmer voice, gated
+            // by Density and Scene like any ghost. There is no panel
+            // UI for subdivisions yet (the India slice, Phase 12, is
+            // their spec'd home); the clock setting is reachable via
+            // GrooveboxController::set_subdivisions_per_step, and this
+            // path makes it audible instead of silently dropping the
+            // events (review K-7).
+            if let Some(voice) = self.ornament_voice() {
+                self.push_candidate(
+                    &mut candidates,
+                    &mut candidate_count,
+                    self.candidate(voice, 32, true, false, clock_event.step, None),
+                )?;
+            }
+        } else {
+            let kotekan_pair = if self.template == Template::Kotekan {
+                self.kit.kotekan_pair()
+            } else {
+                None
+            };
+            self.add_pattern_voices(
+                clock_event.step,
+                absolute_step,
+                kotekan_pair,
+                scene_mask,
+                &mut candidates,
+                &mut candidate_count,
+            )?;
+
+            // Template/Irama ornament ghosts. The voice is chosen by
+            // role (Shimmer, else Key), not a hardcoded index, so a
+            // future kit cannot silently break this (review K-9).
+            let ornament = match self.template {
+                // Wobble: a soft ghost on the off-beat.
+                Template::RominimalWobble if clock_event.step % 4 == 2 => Some(40),
+                // Broken (spec 6.3): extra ghosts on odd steps.
+                Template::Broken if clock_event.step % 2 == 1 => Some(40),
+                _ => None,
+            };
+            // Irama double-time (spec 6.6.2): decoration density
+            // doubles. Scaling the Density threshold alone is a dead
+            // zone at Density max (everything already passes), so the
+            // double state also adds an ornament ghost on steps where
+            // the ornament voice is silent; it is density/scene gated
+            // below like any ghost.
+            let ornament = ornament.or(if parameters.irama > 128 {
+                Some(36)
+            } else {
+                None
+            });
+            if let (Some(velocity), Some(voice)) = (ornament, self.ornament_voice()) {
+                if !candidates[..candidate_count]
+                    .iter()
+                    .any(|candidate| candidate.voice as usize == voice)
+                {
+                    self.push_candidate(
+                        &mut candidates,
+                        &mut candidate_count,
+                        self.candidate(voice, velocity, true, false, clock_event.step, None),
+                    )?;
+                }
+            }
+
+            if self.template == Template::ColotomicCycle {
+                self.add_colotomic_boundaries(
+                    absolute_step,
+                    &mut candidates,
+                    &mut candidate_count,
+                )?;
+            }
+        }
+
         for candidate in candidates.iter().take(candidate_count) {
             if !candidate.boundary
                 && effective_density
@@ -419,19 +469,57 @@ impl Sequencer {
         Ok(output)
     }
 
+    /// Voice that carries ornament ghosts: the Shimmer role if the kit
+    /// has one, else Key, else the last voice.
+    fn ornament_voice(&self) -> Option<usize> {
+        let voices = &self.kit.definition.voices;
+        voices
+            .iter()
+            .position(|voice| voice.role == Role::Shimmer)
+            .or_else(|| voices.iter().position(|voice| voice.role == Role::Key))
+            .or(Some(VOICE_COUNT - 1))
+    }
+
     fn add_pattern_voices(
         &self,
         step: u8,
-        step_bit: u16,
+        absolute_step: u64,
         kotekan_pair: Option<(usize, usize)>,
+        scene_mask: u8,
         candidates: &mut [CandidateEvent; MAX_EVENTS_PER_STEP],
         candidate_count: &mut usize,
     ) -> Result<(), SequencerError> {
+        let step_bit = 1_u16 << step;
         if let Some((upper, lower)) = kotekan_pair {
             let pair_hits = self.pattern.hits[upper] & step_bit != 0
                 || self.pattern.hits[lower] & step_bit != 0;
             if pair_hits {
-                let voice = if step % 2 == 0 { upper } else { lower };
+                // Scene substitution (review K-9): if one pair voice is
+                // muted by the scene, the other takes the whole union
+                // line instead of half the steps vanishing. Spec 6.3
+                // mini-mal usage ("mute one side") still works as a
+                // timbre/phase change, and the complementary line
+                // survives as one voice.
+                let upper_audible = scene_mask & (1_u8 << upper) != 0;
+                let lower_audible = scene_mask & (1_u8 << lower) != 0;
+                let voice = match (upper_audible, lower_audible) {
+                    (true, true) => {
+                        if step % 2 == 0 {
+                            upper
+                        } else {
+                            lower
+                        }
+                    }
+                    (true, false) => upper,
+                    (false, true) => lower,
+                    (false, false) => {
+                        if step % 2 == 0 {
+                            upper
+                        } else {
+                            lower
+                        }
+                    }
+                };
                 let upper_hit = self.pattern.hits[upper] & step_bit != 0;
                 let lower_hit = self.pattern.hits[lower] & step_bit != 0;
                 let velocity = [
@@ -456,12 +544,25 @@ impl Sequencer {
             if kotekan_pair
                 .map(|(upper, lower)| voice == upper || voice == lower)
                 .unwrap_or(false)
-                || self.pattern.hits[voice] & step_bit == 0
             {
                 continue;
             }
-            let ghost = self.pattern.ghosts[voice] & step_bit != 0;
-            let velocity = self.pattern_velocity(voice, step_bit, step);
+            // Polymeter (spec 6.3 #4): each voice loops its pattern
+            // with its own length, so phases drift against the bar
+            // and realign only at the LCM. Structural voices keep
+            // the 16-step bar.
+            let (voice_step, voice_bit) = if self.template == Template::Polymeter {
+                let loop_length = polymeter_loop_length(self.kit.definition.voices[voice].role);
+                let voice_step = (absolute_step % loop_length) as u8;
+                (voice_step, 1_u16 << voice_step)
+            } else {
+                (step, step_bit)
+            };
+            if self.pattern.hits[voice] & voice_bit == 0 {
+                continue;
+            }
+            let ghost = self.pattern.ghosts[voice] & voice_bit != 0;
+            let velocity = self.pattern_velocity(voice, voice_bit, voice_step);
             self.push_candidate(
                 candidates,
                 candidate_count,
@@ -500,7 +601,7 @@ impl Sequencer {
         kotekan_pair: Option<(usize, usize)>,
     ) -> CandidateEvent {
         let offset_milli_steps = match self.template {
-            Template::RominimalWobble => wobble_offset(step, voice),
+            Template::RominimalWobble | Template::Broken => wobble_offset(step, voice),
             Template::Kotekan => match kotekan_pair {
                 Some((upper, _)) if voice == upper => {
                     TEMPLATE_PARAMETERS.kotekan_pair_offset_milli_steps
@@ -656,16 +757,31 @@ fn wobble_offset(step: u8, voice: usize) -> i16 {
     }
 }
 
-fn density_threshold(priority: u8, ghost: bool, step: u8) -> u8 {
-    let priority = priority.clamp(1, 6);
-    let mut threshold = 1 + (6 - priority) * 32;
-    if ghost {
-        threshold += 64;
-    }
+/// Density thinning threshold: a candidate sounds when the effective
+/// density reaches its threshold. Ghosts thin before normal hits at
+/// every priority (spec 6.5: ghosts and off-beats go first) — the
+/// previous additive bonus let a high-priority ghost outrank a
+/// low-priority normal hit, so "ghosts first" did not strictly hold
+/// (review K-9). Within each class, lower priority and odd steps
+/// thin first. Maximum is 216, so Density max passes everything.
+fn density_threshold(priority: u8, ghost: bool, step: u8) -> u16 {
+    let priority = priority.clamp(1, 6) as u16;
+    let class_base = if ghost { 128 } else { 1 };
+    let mut threshold = class_base + (6 - priority) * 16;
     if step % 2 != 0 {
-        threshold += 16;
+        threshold += 8;
     }
     threshold
+}
+
+/// Polymeter loop length by role (spec 6.3 #4 example: 5, 7, 9, 16).
+fn polymeter_loop_length(role: Role) -> u64 {
+    match role {
+        Role::Colotomic | Role::Foundation | Role::Shimmer => 16,
+        Role::KotekanUpper => 5,
+        Role::KotekanLower => 7,
+        Role::Key => 9,
+    }
 }
 
 fn irama_ratio_q8(irama: u8) -> u16 {
@@ -676,8 +792,12 @@ fn irama_ratio_q8(irama: u8) -> u16 {
     }
 }
 
-fn effective_density(density: u8, irama: u8) -> u8 {
-    ((density as u16 * irama_ratio_q8(irama)) / 256).min(u8::MAX as u16) as u8
+/// Effective density in threshold units. Irama double-time can push
+/// this past 255 (up to 510); it is deliberately not capped at u8 max
+/// so the double state still thins less at high Density settings,
+/// complementing the ornament ghost added in `process`.
+fn effective_density(density: u8, irama: u8) -> u16 {
+    (density as u32 * irama_ratio_q8(irama) as u32 / 256) as u16
 }
 
 pub fn felt_tempo_milli_bpm(base_tempo_milli_bpm: u64, irama: u8) -> Result<u64, SequencerError> {
@@ -713,7 +833,9 @@ pub fn max_pocket_offset_samples(step_length_samples: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    extern crate std;
     use crate::clock::ClockEvent;
+    use std::vec::Vec;
 
     fn sequencer(source: PatternSource, seed: u32, template: Template) -> Sequencer {
         Sequencer::new(source, seed, template, METAL_SEQUENCER_KIT).unwrap()
@@ -988,12 +1110,139 @@ mod tests {
             sequencer.process(event(0, 0), params(255, 4, 0)),
             Err(SequencerError::InvalidScene)
         );
+        // Subdivision events carry a quiet ornament ghost on the
+        // shimmer voice (review K-7), gated by Density/Scene.
         let mut subdivided = event(0, 0);
         subdivided.subdivision = 1;
+        let output = sequencer.process(subdivided, params(255, 0, 0)).unwrap();
+        assert_eq!(output.as_slice().len(), 1);
+        assert_eq!(output.as_slice()[0].voice, 5);
+        assert_eq!(output.as_slice()[0].velocity, 32);
+        // Density 0 thins the ghost ornament away.
         assert!(sequencer
-            .process(subdivided, params(255, 0, 0))
+            .process(subdivided, params(0, 0, 0))
             .unwrap()
             .as_slice()
             .is_empty());
+    }
+
+    #[test]
+    fn template_cycle_skips_reserved_slots() {
+        let mut template = Template::Straight;
+        let mut seen = [0_u8; 6];
+        for slot in seen.iter_mut() {
+            *slot = template.slot();
+            template = template.next_implemented();
+        }
+        assert_eq!(seen, [1, 2, 3, 4, 5, 6]);
+        assert_eq!(template, Template::Straight);
+        assert!(!Template::Reserved7.is_implemented());
+        assert!(!Template::Reserved8.is_implemented());
+        assert!(Template::Broken.is_implemented());
+        assert!(Template::Polymeter.is_implemented());
+    }
+
+    #[test]
+    fn broken_adds_odd_step_ghosts_and_polymeter_drifts() {
+        let broken = sequencer(PatternSource::Preset(0), 0x1357, Template::Broken);
+        let straight = sequencer(PatternSource::Preset(0), 0x1357, Template::Straight);
+        let count = |seq: &Sequencer| {
+            (0..STEPS_PER_BAR)
+                .map(|step| {
+                    seq.process(event(0, step), params(255, 0, 0))
+                        .unwrap()
+                        .as_slice()
+                        .len()
+                })
+                .sum::<usize>()
+        };
+        assert!(count(&broken) > count(&straight), "broken ghosts missing");
+
+        // Polymeter: the Key voice (loop 9) pattern phase at bar 1
+        // differs from bar 0, while the 16-step voices repeat.
+        let poly = sequencer(PatternSource::Preset(0), 0x1357, Template::Polymeter);
+        let key_steps = |bar: u64| {
+            (0..STEPS_PER_BAR)
+                .filter(|step| {
+                    poly.process(event(bar, *step), params(255, 0, 0))
+                        .unwrap()
+                        .as_slice()
+                        .iter()
+                        .any(|item| item.voice == 4)
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_ne!(key_steps(0), key_steps(1));
+        // After 9 bars the 9-step loop realigns with the bar.
+        assert_eq!(key_steps(0), key_steps(9));
+    }
+
+    #[test]
+    fn kotekan_scene_mute_substitutes_the_other_pair_voice() {
+        // Scene 2 mask 0b11_0011 mutes voices 2 and 3 (the pair);
+        // use a custom kit scene muting only the upper (voice 2).
+        let mut kit = METAL_SEQUENCER_KIT;
+        kit.scene_masks[1] = 0b11_1011; // voice 2 muted
+        kit.scene_masks[2] = 0b11_0111; // voice 3 muted
+        let sequencer =
+            Sequencer::new(PatternSource::Preset(0), 0x1357, Template::Kotekan, kit).unwrap();
+        for (scene, expected_voice) in [(1_u8, 3_u8), (2, 2)] {
+            let mut union = 0_u16;
+            for step in 0..STEPS_PER_BAR {
+                let output = sequencer
+                    .process(event(0, step), params(255, scene, 0))
+                    .unwrap();
+                for item in output.as_slice() {
+                    assert_ne!(item.voice, 5 - expected_voice, "muted voice sounded");
+                    if item.voice == expected_voice {
+                        union |= 1_u16 << step;
+                    }
+                }
+            }
+            // The surviving voice carries the full union line.
+            let source = sequencer.pattern.hits[2] | sequencer.pattern.hits[3];
+            assert_eq!(union, source, "scene={scene}");
+        }
+    }
+
+    #[test]
+    fn ghosts_thin_before_normal_hits_at_every_priority() {
+        for ghost_priority in 1..=6 {
+            for normal_priority in 1..=6 {
+                for step in [0_u8, 1] {
+                    assert!(
+                        density_threshold(ghost_priority, true, step)
+                            > density_threshold(normal_priority, false, step),
+                        "ghost p{ghost_priority} vs normal p{normal_priority} step {step}"
+                    );
+                }
+            }
+        }
+        assert!(density_threshold(1, true, 1) <= 255);
+    }
+
+    #[test]
+    fn irama_double_adds_ornament_at_density_max_and_half_thins() {
+        let sequencer = sequencer(PatternSource::Preset(0), 0x1357, Template::Straight);
+        let count = |density: u8, irama: u8| {
+            (0..STEPS_PER_BAR)
+                .map(|step| {
+                    let mut p = params(density, 0, 0);
+                    p.irama = irama;
+                    sequencer
+                        .process(event(0, step), p)
+                        .unwrap()
+                        .as_slice()
+                        .len()
+                })
+                .sum::<usize>()
+        };
+        // At Density max the threshold scaling alone would be a dead
+        // zone; the ornament ghost makes double-time audible there.
+        assert!(count(255, 255) > count(255, 128));
+        assert!(count(200, 0) < count(200, 128));
+        assert_eq!(effective_density(255, 255), 510);
+        assert_eq!(effective_density(255, 128), 255);
+        assert_eq!(effective_density(255, 0), 127);
     }
 }
