@@ -29,6 +29,11 @@ backwards compatibility.
   ornaments, Kotekan scene substitution, pot hysteresis with
   bar-quantized Pattern, binary LEDs, QUANT gate hold, retrigger
   click reduction, continuous Tune/Material/Strike/Ombak macros.
+  Groove batch: Euclidean pattern generation with complementary
+  kotekan union line, deterministic 4-bar phrasing (response
+  rotations, breath + fill), bar accent hierarchy, deep
+  asymmetric Pocket (+36%/-14% of a step, exponential knob curve,
+  correlated per-role microtiming).
 
 ## 1.0.1
 
