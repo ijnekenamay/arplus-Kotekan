@@ -166,6 +166,14 @@ impl ClockEngine {
     }
 
     /// External TRIGGER edges are counted according to the selected PPQN.
+    ///
+    /// Robustness guards: an edge arriving sooner than half the predicted
+    /// pulse interval (or within two control ticks of the previous accepted
+    /// edge) is a double edge / bounce and is ignored entirely. An edge
+    /// arriving after roughly two predicted intervals means one pulse was
+    /// dropped: the position advances by two pulses and the tempo estimate
+    /// observes half the gap, so a single missing pulse neither shifts the
+    /// bar position nor collapses the tempo estimate.
     pub fn on_external_pulse(&mut self, sample: u64) -> Result<(), ClockError> {
         self.check_time(sample)?;
         self.last_observed_sample = Some(sample);
@@ -173,9 +181,17 @@ impl ClockEngine {
 
         if self.source == ClockSource::External {
             if let Some(last) = self.last_external_sample {
-                let quarter_interval = (sample - last)
+                let interval = sample - last;
+                let Some(pulses) = self.classify_external_interval(interval) else {
+                    // Double edge: leave position, tempo, and the
+                    // last-accepted timestamp untouched so the next real
+                    // edge is still measured against the previous real one.
+                    return Ok(());
+                };
+                let quarter_interval = interval
                     .checked_mul(self.ppqn as u64)
-                    .ok_or(ClockError::InvalidInterval)?;
+                    .ok_or(ClockError::InvalidInterval)?
+                    / pulses;
                 self.observe_interval(quarter_interval)?;
                 if self.wait_for_external_beat {
                     self.beat_in_bar = 0;
@@ -188,20 +204,7 @@ impl ClockEngine {
                     self.next_event = 0;
                     self.event_pending = true;
                 } else {
-                    let pulse_count = self.external_pulse_count + 1;
-                    if pulse_count >= self.ppqn {
-                        self.external_pulse_count = 0;
-                        self.advance_beat()?;
-                        self.beat_start_sample = sample;
-                        self.beat_start_fraction = 0;
-                        self.phase_q32 = 0;
-                        self.next_event = 0;
-                        self.event_pending = true;
-                    } else {
-                        self.external_pulse_count = pulse_count;
-                        self.phase_q32 = ((self.quarter_period_q32 as u128 * pulse_count as u128)
-                            / self.ppqn as u128) as u64;
-                    }
+                    self.advance_external_position(sample, pulses)?;
                 }
             }
         } else {
@@ -277,7 +280,10 @@ impl ClockEngine {
         self.check_time(sample)?;
         self.last_observed_sample = Some(sample);
         let horizon = horizon.max(sample);
-        self.expire_external(horizon);
+        // Expiry is judged on observed time, not the lookahead horizon:
+        // the horizon runs up to a grid delay into the future and must not
+        // declare a stop before it has actually happened.
+        self.expire_external(sample);
         self.advance_phase(horizon)?;
         if self.last_advanced_sample.is_none_or(|last| horizon > last) {
             self.last_advanced_sample = Some(horizon);
@@ -334,6 +340,64 @@ impl ClockEngine {
         Ok(())
     }
 
+    /// How many predicted pulse intervals an external gap represents, or
+    /// `None` for a double edge that should be ignored. Without a tempo
+    /// estimate yet, only the absolute bounce floor (two control ticks)
+    /// applies.
+    fn classify_external_interval(&self, interval: u64) -> Option<u64> {
+        if interval < (self.sample_rate / CONTROL_TICK_HZ * 2) as u64 {
+            return None;
+        }
+        if self.quarter_period_q32 == 0 {
+            return Some(1);
+        }
+        let predicted_q32 = self.quarter_period_q32 / self.ppqn as u64;
+        let interval_q32 = (interval as u128) << 32;
+        if interval_q32 < (predicted_q32 / 2) as u128 {
+            return None;
+        }
+        // Round to the nearest whole number of pulse intervals: a gap of
+        // 1.5-2.5 predicted intervals is one missing pulse, while a
+        // gradual ritardando (each gap only slightly longer than the last)
+        // stays at one pulse and is tracked by the tempo estimate. The
+        // stop timeout bounds this to 1 or 2 in practice; the clamp only
+        // guards against a stale estimate.
+        let pulses = (interval_q32 + (predicted_q32 / 2) as u128) / predicted_q32 as u128;
+        Some((pulses as u64).clamp(1, 64))
+    }
+
+    /// Advance the bar position by `pulses` accepted external pulses,
+    /// re-anchoring the beat phase at `sample`.
+    fn advance_external_position(&mut self, sample: u64, pulses: u64) -> Result<(), ClockError> {
+        let total = self.external_pulse_count as u64 + pulses;
+        let beats = total / self.ppqn as u64;
+        let remainder = (total % self.ppqn as u64) as u8;
+        self.external_pulse_count = remainder;
+        let remainder_q32 =
+            (self.quarter_period_q32 as u128 * remainder as u128 / self.ppqn as u128) as u64;
+        if beats == 0 {
+            self.phase_q32 = remainder_q32;
+            return Ok(());
+        }
+        for _ in 0..beats {
+            self.advance_beat()?;
+        }
+        // When a missing pulse is being compensated, the beat started
+        // before this edge: backdate the beat start by the remainder
+        // pulses and skip events whose grid time is already past, so the
+        // recovery does not flam late steps. With remainder 0 this is the
+        // ordinary beat-boundary anchor at `sample`.
+        let beat_start_q32 = ((sample as u128) << 32).saturating_sub(remainder_q32 as u128);
+        self.beat_start_sample = (beat_start_q32 >> 32) as u64;
+        self.beat_start_fraction = beat_start_q32 as u32;
+        self.phase_q32 = remainder_q32;
+        let events_per_beat = STEPS_PER_BEAT * self.subdivisions_per_step as u64;
+        let next_event = (remainder as u64 * events_per_beat).div_ceil(self.ppqn as u64);
+        self.next_event = next_event;
+        self.event_pending = next_event == 0;
+        Ok(())
+    }
+
     fn observe_interval(&mut self, interval_samples: u64) -> Result<(), ClockError> {
         if interval_samples == 0 || interval_samples > MAX_INTERVAL_SAMPLES {
             return Err(ClockError::InvalidInterval);
@@ -357,9 +421,16 @@ impl ClockEngine {
             return;
         };
         let timeout = if self.quarter_period_q32 == 0 {
-            self.sample_rate as u64
+            // No interval measured yet: wait long enough for a slow first
+            // interval (3 s covers 1 PPQN down to just above 20 BPM)
+            // before giving up on the external clock.
+            self.sample_rate as u64 * 3
         } else {
-            (((self.quarter_period_q32 as u128 * 3 / (2 * self.ppqn as u128)) >> 32)
+            // 2.5 pulse intervals: one missing pulse (a 2-interval gap)
+            // plus ritardando margin must not declare a stop, while a
+            // real stop is still declared promptly. The next edge after a
+            // stop restarts at the bar head; clock presence is run/stop.
+            (((self.quarter_period_q32 as u128 * 5 / (2 * self.ppqn as u128)) >> 32)
                 .min(u64::MAX as u128) as u64)
                 .max((self.sample_rate / CONTROL_TICK_HZ * 2) as u64)
         };
@@ -630,9 +701,120 @@ mod tests {
             .expect("next external beat should restart at the bar head");
         assert_eq!((reset_event.bar, reset_event.step), (0, 0));
 
-        assert!(clock.poll(132_000).unwrap().is_none());
+        // A 1.5-interval gap (36,000 samples at 1 PPQN) must not declare a
+        // stop: one missing pulse or a ritardando looks like this.
+        let _ = clock.poll(132_000).unwrap();
+        assert_eq!(clock.source(), ClockSource::External);
+        assert!(clock.is_running());
+        // A real stop is declared at 2.5 intervals (60,000 samples).
+        assert!(clock.poll(156_000).unwrap().is_none());
         assert_eq!(clock.source(), ClockSource::Stopped);
         assert!(!clock.is_running());
+    }
+
+    #[test]
+    fn external_double_edges_are_ignored() {
+        // Default 4 PPQN, 120 BPM at 48 kHz: pulse every 6,000 samples.
+        let mut clock = ClockEngine::new(48_000).unwrap();
+        for edge in 0..=4 {
+            let sample = edge * 6_000;
+            clock.on_external_pulse(sample).unwrap();
+            let event = clock.poll(sample).unwrap().expect("step edge should fire");
+            assert_eq!(event.step, edge as u8);
+        }
+        assert_eq!(clock.tempo_milli_bpm(), Some(120_000));
+
+        // Bounce 500 samples after the beat edge, and another inside the
+        // two-tick floor: neither moves the position or the tempo.
+        clock.on_external_pulse(24_500).unwrap();
+        clock.on_external_pulse(24_550).unwrap();
+        assert_eq!(clock.tempo_milli_bpm(), Some(120_000));
+        assert!(clock.poll(24_550).unwrap().is_none());
+
+        // The next real edge is measured against the last real one.
+        clock.on_external_pulse(30_000).unwrap();
+        assert_eq!(clock.tempo_milli_bpm(), Some(120_000));
+        let event = clock.poll(30_000).unwrap().expect("step 5 should fire");
+        assert_eq!((event.step, event.sample), (5, 30_000));
+    }
+
+    #[test]
+    fn external_missing_pulse_preserves_position_and_tempo() {
+        let mut clock = ClockEngine::new(48_000).unwrap();
+        for edge in 0..=4 {
+            let sample = edge * 6_000;
+            clock.on_external_pulse(sample).unwrap();
+            let _ = clock.poll(sample).unwrap();
+        }
+        // The 30,000 pulse is dropped; interpolation still emits step 5.
+        let event = clock.poll(30_000).unwrap().expect("step 5 interpolates");
+        assert_eq!((event.step, event.sample), (5, 30_000));
+
+        clock.on_external_pulse(36_000).unwrap();
+        assert_eq!(clock.tempo_milli_bpm(), Some(120_000));
+        let event = clock.poll(36_000).unwrap().expect("step 6 should fire");
+        assert_eq!((event.step, event.sample), (6, 36_000));
+
+        clock.on_external_pulse(42_000).unwrap();
+        let event = clock.poll(42_000).unwrap().expect("step 7 should fire");
+        assert_eq!(event.step, 7);
+        clock.on_external_pulse(48_000).unwrap();
+        let event = clock.poll(48_000).unwrap().expect("step 8 should fire");
+        assert_eq!((event.step, event.sample), (8, 48_000));
+        assert_eq!(clock.tempo_milli_bpm(), Some(120_000));
+    }
+
+    #[test]
+    fn external_missing_beat_pulse_skips_past_events() {
+        let mut clock = ClockEngine::new(48_000).unwrap();
+        for edge in 0..=3 {
+            let sample = edge * 6_000;
+            clock.on_external_pulse(sample).unwrap();
+            let _ = clock.poll(sample).unwrap();
+        }
+        // The beat-boundary pulse at 24,000 is dropped. Recovery at
+        // 30,000 lands on step 5; step 4 is skipped rather than flammed
+        // late, and the bar position is preserved.
+        clock.on_external_pulse(30_000).unwrap();
+        assert_eq!(clock.tempo_milli_bpm(), Some(120_000));
+        let event = clock.poll(30_000).unwrap().expect("step 5 should fire");
+        assert_eq!((event.step, event.sample), (5, 30_000));
+        clock.on_external_pulse(36_000).unwrap();
+        let event = clock.poll(36_000).unwrap().expect("step 6 should fire");
+        assert_eq!(event.step, 6);
+    }
+
+    #[test]
+    fn external_ritardando_is_tracked_not_treated_as_missing() {
+        let mut clock = ClockEngine::new(48_000).unwrap();
+        clock.set_ppqn(1).unwrap();
+        clock.on_external_pulse(0).unwrap();
+        let _ = clock.poll(0).unwrap();
+        clock.on_external_pulse(24_000).unwrap();
+        let event = clock.poll(24_000).unwrap().expect("beat 1 should fire");
+        assert_eq!(event.step, 4);
+
+        // One interval 1.4x longer: a slowdown, not a missing pulse. The
+        // position advances by one beat and the tempo estimate follows.
+        clock.on_external_pulse(57_600).unwrap();
+        assert_eq!(clock.source(), ClockSource::External);
+        let event = clock.poll(57_600).unwrap().expect("beat 2 should fire");
+        assert_eq!(event.step, 8);
+        let tempo = clock.tempo_milli_bpm().unwrap();
+        assert!((100_000..120_000).contains(&tempo), "tempo={tempo}");
+    }
+
+    #[test]
+    fn external_slow_first_interval_still_starts() {
+        // 1 PPQN at 30 BPM: the first interval is 2 s, longer than the
+        // old 1 s first-pulse timeout.
+        let mut clock = ClockEngine::new(48_000).unwrap();
+        clock.set_ppqn(1).unwrap();
+        clock.on_external_pulse(0).unwrap();
+        let _ = clock.poll(0).unwrap();
+        clock.on_external_pulse(96_000).unwrap();
+        assert_eq!(clock.source(), ClockSource::External);
+        assert_eq!(clock.tempo_milli_bpm(), Some(30_000));
     }
 
     #[test]
