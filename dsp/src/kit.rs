@@ -653,10 +653,14 @@ impl<'a, const MODES: usize> KitEngine<'a, MODES> {
 
         // Clamp is a safety net; loop gain is bounded by design through
         // the per-voice Q compensation in `Percussion::inject_sympathy`.
-        let bridge_output = self
-            .bridge
-            .tick(bridge_input * BUS_SEND_GAIN)
-            .clamp_f32(-1.0, 1.0);
+        // A non-finite bus state resets instead of injecting NaN into
+        // every voice forever (clamp_f32 passes NaN through).
+        let mut bridge_output = self.bridge.tick(bridge_input * BUS_SEND_GAIN);
+        if !bridge_output.is_finite() {
+            self.bridge.reset();
+            bridge_output = 0.0;
+        }
+        let bridge_output = bridge_output.clamp_f32(-1.0, 1.0);
         for index in 0..VOICE_COUNT {
             self.voices[index]
                 .inject_sympathy(bridge_output * self.sympathy_sends[index] * BUS_RETURN_GAIN);
@@ -666,13 +670,18 @@ impl<'a, const MODES: usize> KitEngine<'a, MODES> {
         let side = (left - right) * self.width;
         // Body/bus modes can drift DC (measured mean up to 1e-4 over a
         // hit before this blocker); block it at the kit output.
+        let left_out = self.dc_blockers[0].tick((mid + side) * MIX_GAIN);
+        let right_out = self.dc_blockers[1].tick((mid - side) * MIX_GAIN);
+        if !left_out.is_finite() || !right_out.is_finite() {
+            // Last-resort recovery: a NaN in blocker state would
+            // otherwise silence/poison the output permanently.
+            self.dc_blockers[0].reset();
+            self.dc_blockers[1].reset();
+            return (0.0, 0.0);
+        }
         (
-            self.dc_blockers[0]
-                .tick((mid + side) * MIX_GAIN)
-                .clamp_f32(-1.0, 1.0),
-            self.dc_blockers[1]
-                .tick((mid - side) * MIX_GAIN)
-                .clamp_f32(-1.0, 1.0),
+            left_out.clamp_f32(-1.0, 1.0),
+            right_out.clamp_f32(-1.0, 1.0),
         )
     }
 
@@ -753,6 +762,12 @@ impl SympathyBus {
             .zip(BUS_WEIGHTS.iter())
             .map(|(mode, weight)| mode.tick(input) * weight)
             .sum()
+    }
+
+    fn reset(&mut self) {
+        for mode in self.modes.iter_mut() {
+            mode.reset();
+        }
     }
 }
 
@@ -1679,5 +1694,117 @@ mod tests {
             })
             .unwrap();
         assert_eq!(counts(&engine), returned);
+    }
+
+    #[test]
+    fn kit_switch_at_tune_center_does_not_diverge() {
+        // Regression (demo render, 2026-12-18): Metal voice 0 struck,
+        // kit switched to Wood & Blip + Ionian at Tune center (55 Hz
+        // tonic), voice 0 retriggered, voice 2 struck every step.
+        // Output went NaN ~1.9 s after the switch: the low voice's
+        // modal coefficient slew stalled in f32 quantization above
+        // 1 + radius^2, putting a pole outside the unit circle.
+        let sample_rate = 95_586.0;
+        let mut memory = memory();
+        let mut engine = KitEngine::<6>::new(sample_rate, &mut memory, &METAL_KIT).unwrap();
+        let macros = MacroValues {
+            tune: 0.5,
+            material: 0.55,
+            strike: 0.55,
+            sympathy_body: 0.65,
+            decay: 0.65,
+            ombak: 0.25,
+        };
+        let slendro = Tuning::new(55.0, &[0, 240, 480, 720, 960]).unwrap();
+        let ionian = Tuning::new(55.0, &[0, 200, 400, 500, 700, 900, 1100]).unwrap();
+        engine.set_macros(macros).unwrap();
+        engine.set_tuning(slendro).unwrap();
+        engine.set_width(0.6).unwrap();
+        let mut random = TestRandom::new(0x1234_5678);
+        let mut peak = 0.0f32;
+        for sample in 0..(sample_rate as u64 * 4) {
+            let wood = sample >= 95_586;
+            if sample % 96 == 0 {
+                engine
+                    .set_kit(if wood { &WOOD_BLIP_KIT } else { &METAL_KIT })
+                    .unwrap();
+                engine
+                    .set_tuning(if wood { ionian } else { slendro })
+                    .unwrap();
+                engine.set_macros(macros).unwrap();
+                engine.set_width(0.6).unwrap();
+            }
+            if sample == 1_000 || sample == 95_586 {
+                engine
+                    .trigger_voice_with_velocity(0, 255, 1.0, &mut random)
+                    .unwrap();
+            }
+            if wood && sample % 11_948 == 0 {
+                engine
+                    .trigger_voice_with_velocity(2, 176, 0.25, &mut random)
+                    .unwrap();
+            }
+            let (left, right) = engine.next_sample();
+            assert!(
+                left.is_finite() && right.is_finite(),
+                "non-finite output at sample {sample}"
+            );
+            peak = peak.max(left.abs()).max(right.abs());
+        }
+        assert!(peak < 0.5, "peak={peak}");
+    }
+
+    #[test]
+    fn repeated_kit_switches_across_tune_range_stay_finite() {
+        // Switch Metal <-> Wood & Blip every second while retriggering
+        // every voice on each step, across the full Tune range. The
+        // coefficient-slew stall behind the NaN bug is worst at low
+        // pitch / long decay, so Tune center and below matter most.
+        let sample_rate = 95_586.0;
+        let slendro = Tuning::new(55.0, &[0, 240, 480, 720, 960]).unwrap();
+        let ionian = Tuning::new(55.0, &[0, 200, 400, 500, 700, 900, 1100]).unwrap();
+        for tune in [0.0, 0.25, 0.5, 0.75, 1.0] {
+            let mut memory = memory();
+            let mut engine = KitEngine::<6>::new(sample_rate, &mut memory, &METAL_KIT).unwrap();
+            let macros = MacroValues {
+                tune,
+                material: 0.55,
+                strike: 0.55,
+                sympathy_body: 0.65,
+                decay: 0.65,
+                ombak: 0.25,
+            };
+            engine.set_macros(macros).unwrap();
+            engine.set_tuning(slendro).unwrap();
+            engine.set_width(0.6).unwrap();
+            let mut random = TestRandom::new(0x5EED + tune.to_bits() as u64);
+            let mut peak = 0.0f32;
+            for sample in 0..(sample_rate as u64 * 6) {
+                let wood = (sample / 95_586) % 2 == 1;
+                if sample % 96 == 0 {
+                    engine
+                        .set_kit(if wood { &WOOD_BLIP_KIT } else { &METAL_KIT })
+                        .unwrap();
+                    engine
+                        .set_tuning(if wood { ionian } else { slendro })
+                        .unwrap();
+                    engine.set_macros(macros).unwrap();
+                }
+                if sample % 11_948 == 0 {
+                    for voice in 0..VOICE_COUNT {
+                        engine
+                            .trigger_voice_with_velocity(voice, 255, 0.25, &mut random)
+                            .unwrap();
+                    }
+                }
+                let (left, right) = engine.next_sample();
+                assert!(
+                    left.is_finite() && right.is_finite(),
+                    "tune={tune}: non-finite output at sample {sample}"
+                );
+                peak = peak.max(left.abs()).max(right.abs());
+            }
+            assert!(peak < 0.5, "tune={tune}, peak={peak}");
+        }
     }
 }

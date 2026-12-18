@@ -214,15 +214,57 @@ impl ModalMode {
     pub(crate) fn tick(&mut self, input: f32) -> f32 {
         // Slew coefficients toward their targets (~10 ms time
         // constant at 48 kHz); no transcendentals per sample.
+        //
+        // The coefficient/radius pair must snap together once both
+        // are close: near coefficient 2 / radius^2 1 (low pitch,
+        // long decay) the per-sample slew increment falls below the
+        // f32 ulp and each value stalls short of its target by a
+        // different amount. Stalled independently, the coefficient
+        // can end up above 1 + radius^2, which puts a pole outside
+        // the unit circle; the state then grows exponentially to
+        // inf/NaN (kit-switch NaN bug, 2026-12-18: Metal decay
+        // 0.455 s -> Wood 0.228 s at 55 Hz stalled at coefficient
+        // 1.999384 vs 1 + radius^2 = 1.999381). The snap threshold
+        // exceeds the stall distance (ulp / (2 * SLEW) ~ 6e-5 at
+        // coefficient 2), and snapping both in the same sample
+        // keeps the stability margin of the target pair.
         const SLEW: f32 = 0.002;
-        self.coefficient += (self.target_coefficient - self.coefficient) * SLEW;
-        self.radius_squared += (self.target_radius_squared - self.radius_squared) * SLEW;
-        self.input_gain += (self.target_input_gain - self.input_gain) * SLEW;
+        const SNAP: f32 = 0.000_06;
+        if (self.target_coefficient - self.coefficient).abs() <= SNAP
+            && (self.target_radius_squared - self.radius_squared).abs() <= SNAP
+        {
+            self.coefficient = self.target_coefficient;
+            self.radius_squared = self.target_radius_squared;
+        } else {
+            self.coefficient += (self.target_coefficient - self.coefficient) * SLEW;
+            self.radius_squared += (self.target_radius_squared - self.radius_squared) * SLEW;
+        }
+        // Stability invariant as a guard: whatever the slew path,
+        // the pole pair stays inside the unit circle. The target
+        // margin 1 + radius^2 - coefficient is ~1.3e-5 for the
+        // 55 Hz case above, so this clamp is inactive in normal
+        // operation and only catches quantization corner cases.
+        let limit = 1.0 + self.radius_squared - 0.000_001;
+        self.coefficient = self.coefficient.clamp_f32(-limit, limit);
+        if (self.target_input_gain - self.input_gain).abs() <= 0.000_000_1 {
+            self.input_gain = self.target_input_gain;
+        } else {
+            self.input_gain += (self.target_input_gain - self.input_gain) * SLEW;
+        }
         let output =
             self.coefficient * self.y1 - self.radius_squared * self.y2 + self.input_gain * input;
         self.y2 = self.y1;
         self.y1 = output;
         output
+    }
+
+    /// Snap coefficients to their targets and zero the state, for
+    /// NaN/inf recovery: a diverged mode must not stay diverged.
+    pub(crate) fn reset(&mut self) {
+        self.coefficient = self.target_coefficient;
+        self.radius_squared = self.target_radius_squared;
+        self.input_gain = self.target_input_gain;
+        self.rest();
     }
 
     /// Scale the state toward rest (hand mute). Multiplying y1/y2 by a
@@ -273,6 +315,11 @@ impl Allpass {
     fn rest(&mut self) {
         self.x1 = 0.0;
         self.y1 = 0.0;
+    }
+
+    fn reset(&mut self) {
+        self.coefficient = self.target_coefficient;
+        self.rest();
     }
 }
 
@@ -819,8 +866,45 @@ impl<const MODES: usize> Percussion<MODES> {
             }
         }
 
+        if !output.is_finite() || !delayed.is_finite() {
+            // Defense in depth: a diverged voice (the kit-switch
+            // coefficient-stall bug reached inf/NaN through here)
+            // resets to rest instead of poisoning the kit output
+            // and sympathy bus forever. The soft limiter alone
+            // cannot do this: it maps inf to its ceiling and lets
+            // NaN through.
+            self.reset_state();
+            return 0.0;
+        }
         let gain = libm::sinf(core::f32::consts::FRAC_PI_2 * self.gain_phase);
         soft_limit(output) * gain * gain
+    }
+
+    /// Zero every resonator state and snap coefficients to their
+    /// targets, returning the voice to idle sympathy reception.
+    fn reset_state(&mut self) {
+        for mode in self.modes.iter_mut() {
+            mode.reset();
+        }
+        for mode in self.body_modes.iter_mut() {
+            mode.reset();
+        }
+        for allpass in self.allpass.iter_mut() {
+            allpass.reset();
+        }
+        self.string.clear();
+        self.previous_delayed = 0.0;
+        self.excitation = [0.0; EXCITER_QUEUE];
+        self.external_budget_state = 0.0;
+        self.feedback = self.feedback_target;
+        self.body_amount = self.body_amount_target;
+        self.gate_remaining = usize::MAX;
+        self.idle = true;
+        self.idle_config = None;
+        self.gain_phase = 1.0;
+        self.damp_scale = 1.0;
+        self.mute_samples = 0;
+        self.rested = true;
     }
 
     pub fn process(&mut self, output: &mut [f32]) {
@@ -830,6 +914,9 @@ impl<const MODES: usize> Percussion<MODES> {
     }
 
     pub(crate) fn inject_sympathy(&mut self, sample: f32) {
+        if !sample.is_finite() {
+            return;
+        }
         // Clamp is a safety net against loop-gain surprises, not the
         // level-setting mechanism (that is `sympathy_scale`).
         let injection = (sample * self.sympathy_scale).clamp_f32(-0.05, 0.05);
@@ -1126,6 +1213,42 @@ mod tests {
         analyze(&output, 48_000.0)
             .decay_to_60db_seconds
             .expect("rendered signal should reach -60 dB")
+    }
+
+    #[test]
+    fn modal_coefficient_slew_reaches_target_without_crossing_stability() {
+        // Regression (kit-switch NaN, 2026-12-18): slewing a 55 Hz
+        // mode from Metal decay (0.455 s) to Wood decay (0.228 s) at
+        // 95,586 Hz stalled in f32 quantization at coefficient
+        // 1.999384 > 1 + radius^2 = 1.999381, putting a pole outside
+        // the unit circle; the state then grew to inf/NaN. The pair
+        // must snap to target together and keep a positive margin
+        // at every sample of the transition.
+        let sample_rate = 95_586.0;
+        let mut mode = ModalMode::new();
+        mode.configure_impulse_normalized(55.0, 0.455, sample_rate, MODAL_PEAK);
+        // Excite so the state is nonzero (no snap-on-configure).
+        mode.tick(1.0);
+        mode.configure_impulse_normalized(55.0, 0.228, sample_rate, MODAL_PEAK);
+        let mut peak = 0.0f32;
+        for index in 0..sample_rate as usize {
+            let output = mode.tick(0.0);
+            assert!(output.is_finite());
+            assert!(
+                mode.coefficient < 1.0 + mode.radius_squared,
+                "pole outside unit circle: coefficient={} radius_squared={}",
+                mode.coefficient,
+                mode.radius_squared
+            );
+            // Impulse peak is ~0.37; by the second half-second the
+            // ring must have decayed away, not grown.
+            if index >= sample_rate as usize / 2 {
+                peak = peak.max(output.abs());
+            }
+        }
+        assert_eq!(mode.coefficient, mode.target_coefficient);
+        assert_eq!(mode.radius_squared, mode.target_radius_squared);
+        assert!(peak < 0.01, "mode state grew instead of decaying: {peak}");
     }
 
     #[test]

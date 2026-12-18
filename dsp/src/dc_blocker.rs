@@ -45,6 +45,11 @@ impl DCBlocker {
         }
     }
 
+    pub(crate) fn reset(&mut self) {
+        self.x_m1 = 0.0;
+        self.y_m1 = 0.0;
+    }
+
     pub(crate) fn tick(&mut self, x: f32) -> f32 {
         let y = x - self.x_m1 + self.pole * self.y_m1;
         self.x_m1 = x;
