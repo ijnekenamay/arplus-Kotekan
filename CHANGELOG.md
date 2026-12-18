@@ -6,6 +6,10 @@ backwards compatibility.
 
 ## Unreleased
 
+* Kotekan: per-kit physical character (stretch/damping/harmonic
+  blend/noise/jitter/tension/glide/body/sympathy/decay, per-kit macro
+  ranges, per-voice individuality) and a fixed per-kit lowpass
+  fingerprint; dsp builds at opt-level "z" for the size gate.
 * Increase PCB edge clearance.
 * Kotekan groovebox firmware (alternative firmware, `groovebox` Cargo
   feature; not yet released or hardware-verified). Metal kit vertical

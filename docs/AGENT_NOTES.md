@@ -286,3 +286,58 @@
 - [fact] Size: the batch initially measured 124,180 bytes (1,300 over the 122,880 gate). `arplus-control` now builds at opt-level "z" in the firmware release profile (control is 1 kHz housekeeping, not the audio path; dsp stays opt-level 3): groovebox ELF 120,972 bytes, headroom 1,908. Legacy build passes.
 - [fact] Demo `kotekan-lock-window-2026-12-18.wav` (throwaway /tmp renderer, Metal/slendro, 120 BPM, Kotekan, Pocket 0.55, Scene full, macros as v3, peak-normalized -1 dBFS): 31.50 s incl. 0.5 s lead + 1 s ring-out. Sections: A generative Density 0.85, 0.5-8.5 s, 143 triggers; lock; B locked Density 0.20, 8.5-16.5 s, 142 triggers; C locked Density 0.85, 16.5-24.5 s, 142 triggers, trigger list identical to B (voice/velocity/gate/offset per step — the lock invariance proof); unlock + window 12 steps/2 bars, D 24.5-30.5 s, 107 triggers over two 24-step cycles. Pre-norm peak 0.1193 (-18.5 dBFS), RMS L 0.0498 / R 0.0434, non-finite 0.
 - [fact] Tests: control 113 (154 groovebox; was 106/144 — lock invariance across density/scene/irama sweep, window repeat/distribution/complementarity, locked crop exactness + widening no-op, bar-head commit/reset re-anchor, GBST v3 round-trip + v2 migration + corrupt-lock fallback, STEREO tap/chord/restore panel tests), DSP 104 passed/7 ignored + 2 doc (unchanged). Clippy default `-D warnings` clean, groovebox warnings 24, fmt clean, legacy + groovebox builds pass, size gate 120,972/122,880. No hardware flashed. Hardware checks: STEREO chord ergonomics (hold + tap), lock LED indicators vs pattern display, window drift feel against click, locked phrase across culture switch, power-cycle restore of lock/window.
+
+## Sound-variation batch — per-kit physical character + fixed filter (2026-12-18)
+
+Owner direction: kits differed only by table values on one engine, and
+common macro response collapsed the differences. Each kit now has a
+fixed `KitCharacter` (dsp/src/kit.rs): inharmonic stretch, frequency-
+dependent damping, harmonic-series blend, mechanical noise, per-hit
+jitter, tension pitch, pitch glide + velocity-glide, body amount/decay,
+sympathy send, absolute decay scale, per-voice individuality spread
+(fixed direction table; kotekan pair at opposite ends), per-kit macro
+response ranges (Material/Strike travel, Decay macro range), and a
+fixed per-kit lowpass (cutoff/Q, RBJ biquad per voice, coefficients
+slewed; mechanical noise routed through it, thunk outside). Material/
+CUTOFF remains the playable brightness axis on top of the fixed
+filter. Ringing voices keep their struck character (ring-out rule).
+
+- [fact] Character summary: Metal stretch 1.9 / damping 0.65 /
+  sympathy 1.25 / decay 1.15, range [0.18,0.95] / filter 9 kHz Q0.7
+  (clear, long, clangorous); Wood damping 1.7 / noise 2.0 / body 0.45 /
+  decay 0.8, range [0,0.55] / 3.4 kHz Q1.1 (dry, tight); Taiko body 1.3,
+  body-decay 1.5, tension 1.4, sympathy 0.55 / 2.6 kHz Q0.9 (dark mass,
+  restrained sympathy); Skin tension 1.7, glide 1.3, velocity-glide 1.0,
+  jitter 1.5 / 3.0 kHz Q1.35 (soft, singing, pitch moves with hand);
+  Tabla harmonic 0.75, stretch 0.25, glide 1.35 / 6.8 kHz Q1.0
+  (partials aligned, bayan glide largest).
+- [fact] Measurements (host, demo macros, home tunings, vel 255):
+  voice-0 decay-to--60dB Metal 1.12 s / Taiko 0.85 / Tabla 0.78 /
+  Skin 0.65 / Wood 0.29 (before: 0.79/0.79/0.71/0.68/0.41). Voice-2
+  spectral centroid (0.34 s window) vel 255: Tabla 1669 Hz / Metal
+  1339 / Skin 1283 / Wood 1255 / Taiko 1026 (before: 2049-2311 Hz,
+  ~13% spread; now ~63%). Solo peaks 0.040-0.092 across kits/voices.
+  Worst case (max macros, 50 ms retrigger, Tune ends): Skin -8.2 dBFS,
+  others -10.0..-10.4 dBFS, tails decay. External sustained worst
+  0.40; burst audible (budget coefficient 65 -> 400, see percussion.rs).
+- [fact] Tour render `kotekan-all-kits-v2-2026-12-18.wav` (same
+  conditions as v1: 120 BPM, Kotekan, Pocket 0.55, Density 0.85,
+  Scene full, 4 bars each Metal/Wood/Taiko/Skin/Tabla+Layakari):
+  42.00 s, pre-norm peak 0.1001 (-20.0 dBFS), RMS L 0.0060 / R 0.0053
+  pre-norm, 906 triggers. Low-band (<120 Hz, 1-pole method) share per
+  section: Metal 37.8% / Wood 34.4% / Taiko 41.1% / Skin 37.0% /
+  Tabla 47.7% — Taiko mass present without returning to the 61%
+  boom; Tabla highest (bayan fundamental), watch on listening.
+- [fact] Test adaptations with notes in code: modal/KS bound 14 ->
+  15 dB (noise through filter), low-voice peak bound 0.032 -> 0.036
+  and RMS 0.0042 -> 0.0050 (Metal longer ring). New tests assert
+  character ordering and measured decay/brightness separation.
+- [fact] Size: character tables + filter pushed ELF to 125,940
+  (3,060 over gate) at dsp opt-level 3, 123,388 at "s". dsp now
+  builds at opt-level "z" in the firmware release profile:
+  groovebox ELF 117,268 bytes, headroom 5,612. Host bench
+  (dsp/examples/bench, kit-6-active-voices): 1473 ns/sample at
+  opt-level 3 vs 1774 ns/sample at "z" (~20% slower, still
+  5.9x realtime on host). CPU headroom on hardware is NOT yet
+  measured — confirm with idle-measuring before flashing.
+  No hardware flashed.

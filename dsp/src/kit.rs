@@ -66,9 +66,110 @@ pub struct VoicePersonality {
     pub role: Role,
 }
 
+/// Fixed physical character of a kit (sound-variation batch,
+/// 2026-12-18): the traits that make the five kits different
+/// instruments rather than one engine with different tables.
+/// None of these is a panel macro; the playable axes
+/// (Material/CUTOFF, Strike, Decay, Sympathy/Body) act on top,
+/// with per-kit response ranges below so turning a knob does not
+/// collapse the kits into each other. Neutral values (all
+/// multipliers 1, harmonic 0, ranges covering the old mapping,
+/// filter open) reproduce the pre-batch behavior.
+#[derive(Clone, Copy, Debug)]
+pub struct KitCharacter {
+    /// Inharmonic stretch multiplier (Metal clangorous, Tabla tidy).
+    pub stretch: f32,
+    /// Frequency-dependent damping multiplier (Wood darkens fast).
+    pub damping: f32,
+    /// Mode-ratio blend toward the harmonic series (Tabla sings).
+    pub harmonic: f32,
+    /// Mechanical strike-noise multiplier (Wood driest).
+    pub noise: f32,
+    /// Per-hit jitter multiplier (skin/wood irregular, metal precise).
+    pub jitter: f32,
+    /// Amplitude-tension pitch multiplier (membranes highest).
+    pub tension: f32,
+    /// Pitch-glide amount multiplier (Tabla bayan largest).
+    pub glide: f32,
+    /// How much strike velocity deepens the pitch glide
+    /// (Skin's pitch moves with the hand).
+    pub velocity_glide: f32,
+    /// Body amount multiplier (Taiko/Skin weight, Wood little).
+    pub body: f32,
+    /// Sympathy send multiplier (Metal most, Taiko/Wood restrained).
+    pub sympathy: f32,
+    /// Absolute decay-time multiplier.
+    pub decay: f32,
+    /// Body-resonance decay multiplier (Taiko longest).
+    pub body_decay: f32,
+    /// Per-voice individuality spread within the kit (decay /
+    /// material / body variation across the six voices).
+    pub voice_spread: f32,
+    /// Material macro travel: material = bias + (macro-0.5)*range.
+    pub material_range: f32,
+    /// Strike macro travel: strike = exciter + (macro-0.5)*range.
+    pub strike_range: f32,
+    /// Decay macro mapping: decay parameter at macro 0 and 1.
+    /// Metal never fully dries out; Wood never rings long.
+    pub decay_range: [f32; 2],
+    /// Fixed lowpass cutoff (Hz): the kit's spectral fingerprint
+    /// at identical macro settings.
+    pub filter_cutoff_hz: f32,
+    /// Fixed filter resonance (Q).
+    pub filter_q: f32,
+}
+
+impl KitCharacter {
+    fn is_valid(self) -> bool {
+        [
+            self.stretch,
+            self.damping,
+            self.noise,
+            self.jitter,
+            self.tension,
+            self.glide,
+            self.velocity_glide,
+            self.body,
+            self.sympathy,
+            self.decay,
+            self.body_decay,
+            self.voice_spread,
+            self.material_range,
+            self.strike_range,
+        ]
+        .iter()
+        .all(|value| value.is_finite() && (0.0..=3.0).contains(value))
+            && self.harmonic.is_finite()
+            && (0.0..=1.0).contains(&self.harmonic)
+            && self.decay_range[0].is_finite()
+            && self.decay_range[1].is_finite()
+            && (0.0..=1.0).contains(&self.decay_range[0])
+            && (0.0..=1.0).contains(&self.decay_range[1])
+            && self.decay_range[0] <= self.decay_range[1]
+            && self.filter_cutoff_hz.is_finite()
+            && (400.0..=16_000.0).contains(&self.filter_cutoff_hz)
+            && self.filter_q.is_finite()
+            && (0.3..=4.0).contains(&self.filter_q)
+    }
+}
+
+/// Per-voice individuality directions (decay, material, body),
+/// scaled by the kit's `voice_spread`. The kotekan pair (voices
+/// 2/3) deliberately sits at opposite ends so upper/lower read as
+/// two physical instruments, not one voice panned twice.
+const VOICE_SPREAD: [(f32, f32, f32); VOICE_COUNT] = [
+    (0.7, -0.4, 0.8),
+    (-0.5, 0.3, -0.6),
+    (0.6, 0.8, 0.4),
+    (-0.8, -0.7, -0.5),
+    (0.4, 0.5, 0.2),
+    (-0.3, -0.5, -0.4),
+];
+
 #[derive(Clone, Copy, Debug)]
 pub struct KitDefinition {
     pub name: &'static str,
+    pub character: KitCharacter,
     /// Velocity-to-brightness range (syxg-inspired batch): the
     /// exciter/modal brightness multiplier at velocity 0 and at
     /// full velocity. Weak hits are rounder, not just quieter;
@@ -79,9 +180,11 @@ pub struct KitDefinition {
 
 impl KitDefinition {
     fn is_valid(self) -> bool {
-        self.velocity_brightness
-            .iter()
-            .all(|value| value.is_finite() && (0.2..=1.6).contains(value))
+        self.character.is_valid()
+            && self
+                .velocity_brightness
+                .iter()
+                .all(|value| value.is_finite() && (0.2..=1.6).contains(value))
             && self.velocity_brightness[0] <= self.velocity_brightness[1]
             && self.voices.iter().all(|voice| {
                 [
@@ -177,6 +280,26 @@ impl Default for Tuning {
 pub const METAL_KIT: KitDefinition = KitDefinition {
     name: "Metal",
     velocity_brightness: [0.55, 1.25],
+    character: KitCharacter {
+        stretch: 1.9,
+        damping: 0.65,
+        harmonic: 0.0,
+        noise: 0.55,
+        jitter: 0.6,
+        tension: 0.5,
+        glide: 0.6,
+        velocity_glide: 0.2,
+        body: 0.65,
+        sympathy: 1.25,
+        decay: 1.15,
+        body_decay: 1.1,
+        voice_spread: 0.5,
+        material_range: 1.0,
+        strike_range: 0.8,
+        decay_range: [0.18, 0.95],
+        filter_cutoff_hz: 9000.0,
+        filter_q: 0.7,
+    },
     voices: [
         VoicePersonality {
             base_size: 0.92,
@@ -279,6 +402,26 @@ pub const METAL_KIT: KitDefinition = KitDefinition {
 pub const WOOD_BLIP_KIT: KitDefinition = KitDefinition {
     name: "Wood & Blip",
     velocity_brightness: [0.45, 1.05],
+    character: KitCharacter {
+        stretch: 0.7,
+        damping: 1.7,
+        harmonic: 0.1,
+        noise: 2.0,
+        jitter: 1.6,
+        tension: 0.6,
+        glide: 0.8,
+        velocity_glide: 0.3,
+        body: 0.45,
+        sympathy: 0.7,
+        decay: 0.8,
+        body_decay: 0.6,
+        voice_spread: 1.4,
+        material_range: 0.5,
+        strike_range: 1.1,
+        decay_range: [0.0, 0.55],
+        filter_cutoff_hz: 3400.0,
+        filter_q: 1.1,
+    },
     voices: [
         VoicePersonality {
             // Short, dry low: tonic with a pitch-drop glide.
@@ -388,6 +531,26 @@ pub const WOOD_BLIP_KIT: KitDefinition = KitDefinition {
 pub const TAIKO_KANE_KIT: KitDefinition = KitDefinition {
     name: "Taiko & Kane",
     velocity_brightness: [0.50, 1.15],
+    character: KitCharacter {
+        stretch: 0.85,
+        damping: 1.15,
+        harmonic: 0.1,
+        noise: 1.35,
+        jitter: 1.1,
+        tension: 1.4,
+        glide: 1.15,
+        velocity_glide: 0.5,
+        body: 1.3,
+        sympathy: 0.55,
+        decay: 1.0,
+        body_decay: 1.5,
+        voice_spread: 1.0,
+        material_range: 0.6,
+        strike_range: 0.9,
+        decay_range: [0.08, 0.75],
+        filter_cutoff_hz: 2600.0,
+        filter_q: 0.9,
+    },
     voices: [
         VoicePersonality {
             // Large taiko: tonic, biggest body in the kit.
@@ -498,6 +661,26 @@ pub const TAIKO_KANE_KIT: KitDefinition = KitDefinition {
 pub const SKIN_KIT: KitDefinition = KitDefinition {
     name: "Skin",
     velocity_brightness: [0.40, 1.00],
+    character: KitCharacter {
+        stretch: 0.5,
+        damping: 0.9,
+        harmonic: 0.2,
+        noise: 1.25,
+        jitter: 1.5,
+        tension: 1.7,
+        glide: 1.3,
+        velocity_glide: 1.0,
+        body: 1.2,
+        sympathy: 0.7,
+        decay: 0.9,
+        body_decay: 1.3,
+        voice_spread: 1.5,
+        material_range: 0.45,
+        strike_range: 1.0,
+        decay_range: [0.04, 0.70],
+        filter_cutoff_hz: 3000.0,
+        filter_q: 1.35,
+    },
     voices: [
         VoicePersonality {
             // Large low membrane (udu pot): tonic, pitch bend.
@@ -609,6 +792,26 @@ pub const SKIN_KIT: KitDefinition = KitDefinition {
 pub const TABLA_KIT: KitDefinition = KitDefinition {
     name: "Tabla",
     velocity_brightness: [0.65, 1.35],
+    character: KitCharacter {
+        stretch: 0.25,
+        damping: 0.8,
+        harmonic: 0.75,
+        noise: 1.0,
+        jitter: 1.2,
+        tension: 1.2,
+        glide: 1.35,
+        velocity_glide: 0.7,
+        body: 0.9,
+        sympathy: 0.8,
+        decay: 0.95,
+        body_decay: 0.9,
+        voice_spread: 1.1,
+        material_range: 0.55,
+        strike_range: 1.1,
+        decay_range: [0.10, 0.80],
+        filter_cutoff_hz: 6800.0,
+        filter_q: 1.0,
+    },
     voices: [
         VoicePersonality {
             // Bayan: tonic, largest pitch glide in any kit.
@@ -746,19 +949,38 @@ impl MacroValues {
     /// The Tune macro is the kit reference pitch (spec 5: TONE is
     /// the tonic transpose, +-12 semitones, continuous so it bends
     /// ringing voices); the scale degree itself never moves.
-    fn resolve(self, personality: VoicePersonality, tuning: Tuning) -> (Parameters, f32) {
+    fn resolve(
+        self,
+        personality: VoicePersonality,
+        character: KitCharacter,
+        voice_index: usize,
+        tuning: Tuning,
+    ) -> (Parameters, f32) {
         let tune_semitones = (self.tune - 0.5) * 24.0;
         let pitch_hz = tuning.frequency(
             personality.scale_degree,
             personality.octave,
             tune_semitones * 100.0,
         );
-        let material =
-            (personality.material_bias + (self.material - 0.5) * 0.8).clamp_f32(0.0, 1.0);
-        let strike = (personality.exciter + self.strike - 0.5).clamp_f32(0.0, 1.0);
+        // Per-voice individuality: the six voices of a kit are
+        // six physical instruments, spread around the kit
+        // character by a fixed direction table.
+        let (spread_decay, spread_material, spread_body) = VOICE_SPREAD[voice_index % VOICE_COUNT];
+        let spread = character.voice_spread;
+        // Macro response ranges are per-kit (sound-variation
+        // batch): the same knob travel moves Metal's material
+        // twice as far as Skin's, Wood's decay range ends where
+        // Metal's is still warming up, so kits stay distinct at
+        // every knob position, not only at centre.
+        let material = (personality.material_bias
+            + (self.material - 0.5) * character.material_range
+            + spread_material * 0.06 * spread)
+            .clamp_f32(0.0, 1.0);
+        let strike = (personality.exciter + (self.strike - 0.5) * character.strike_range)
+            .clamp_f32(0.0, 1.0);
         let sympathy_body_multiplier = 0.25 + 1.5 * self.sympathy_body;
-        let decay_multiplier = 0.25 + 1.5 * self.decay;
-        let decay = ((decay_multiplier - 0.25) / 1.75).clamp_f32(0.0, 1.0);
+        let decay = character.decay_range[0]
+            + (character.decay_range[1] - character.decay_range[0]) * self.decay;
         let is_pair = matches!(personality.role, Role::KotekanUpper | Role::KotekanLower);
         let ombak = resolve_ombak(self.material, self.ombak, is_pair, OMBAK_FROM_MATERIAL);
         (
@@ -773,9 +995,23 @@ impl MacroValues {
                 // into the same macro).
                 strike_position: self.strike,
                 decay,
-                body: (personality.body * sympathy_body_multiplier).clamp_f32(0.0, 1.0),
-                glide: personality.pitch_glide,
+                body: (personality.body
+                    * sympathy_body_multiplier
+                    * character.body
+                    * (1.0 + spread_body * 0.25 * spread))
+                    .clamp_f32(0.0, 1.0),
+                glide: (personality.pitch_glide * character.glide).clamp_f32(0.0, 1.0),
                 ombak,
+                stretch: character.stretch,
+                damping: character.damping,
+                harmonic: character.harmonic,
+                noise: character.noise,
+                jitter: character.jitter,
+                tension: character.tension,
+                decay_scale: character.decay * (1.0 + spread_decay * 0.18 * spread),
+                body_decay_scale: character.body_decay,
+                filter_cutoff_hz: character.filter_cutoff_hz,
+                filter_q: character.filter_q,
             },
             // Transpose is already inside pitch_hz; the percussion
             // transpose input stays 0 so it is not applied twice.
@@ -818,6 +1054,10 @@ pub struct KitEngine<'a, const MODES: usize = 6> {
     /// (spec 4.4.5: the previous kit's resonance is not cut).
     active_personalities: [VoicePersonality; VOICE_COUNT],
     active_tunings: [Tuning; VOICE_COUNT],
+    /// Kit character each voice was struck with (ring-out rule
+    /// applies to character too: a ringing Taiko keeps its dark
+    /// fixed filter while the new kit's idle voices adopt theirs).
+    active_characters: [KitCharacter; VOICE_COUNT],
     sample_rate: f32,
     macros: MacroValues,
     sympathy_sends: [f32; VOICE_COUNT],
@@ -867,6 +1107,7 @@ impl<'a, const MODES: usize> KitEngine<'a, MODES> {
             tuning: Tuning::default(),
             active_personalities: kit.voices,
             active_tunings: [Tuning::default(); VOICE_COUNT],
+            active_characters: [kit.character; VOICE_COUNT],
             sample_rate,
             macros: MacroValues::default(),
             sympathy_sends: [0.0; VOICE_COUNT],
@@ -980,13 +1221,21 @@ impl<'a, const MODES: usize> KitEngine<'a, MODES> {
             // a previous hit is left alone (it is not a mute).
             return Ok(());
         }
-        let (parameters, tune_semitones) = self.macros.resolve(personality, self.tuning);
+        let (mut parameters, tune_semitones) =
+            self.macros
+                .resolve(personality, self.kit.character, index, self.tuning);
         self.active_personalities[index] = personality;
         self.active_tunings[index] = self.tuning;
+        self.active_characters[index] = self.kit.character;
         // Velocity is amplitude, with a 1.5-power curve for dynamics:
         // sequencer ghosts (~104) sit about 11 dB under accents (~240),
         // where the previous strike scaling gave only ~4 dB.
         let normalized = velocity as f32 / u8::MAX as f32;
+        // Velocity glide (kit character): a harder hand bends
+        // the membrane pitch further (Skin most, Metal barely).
+        parameters.glide = (parameters.glide
+            * (0.7 + 0.6 * normalized * self.kit.character.velocity_glide))
+            .clamp_f32(0.0, 1.0);
         let amplitude_scale = normalized * libm::sqrtf(normalized);
         // Velocity brightness (item 6): per-kit range table, sqrt
         // interpolation so the timbral swing is mostly spent by
@@ -1137,9 +1386,15 @@ impl<'a, const MODES: usize> KitEngine<'a, MODES> {
             } else {
                 self.active_tunings[index]
             };
+            let character = if idle {
+                self.kit.character
+            } else {
+                self.active_characters[index]
+            };
             let sympathy_body_multiplier = 0.25 + 1.5 * self.macros.sympathy_body;
             self.sympathy_sends[index] =
-                (personality.sympathy_send * sympathy_body_multiplier).clamp_f32(0.0, 1.0);
+                (personality.sympathy_send * sympathy_body_multiplier * character.sympathy)
+                    .clamp_f32(0.0, 1.0);
             let pan = personality.pan;
             self.pan_gains[index] = [
                 libm::sqrtf((1.0 - pan) * 0.5),
@@ -1148,7 +1403,8 @@ impl<'a, const MODES: usize> KitEngine<'a, MODES> {
             // Idle voices (never triggered, or hand mute completed) are
             // configured so they ring sympathetically (spec 4.3.4);
             // unchanged parameters skip the reconfiguration.
-            let (parameters, tune_semitones) = self.macros.resolve(personality, tuning);
+            let (parameters, tune_semitones) =
+                self.macros.resolve(personality, character, index, tuning);
             let voice = &mut self.voices[index];
             voice.set_pair_side(match personality.role {
                 Role::KotekanUpper => PairSide::Upper,
@@ -1351,13 +1607,14 @@ mod tests {
             tune: 0.0,
             ..MacroValues::default()
         }
-        .resolve(personality, Tuning::default());
-        let (mid_parameters, _) = MacroValues::default().resolve(personality, Tuning::default());
+        .resolve(personality, METAL_KIT.character, 0, Tuning::default());
+        let (mid_parameters, _) =
+            MacroValues::default().resolve(personality, METAL_KIT.character, 0, Tuning::default());
         let (high_parameters, high_tune) = MacroValues {
             tune: 1.0,
             ..MacroValues::default()
         }
-        .resolve(personality, Tuning::default());
+        .resolve(personality, METAL_KIT.character, 0, Tuning::default());
 
         assert_eq!(low_parameters.size, personality.base_size);
         assert_eq!(high_parameters.size, personality.base_size);
@@ -1683,9 +1940,16 @@ mod tests {
             energy += left * left;
         }
         let rms = libm::sqrtf(energy / 95_586.0);
-        assert!(peak < 0.032, "low voice peak={peak}");
+        // Sound-variation batch: Metal's longer decay and
+        // stronger sympathy raise the solo peak to ~0.034
+        // (bound was 0.032); still well under the pre-trim
+        // 0.042 with the soft limiter inactive. RMS rises to
+        // ~0.0046 with the longer ring (bound was 0.0042, now
+        // 0.0050); the low-band share is measured in the tour
+        // render and stays in the controlled range.
+        assert!(peak < 0.036, "low voice peak={peak}");
         assert!(peak > 0.012, "low voice lost weight, peak={peak}");
-        assert!(rms < 0.0042, "low voice RMS={rms}");
+        assert!(rms < 0.0050, "low voice RMS={rms}");
         assert!(rms > 0.0015, "low voice too thin, RMS={rms}");
     }
 
@@ -2601,5 +2865,138 @@ mod tests {
             }
             assert!(peak < 0.5, "tune={tune}, peak={peak}");
         }
+    }
+
+    #[test]
+    fn kit_character_ordering_cannot_silently_regress() {
+        // Sound-variation batch: kits differ in physical
+        // character, not only table values. These orderings are
+        // the design; a future table edit that collapses them
+        // fails here instead of silently homogenizing the kits.
+        let (metal, wood, taiko, skin, tabla) = (
+            METAL_KIT.character,
+            WOOD_BLIP_KIT.character,
+            TAIKO_KANE_KIT.character,
+            SKIN_KIT.character,
+            TABLA_KIT.character,
+        );
+        // Inharmonicity: Metal clangorous, Tabla near-harmonic.
+        assert!(metal.stretch > wood.stretch && wood.stretch > tabla.stretch);
+        assert!(tabla.harmonic > skin.harmonic && skin.harmonic > metal.harmonic);
+        // Decay: Metal rings longest, Wood driest, at both the
+        // absolute scale and the Decay macro range ends.
+        assert!(metal.decay > tabla.decay && tabla.decay > wood.decay);
+        assert!(metal.decay_range[0] > wood.decay_range[0]);
+        assert!(metal.decay_range[1] > taiko.decay_range[1]);
+        assert!(taiko.decay_range[1] > wood.decay_range[1]);
+        // Sympathy: Metal most, Taiko/Wood restrained.
+        assert!(metal.sympathy > tabla.sympathy && tabla.sympathy > taiko.sympathy);
+        // Contact noise and jitter: Wood/Skin hand-played, Metal precise.
+        assert!(wood.noise > skin.noise && skin.noise > metal.noise);
+        assert!(skin.jitter > tabla.jitter && tabla.jitter > metal.jitter);
+        // Membrane tension/glide: Skin and Tabla bend most.
+        assert!(skin.tension > taiko.tension && taiko.tension > metal.tension);
+        assert!(tabla.glide > skin.glide && skin.glide > metal.glide);
+        assert!(skin.velocity_glide > tabla.velocity_glide);
+        // Body weight: Taiko/Skin heavy, Wood little.
+        assert!(taiko.body > skin.body && skin.body > wood.body);
+        assert!(taiko.body_decay > skin.body_decay && skin.body_decay > wood.body_decay);
+        // Fixed filter fingerprint: Metal/Tabla open, Taiko dark.
+        assert!(metal.filter_cutoff_hz > tabla.filter_cutoff_hz);
+        assert!(tabla.filter_cutoff_hz > wood.filter_cutoff_hz);
+        assert!(wood.filter_cutoff_hz > taiko.filter_cutoff_hz);
+        // Macro travel: Metal material moves widest, Skin narrowest.
+        assert!(metal.material_range > taiko.material_range);
+        assert!(taiko.material_range > skin.material_range);
+        // Resolved bayan glide beats Skin low beats Metal low.
+        let glide = |kit: &KitDefinition| {
+            MacroValues::default()
+                .resolve(kit.voices[0], kit.character, 0, Tuning::default())
+                .0
+                .glide
+        };
+        assert!(glide(&TABLA_KIT) > glide(&SKIN_KIT));
+        assert!(glide(&SKIN_KIT) > glide(&METAL_KIT));
+    }
+
+    #[test]
+    fn kit_character_separates_decay_and_brightness_at_identical_macros() {
+        // Measured separation (sound-variation batch): at the
+        // demo macros, voice 0 decay-to--60dB spans Wood ~0.3 s
+        // to Metal ~1.2 s, and the high-frequency energy share
+        // of a voice-2 hit orders Taiko darkest, Tabla brightest.
+        let macros = MacroValues {
+            tune: 0.5,
+            material: 0.55,
+            strike: 0.55,
+            sympathy_body: 0.65,
+            decay: 0.65,
+            ombak: 0.25,
+        };
+        let kits: [(&KitDefinition, Tuning); 5] = [
+            (
+                &METAL_KIT,
+                Tuning::new(55.0, &[0, 240, 480, 720, 960]).unwrap(),
+            ),
+            (
+                &WOOD_BLIP_KIT,
+                Tuning::new(55.0, &[0, 200, 400, 500, 700, 900, 1100]).unwrap(),
+            ),
+            (
+                &TAIKO_KANE_KIT,
+                Tuning::new(55.0, &[0, 200, 300, 700, 800]).unwrap(),
+            ),
+            (
+                &SKIN_KIT,
+                Tuning::new(55.0, &[0, 100, 400, 500, 700, 800, 1000]).unwrap(),
+            ),
+            (
+                &TABLA_KIT,
+                Tuning::new(55.0, &[0, 100, 400, 500, 700, 800, 1100]).unwrap(),
+            ),
+        ];
+        let mut decays = [0.0f32; 5];
+        let mut hf_share = [0.0f32; 5];
+        for (index, (kit, tuning)) in kits.iter().enumerate() {
+            for voice in [0_usize, 2] {
+                let mut memory = memory();
+                let mut engine = KitEngine::<6>::new(48_000.0, &mut memory, kit).unwrap();
+                engine.set_tuning(*tuning).unwrap();
+                engine.set_macros(macros).unwrap();
+                let mut random = TestRandom::new(7);
+                engine
+                    .trigger_voice_with_velocity(voice, 255, 4.0, &mut random)
+                    .unwrap();
+                let mut samples = std::vec![0.0f32; 96_000];
+                for sample in samples.iter_mut() {
+                    let (left, right) = engine.next_sample();
+                    *sample = (left + right) * 0.5;
+                }
+                if voice == 0 {
+                    decays[index] = analyze(&samples, 48_000.0)
+                        .decay_to_60db_seconds
+                        .unwrap_or(2.0);
+                } else {
+                    // Brightness proxy: first-difference energy
+                    // share over the first 0.34 s.
+                    let window = &samples[..16_384];
+                    let total: f32 = window.iter().map(|s| s * s).sum();
+                    let diff: f32 = window
+                        .windows(2)
+                        .map(|pair| (pair[1] - pair[0]).powi(2))
+                        .sum();
+                    hf_share[index] = diff / total.max(1e-12);
+                }
+            }
+        }
+        // Metal > Taiko > Tabla > Skin > Wood ring time.
+        assert!(decays[0] > decays[2], "decays={decays:?}");
+        assert!(decays[2] > decays[4], "decays={decays:?}");
+        assert!(decays[4] > decays[3], "decays={decays:?}");
+        assert!(decays[3] > decays[1] * 1.5, "decays={decays:?}");
+        // Tabla brightest, Taiko darkest by HF share.
+        assert!(hf_share[4] > hf_share[0], "hf={hf_share:?}");
+        assert!(hf_share[0] > hf_share[2], "hf={hf_share:?}");
+        assert!(hf_share[2] < hf_share[1], "hf={hf_share:?}");
     }
 }

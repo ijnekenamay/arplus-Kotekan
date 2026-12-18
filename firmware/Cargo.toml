@@ -66,11 +66,18 @@ opt-level = 3     # test with the same optimization as released code
 codegen-units = 1
 debug = false
 lto = "fat"
-opt-level = "s"
+opt-level = "z"
 panic = "abort"
 
+# Sound-variation batch: dsp at opt-level "z" (was 3; "s" still
+# left the image 508 bytes over the 120 KiB gate). The kit
+# character tables + fixed filter pushed the image over; "z"
+# recovers ~8.7 KiB. The per-sample work is simple
+# multiply-add and no transcendentals were added, but CPU
+# headroom on hardware (idle-measuring) must be confirmed
+# before flashing.
 [profile.release.package.arplus-dsp]
-opt-level = 3
+opt-level = "z"
 
 # Phrase lock / loop window batch: control code is 1 kHz
 # housekeeping, not the audio hot path, so it optimizes for
