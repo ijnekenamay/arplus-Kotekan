@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Six-voice kit personalities, relative macros, and a shared sympathy bridge.
 
+use crate::dc_blocker::DCBlocker;
 use crate::memory_manager::MemoryManager;
 use crate::percussion::{Error as PercussionError, ModalMode, PairSide, Parameters, Percussion};
 use crate::Random;
@@ -10,9 +11,13 @@ pub const VOICE_COUNT: usize = 6;
 const BUS_FREQUENCIES: [f32; 3] = [110.0, 220.0, 330.0];
 const BUS_WEIGHTS: [f32; 3] = [1.0, 0.45, 0.2];
 const BUS_DECAY_SECONDS: f32 = 0.18;
-const BUS_SEND_GAIN: f32 = 0.06;
-const BUS_RETURN_GAIN: f32 = 0.06;
-const MIX_GAIN: f32 = 0.5 / VOICE_COUNT as f32;
+const BUS_SEND_GAIN: f32 = 0.5;
+const BUS_RETURN_GAIN: f32 = 0.5;
+/// Kit output level. A solo voice at full velocity peaks around -24 dBFS
+/// and all six voices retriggered together stay below -6 dBFS (batch 4
+/// measurements in AGENT_NOTES); the previous 0.5/6 put a solo hit near
+/// -46 dBFS. The clamp in `next_sample` is a safety net, not the limiter.
+const MIX_GAIN: f32 = 0.9;
 const OMBAK_FROM_MATERIAL: bool = false;
 const INDEPENDENT_OMBAK: f32 = 0.5;
 
@@ -238,6 +243,7 @@ pub struct KitEngine<'a, const MODES: usize = 6> {
     activity: [f32; VOICE_COUNT],
     width: f32,
     bridge: SympathyBus,
+    dc_blockers: [DCBlocker; 2],
 }
 
 impl<'a, const MODES: usize> KitEngine<'a, MODES> {
@@ -266,6 +272,10 @@ impl<'a, const MODES: usize> KitEngine<'a, MODES> {
             activity: [0.0; VOICE_COUNT],
             width: 0.5,
             bridge: SympathyBus::new(sample_rate),
+            dc_blockers: [
+                DCBlocker::with_sample_rate(sample_rate),
+                DCBlocker::with_sample_rate(sample_rate),
+            ],
         };
         engine.update_routing();
         Ok(engine)
@@ -367,7 +377,12 @@ impl<'a, const MODES: usize> KitEngine<'a, MODES> {
             right += sample * self.pan_gains[index][1];
         }
 
-        let bridge_output = self.bridge.tick(bridge_input * BUS_SEND_GAIN);
+        // Clamp is a safety net; loop gain is bounded by design through
+        // the per-voice Q compensation in `Percussion::inject_sympathy`.
+        let bridge_output = self
+            .bridge
+            .tick(bridge_input * BUS_SEND_GAIN)
+            .clamp(-1.0, 1.0);
         for index in 0..VOICE_COUNT {
             self.voices[index]
                 .inject_sympathy(bridge_output * self.sympathy_sends[index] * BUS_RETURN_GAIN);
@@ -375,9 +390,15 @@ impl<'a, const MODES: usize> KitEngine<'a, MODES> {
 
         let mid = (left + right) * 0.5;
         let side = (left - right) * self.width;
+        // Body/bus modes can drift DC (measured mean up to 1e-4 over a
+        // hit before this blocker); block it at the kit output.
         (
-            ((mid + side) * MIX_GAIN).clamp(-1.0, 1.0),
-            ((mid - side) * MIX_GAIN).clamp(-1.0, 1.0),
+            self.dc_blockers[0]
+                .tick((mid + side) * MIX_GAIN)
+                .clamp(-1.0, 1.0),
+            self.dc_blockers[1]
+                .tick((mid - side) * MIX_GAIN)
+                .clamp(-1.0, 1.0),
         )
     }
 
@@ -392,6 +413,16 @@ impl<'a, const MODES: usize> KitEngine<'a, MODES> {
                 libm::sqrtf((1.0 - pan) * 0.5),
                 libm::sqrtf((1.0 + pan) * 0.5),
             ];
+            // Voices never triggered yet are configured idle so they can
+            // ring sympathetically from the first hit (spec 4.3.4).
+            let (parameters, tune_semitones) = self.macros.resolve(personality);
+            let voice = &mut self.voices[index];
+            voice.set_pair_side(match personality.role {
+                Role::KotekanUpper => PairSide::Upper,
+                Role::KotekanLower => PairSide::Lower,
+                _ => PairSide::Upper,
+            });
+            voice.configure_idle(parameters, tune_semitones, personality.mode_ratio_offset);
         }
     }
 }
@@ -404,8 +435,10 @@ impl SympathyBus {
     fn new(sample_rate: f32) -> Self {
         let mut modes = [ModalMode::new(); BUS_FREQUENCIES.len()];
         for (mode, frequency) in modes.iter_mut().zip(BUS_FREQUENCIES.iter()) {
-            mode.configure(*frequency, BUS_DECAY_SECONDS, sample_rate);
-            mode.normalize_peak_gain();
+            // Peak-normalized: resonance gain 1.0 per mode. The previous
+            // (1-r)^2 scaling made the bus ~33 dB down at 110 Hz, so
+            // sympathy was inaudible at any macro setting.
+            mode.configure_peak_normalized(*frequency, BUS_DECAY_SECONDS, sample_rate, 1.0);
         }
         Self { modes }
     }
@@ -620,5 +653,115 @@ mod tests {
         }
         assert!(engine.voice_activity()[0] > 0.0);
         assert_eq!(engine.set_width(f32::NAN), Err(Error::InvalidWidth));
+    }
+    #[test]
+    fn kit_levels_are_musical_and_never_clip() {
+        // Batch 4 (review D-2): a solo hit used to peak near -46 dBFS and
+        // the full kit near -37 dBFS. Now a solo voice peaks in the
+        // -34..-20 dBFS range and the worst case (all voices, max macros,
+        // width 1, retrigger every 50 ms) stays well under clipping.
+        let mut solo_memory = memory();
+        let mut engine = KitEngine::<6>::new(48_000.0, &mut solo_memory, &METAL_KIT).unwrap();
+        let mut random = TestRandom::new(7);
+        engine
+            .trigger_voice_with_velocity(2, 255, 2.0, &mut random)
+            .unwrap();
+        let mut solo_peak = 0.0f32;
+        let mut dc_sum = 0.0f32;
+        for _ in 0..24_000 {
+            let (left, _) = engine.next_sample();
+            solo_peak = solo_peak.max(left.abs());
+            dc_sum += left;
+        }
+        assert!((0.02..=0.1).contains(&solo_peak), "solo peak={solo_peak}");
+        assert!(
+            (dc_sum / 24_000.0).abs() < 1e-5,
+            "kit output DC={}",
+            dc_sum / 24_000.0
+        );
+
+        for tune in [0.0, 0.5, 1.0] {
+            let mut tune_memory = memory();
+            let mut engine = KitEngine::<6>::new(48_000.0, &mut tune_memory, &METAL_KIT).unwrap();
+            engine
+                .set_macros(MacroValues {
+                    tune,
+                    material: 1.0,
+                    strike: 1.0,
+                    sympathy_body: 1.0,
+                    decay: 1.0,
+                    ombak: 1.0,
+                })
+                .unwrap();
+            engine.set_width(1.0).unwrap();
+            let mut random = TestRandom::new(1234);
+            let mut peak = 0.0f32;
+            for index in 0..192_000 {
+                if index % 2_400 == 0 {
+                    for voice in 0..VOICE_COUNT {
+                        engine
+                            .trigger_voice_with_velocity(voice, 255, 2.0, &mut random)
+                            .unwrap();
+                    }
+                }
+                let (left, right) = engine.next_sample();
+                assert!(left.is_finite() && right.is_finite());
+                peak = peak.max(left.abs()).max(right.abs());
+            }
+            assert!(peak < 0.5, "tune={tune}, worst-case peak={peak}");
+            // After retriggers stop the sympathy loop must decay, not
+            // sustain: RMS 1-2 s after the last hit is far under the
+            // driven level (a sustaining loop measured RMS ~0.6).
+            for _ in 0..48_000 {
+                engine.next_sample();
+            }
+            let mut tail_energy = 0.0f32;
+            for _ in 0..48_000 {
+                let (left, _) = engine.next_sample();
+                tail_energy += left * left;
+            }
+            let tail_rms = libm::sqrtf(tail_energy / 48_000.0);
+            assert!(tail_rms < 0.0005, "tune={tune}, tail RMS={tail_rms}");
+        }
+    }
+
+    #[test]
+    fn unstruck_voices_ring_sympathetically() {
+        // Spec 4.3.4: one hit makes the other voices ring faintly, from
+        // the very first hit (idle configuration), at a level well under
+        // the struck voice.
+        let mut memory = memory();
+        let mut engine = KitEngine::<6>::new(48_000.0, &mut memory, &METAL_KIT).unwrap();
+        engine
+            .set_macros(MacroValues {
+                sympathy_body: 1.0,
+                decay: 1.0,
+                ..MacroValues::default()
+            })
+            .unwrap();
+        let mut random = TestRandom::new(7);
+        engine
+            .trigger_voice_with_velocity(0, 255, 2.0, &mut random)
+            .unwrap();
+        let mut peak_activity = [0.0f32; VOICE_COUNT];
+        for index in 0..96_000 {
+            engine.next_sample();
+            if index % 480 == 0 {
+                for (peak, level) in peak_activity.iter_mut().zip(engine.voice_activity()) {
+                    *peak = peak.max(level);
+                }
+            }
+        }
+        assert!(peak_activity[0] > 0.01, "struck activity={peak_activity:?}");
+        for (voice, activity) in peak_activity.iter().enumerate().skip(1) {
+            assert!(
+                *activity > 0.0002,
+                "voice {voice} did not ring sympathetically: {peak_activity:?}"
+            );
+            assert!(
+                *activity < peak_activity[0] * 0.25,
+                "voice {voice} sympathy too loud: {peak_activity:?}"
+            );
+        }
     }
 }

@@ -15,6 +15,14 @@ const BODY_MODE_COUNT: usize = 3;
 const BODY_MODE_RATIOS: [f32; BODY_MODE_COUNT] = [1.37, 2.11, 3.43];
 const BODY_MODE_WEIGHTS: [f32; BODY_MODE_COUNT] = [1.0, 0.48, 0.23];
 const MODE_WEIGHTS: [f32; MAX_MODES] = [1.0, 0.62, 0.40, 0.27, 0.18, 0.13];
+/// Impulse-response peak of one modal mode before `MODE_WEIGHTS` and strike
+/// coupling. Chosen so the modal bank sits within a few dB of the KS string
+/// instead of ~30 dB below it (batch 4 measurements in AGENT_NOTES).
+const MODAL_PEAK: f32 = 0.4;
+/// Steady-state resonance gain of one body mode before `BODY_MODE_WEIGHTS`
+/// and the voice's body amount. Peak-normalized, so the body balance no
+/// longer depends on pitch (previously ~32x at 95 Hz, ~3x at 960 Hz).
+const BODY_PEAK_GAIN: f32 = 3.0;
 const LN_1000: f32 = 6.907_755;
 const LN_2: f32 = core::f32::consts::LN_2;
 const TWO_PI: f32 = 2.0 * core::f32::consts::PI;
@@ -99,16 +107,44 @@ impl ModalMode {
         }
     }
 
-    pub(crate) fn configure(&mut self, frequency: f32, decay_seconds: f32, sample_rate: f32) {
+    fn configure_poles(&mut self, frequency: f32, decay_seconds: f32, sample_rate: f32) -> f32 {
         let radius = libm::expf(-LN_1000 / (sample_rate * decay_seconds));
         let frequency = frequency.min(sample_rate * 0.45);
-        self.coefficient = 2.0 * radius * libm::cosf(TWO_PI * frequency / sample_rate);
+        let theta = TWO_PI * frequency / sample_rate;
+        self.coefficient = 2.0 * radius * libm::cosf(theta);
         self.radius_squared = radius * radius;
-        self.input_gain = (1.0 - radius) * 0.8;
+        // sin(theta) for the gain normalizations below; the frequency clamp
+        // above keeps theta inside (0, 0.9*pi), so this stays positive.
+        libm::sinf(theta).max(1e-6)
     }
 
-    pub(crate) fn normalize_peak_gain(&mut self) {
-        self.input_gain *= 1.0 - libm::sqrtf(self.radius_squared);
+    /// Configure for burst excitation: the impulse-response peak is
+    /// `peak` regardless of frequency and decay time
+    /// (h[n] = g * r^n * sin((n+1)theta) / sin(theta), so g = peak*sin(theta)).
+    pub(crate) fn configure_impulse_normalized(
+        &mut self,
+        frequency: f32,
+        decay_seconds: f32,
+        sample_rate: f32,
+        peak: f32,
+    ) {
+        let sin_theta = self.configure_poles(frequency, decay_seconds, sample_rate);
+        self.input_gain = peak * sin_theta;
+    }
+
+    /// Configure for continuous drive: the steady-state gain at resonance
+    /// is `peak_gain` regardless of frequency and decay time
+    /// (|H(e^jtheta)| ~= g / ((1-r) * 2*sin(theta))).
+    pub(crate) fn configure_peak_normalized(
+        &mut self,
+        frequency: f32,
+        decay_seconds: f32,
+        sample_rate: f32,
+        peak_gain: f32,
+    ) {
+        let radius = libm::expf(-LN_1000 / (sample_rate * decay_seconds));
+        let sin_theta = self.configure_poles(frequency, decay_seconds, sample_rate);
+        self.input_gain = peak_gain * (1.0 - radius) * 2.0 * sin_theta;
     }
 
     pub(crate) fn tick(&mut self, input: f32) -> f32 {
@@ -165,7 +201,9 @@ pub struct Percussion<const MODES: usize = 6> {
     mode_gains: [f32; MODES],
     body_modes: [ModalMode; BODY_MODE_COUNT],
     body_amount: f32,
+    sympathy_scale: f32,
     gate_remaining: usize,
+    triggered: bool,
     detune_sign: f32,
 }
 
@@ -200,7 +238,9 @@ impl<const MODES: usize> Percussion<MODES> {
             mode_gains: [0.0; MODES],
             body_modes: [ModalMode::new(); BODY_MODE_COUNT],
             body_amount: 0.0,
+            sympathy_scale: 0.0,
             gate_remaining: 0,
+            triggered: false,
             detune_sign: 1.0,
         })
     }
@@ -271,9 +311,54 @@ impl<const MODES: usize> Percussion<MODES> {
             *sample = color * envelope * amplitude;
         }
 
+        self.configure(
+            parameters,
+            tune_semitones,
+            mode_ratio_offset,
+            position_jitter,
+            pitch_jitter,
+        );
+
+        for (index, sample) in burst.iter().take(burst_length).enumerate() {
+            let slot = (self.excitation_index + index) % EXCITER_QUEUE;
+            self.excitation[slot] += sample;
+        }
+        self.gate_remaining = libm::roundf(gate_seconds * self.sample_rate) as usize;
+        self.triggered = true;
+        Ok(())
+    }
+
+    /// Configure pitch/decay/modes without striking, so a voice that has
+    /// never been triggered can still ring sympathetically (spec 4.3.4).
+    /// The gate is left open indefinitely: an untouched string is free to
+    /// resonate. No-op once the voice has been triggered, so macro changes
+    /// keep their trigger-time semantics for played voices.
+    pub(crate) fn configure_idle(
+        &mut self,
+        parameters: Parameters,
+        tune_semitones: f32,
+        mode_ratio_offset: f32,
+    ) {
+        if self.triggered || !parameters.is_valid() {
+            return;
+        }
+        self.configure(parameters, tune_semitones, mode_ratio_offset, 0.0, 0.0);
+        self.glide_remaining = 0;
+        self.write_delay = self.target_delay;
+        self.gate_remaining = usize::MAX;
+    }
+
+    fn configure(
+        &mut self,
+        parameters: Parameters,
+        tune_semitones: f32,
+        mode_ratio_offset: f32,
+        position_jitter: f32,
+        pitch_jitter_cents: f32,
+    ) {
         let size_frequency =
             MAX_FREQUENCY * libm::expf(libm::logf(MIN_FREQUENCY / MAX_FREQUENCY) * parameters.size);
-        let pitch_cents = pitch_jitter + self.detune_sign * parameters.ombak * 2.0;
+        let pitch_cents = pitch_jitter_cents + self.detune_sign * parameters.ombak * 2.0;
         let frequency =
             size_frequency * libm::expf(pitch_cents * LN_2 / 1200.0 + tune_semitones * LN_2 / 12.0);
         self.target_frequency = frequency.clamp(MIN_FREQUENCY, self.sample_rate * 0.4);
@@ -308,13 +393,17 @@ impl<const MODES: usize> Percussion<MODES> {
         self.allpass[0].coefficient = dispersion;
         self.allpass[1].coefficient = -dispersion * 0.55;
 
-        for (index, sample) in burst.iter().take(burst_length).enumerate() {
-            let slot = (self.excitation_index + index) % EXCITER_QUEUE;
-            self.excitation[slot] += sample;
-        }
         self.body_amount = parameters.body;
-        self.gate_remaining = libm::roundf(gate_seconds * self.sample_rate) as usize;
-        Ok(())
+        // Sympathy injection is continuous drive into the modal bank, whose
+        // steady-state gain grows with Q (~1/(1-r)). Scaling the injection
+        // by (1-r) keeps the sympathy loop gain bounded and roughly
+        // decay-independent. The constant is set from measurement: at 320
+        // the loudest sympathetic ring peaks about 22 dB under the struck
+        // voice, and the full-kit loop stays stable with roughly 2.5x
+        // margin (sustained oscillation appears near 800; see AGENT_NOTES
+        // batch 4).
+        self.sympathy_scale =
+            320.0 * (1.0 - libm::expf(-LN_1000 / (self.sample_rate * decay_seconds)));
     }
 
     /// Advance the resonators by one sample, returning silence after the gate
@@ -353,7 +442,7 @@ impl<const MODES: usize> Percussion<MODES> {
             .zip(BODY_MODE_WEIGHTS.iter())
             .map(|(mode, weight)| mode.tick(dispersed_resonator) * weight)
             .sum::<f32>();
-        let output = dispersed_resonator + body * self.body_amount * 0.35;
+        let output = dispersed_resonator + body * self.body_amount;
 
         if self.gate_remaining == 0 {
             0.0
@@ -370,7 +459,9 @@ impl<const MODES: usize> Percussion<MODES> {
     }
 
     pub(crate) fn inject_sympathy(&mut self, sample: f32) {
-        self.excitation[self.excitation_index] += sample;
+        // Clamp is a safety net against loop-gain surprises, not the
+        // level-setting mechanism (that is `sympathy_scale`).
+        self.excitation[self.excitation_index] += (sample * self.sympathy_scale).clamp(-0.05, 0.05);
     }
 
     pub(crate) fn inject_external(&mut self, sample: f32) {
@@ -398,7 +489,12 @@ impl<const MODES: usize> Percussion<MODES> {
                 + mode_ratio_offset)
                 .max(0.25);
             let frequency = self.target_frequency * ratio;
-            self.modes[index].configure(frequency, decay_seconds, self.sample_rate);
+            self.modes[index].configure_impulse_normalized(
+                frequency,
+                decay_seconds,
+                self.sample_rate,
+                MODAL_PEAK,
+            );
 
             let material_presence = if index < METAL_MODE_RATIOS.len() {
                 1.0
@@ -414,7 +510,12 @@ impl<const MODES: usize> Percussion<MODES> {
     fn configure_body_modes(&mut self, decay_seconds: f32) {
         let body_decay = (0.055 + decay_seconds * 0.08).clamp(0.04, 0.16);
         for (mode, ratio) in self.body_modes.iter_mut().zip(BODY_MODE_RATIOS.iter()) {
-            mode.configure(self.target_frequency * ratio, body_decay, self.sample_rate);
+            mode.configure_peak_normalized(
+                self.target_frequency * ratio,
+                body_decay,
+                self.sample_rate,
+                BODY_PEAK_GAIN,
+            );
         }
     }
 }
@@ -595,15 +696,36 @@ mod tests {
             };
             let output = render::<6>(parameters, 1.0, 23, 24_000);
             let steady_start = (0.04 * 48_000.0) as usize;
-            let measured = analyze(&output[steady_start..], 48_000.0)
-                .fundamental_hz
-                .unwrap();
             let expected =
                 MAX_FREQUENCY * libm::expf(libm::logf(MIN_FREQUENCY / MAX_FREQUENCY) * size);
-            let cents = 1200.0 * libm::log2f(measured / expected);
+            // Goertzel scan around the expected fundamental. The metrics
+            // autocorrelation estimator used here before now locks onto a
+            // multiple of the period, because the modal bank (batch 4 gain
+            // normalization) makes inharmonic partials audible.
+            let steady = &output[steady_start..];
+            let magnitude = |cents: f32| {
+                let frequency = expected * libm::expf(cents * LN_2 / 1200.0);
+                let omega = 2.0 * core::f64::consts::PI * f64::from(frequency) / 48_000.0;
+                let (mut re, mut im) = (0.0f64, 0.0f64);
+                for (index, sample) in steady.iter().enumerate() {
+                    let phase = omega * index as f64;
+                    re += f64::from(*sample) * phase.cos();
+                    im -= f64::from(*sample) * phase.sin();
+                }
+                re * re + im * im
+            };
+            let mut best_cents: i32 = 0;
+            let mut best_magnitude = 0.0f64;
+            for cents in -30..=30 {
+                let value = magnitude(cents as f32);
+                if value > best_magnitude {
+                    best_magnitude = value;
+                    best_cents = cents;
+                }
+            }
             assert!(
-                cents.abs() <= 5.0,
-                "size={size}, measured={measured} Hz, expected={expected} Hz, error={cents} cents"
+                best_cents.abs() <= 5,
+                "size={size}, expected={expected} Hz, spectral peak at {best_cents} cents"
             );
         }
     }
@@ -712,5 +834,130 @@ mod tests {
 
         voice.next_sample();
         assert_eq!(voice.write_delay, target_delay);
+    }
+    fn component_rms(parameters: Parameters) -> (f32, f32, f32) {
+        // The voice is linear for fixed parameters, so component signals
+        // are exact differences of renders with parts zeroed after trigger.
+        let render_variant = |zero_modes: bool, zero_body: bool| {
+            let mut voice = voice::<6>();
+            let mut random = TestRandom::new(42);
+            voice.trigger(parameters, 2.0, &mut random).unwrap();
+            if zero_modes {
+                voice.mode_gains = [0.0; 6];
+            }
+            if zero_body {
+                voice.body_amount = 0.0;
+            }
+            let mut output = std::vec![0.0; 24_000];
+            voice.process(&mut output);
+            output
+        };
+        let full = render_variant(false, false);
+        let no_body = render_variant(false, true);
+        let ks_only = render_variant(true, true);
+        let rms = |samples: &[f32]| {
+            (samples.iter().map(|s| s * s).sum::<f32>() / samples.len() as f32).sqrt()
+        };
+        let modal: Vec<f32> = no_body.iter().zip(&ks_only).map(|(a, b)| a - b).collect();
+        let body: Vec<f32> = full.iter().zip(&no_body).map(|(a, b)| a - b).collect();
+        (rms(&ks_only), rms(&modal), rms(&body))
+    }
+
+    #[test]
+    fn modal_bank_and_body_are_audible_next_to_the_string() {
+        // Batch 4 (review D-2): before gain normalization the modal bank
+        // measured ~30 dB under the KS string and the body between -8 dB
+        // (low voices) and -48 dB (high voices). Both must now sit in a
+        // musically usable range at personality-like parameters.
+        for (label, parameters) in [
+            (
+                "kotekan",
+                Parameters {
+                    size: 0.48,
+                    material: 0.32,
+                    strike: 0.72,
+                    decay: 0.5,
+                    body: 0.24,
+                    glide: 0.08,
+                    ombak: 0.5,
+                },
+            ),
+            (
+                "colotomic",
+                Parameters {
+                    size: 0.92,
+                    material: 0.12,
+                    strike: 0.35,
+                    decay: 0.5,
+                    body: 0.5,
+                    glide: 0.18,
+                    ombak: 0.0,
+                },
+            ),
+            (
+                "shimmer",
+                Parameters {
+                    size: 0.08,
+                    material: 0.65,
+                    strike: 0.62,
+                    decay: 0.5,
+                    body: 0.35,
+                    glide: 0.12,
+                    ombak: 0.0,
+                },
+            ),
+        ] {
+            let (ks, modal, body) = component_rms(parameters);
+            let modal_db = 20.0 * libm::log10f(modal / ks);
+            assert!(
+                (-10.0..=10.0).contains(&modal_db),
+                "{label}: modal {modal_db:.1} dB vs KS (ks={ks}, modal={modal})"
+            );
+            // Body at full amount must be clearly present on every voice.
+            let (_, _, body_full) = component_rms(Parameters {
+                body: 1.0,
+                ..parameters
+            });
+            let body_db = 20.0 * libm::log10f(body_full / ks);
+            assert!(
+                body_db > -20.0,
+                "{label}: body at amount 1 is {body_db:.1} dB vs KS"
+            );
+            assert!(body > 0.0, "{label}: body silent at personality amount");
+        }
+    }
+
+    #[test]
+    fn modal_mode_normalizations_hold_across_frequency() {
+        // Impulse-normalized: impulse-response peak ~= configured peak.
+        // Peak-normalized: steady-state resonance gain ~= configured gain.
+        for frequency in [69.0, 232.0, 700.0, 2_000.0] {
+            let mut mode = ModalMode::new();
+            mode.configure_impulse_normalized(frequency, 0.25, 48_000.0, 0.4);
+            let mut peak = 0.0f32;
+            for index in 0..48_000 {
+                let input = if index == 0 { 1.0 } else { 0.0 };
+                peak = peak.max(mode.tick(input).abs());
+            }
+            assert!(
+                (0.3..=0.45).contains(&peak),
+                "frequency={frequency}, impulse peak={peak}"
+            );
+
+            let mut mode = ModalMode::new();
+            mode.configure_peak_normalized(frequency, 0.25, 48_000.0, 3.0);
+            let mut peak = 0.0f32;
+            for index in 0..96_000 {
+                let input = libm::sinf(TWO_PI * frequency * index as f32 / 48_000.0);
+                let output = mode.tick(input);
+                if index >= 48_000 {
+                    peak = peak.max(output.abs());
+                }
+            }
+            assert!(
+                (2.4..=3.6).contains(&peak),
+                "frequency={frequency}, resonance gain={peak}"
+            );
+        }
     }
 }
