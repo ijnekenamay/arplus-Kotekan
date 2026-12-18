@@ -64,9 +64,9 @@ make flash-dfu-groovebox   # flash groovebox firmware via DFU
 
 A prebuilt groovebox image for the Daisy Patch SM is committed at the
 repository root: [`kotekan-groovebox.bin`](kotekan-groovebox.bin)
-(112,504 bytes, built 2026-12-18 with the `groovebox` feature only;
+(113,152 bytes, built 2026-12-18 with the `groovebox` feature only;
 SHA-256
-`f0f52acf5513e6c18c0531cbb9433f1b4a3546bd6bf7778c8986b5bba71b0c94`).
+`23e790b748771a0b22d752d71e0497a8ffd19d3af7185f39be2baeea484530cf`).
 Hardware rounds 7-8: owner recordings showed DMA-buffer
 repeats from audio ISR overrun (round 6: 72% of energy in
 500-1000 Hz; round 7 half-rate engine: 27%, repeats mostly

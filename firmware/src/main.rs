@@ -193,17 +193,12 @@ mod app {
             // the new kit/tuning at once; ringing voices ring out
             // with their struck personality inside the engine, and
             // queued triggers re-apply their own snapshot below.
-            if self.engine.set_kit(output.kit).is_err() {
-                defmt::error!("Failed to switch groovebox kit");
-            }
-            if self.engine.set_tuning(output.tuning).is_err() {
-                defmt::error!("Failed to switch groovebox tuning");
-            }
-            if self.engine.set_macros(output.macros).is_err() {
-                defmt::error!("Failed to update groovebox macros");
-            }
-            if self.engine.set_width(output.width).is_err() {
-                defmt::error!("Failed to update groovebox width");
+            if self
+                .engine
+                .apply_snapshot(output.kit, output.tuning, output.macros, output.width)
+                .is_err()
+            {
+                defmt::error!("Failed to apply groovebox state");
             }
             self.last_snapshot = Some(TriggerSnapshot {
                 macros: output.macros,
@@ -288,17 +283,17 @@ mod app {
                         None => true,
                     };
                     if snapshot_changed {
-                        if self.engine.set_kit(snapshot.kit).is_err() {
-                            defmt::error!("Failed to apply scheduled groovebox kit");
-                        }
-                        if self.engine.set_tuning(snapshot.tuning).is_err() {
-                            defmt::error!("Failed to apply scheduled groovebox tuning");
-                        }
-                        if self.engine.set_macros(snapshot.macros).is_err() {
-                            defmt::error!("Failed to apply scheduled groovebox macros");
-                        }
-                        if self.engine.set_width(snapshot.width).is_err() {
-                            defmt::error!("Failed to apply scheduled groovebox width");
+                        if self
+                            .engine
+                            .apply_snapshot(
+                                snapshot.kit,
+                                snapshot.tuning,
+                                snapshot.macros,
+                                snapshot.width,
+                            )
+                            .is_err()
+                        {
+                            defmt::error!("Failed to apply scheduled groovebox snapshot");
                         }
                         self.last_snapshot = Some(snapshot);
                     }

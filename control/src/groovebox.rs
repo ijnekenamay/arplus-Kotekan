@@ -1040,6 +1040,11 @@ impl GrooveboxController {
             self.pending_culture = Some(culture);
             self.pending_scale = None;
         } else {
+            // Immediate commit must clear stale pending selections,
+            // or they override this choice at the next bar head
+            // after the click restarts (round-9 robustness audit).
+            self.pending_culture = None;
+            self.pending_scale = None;
             let kit = self.commit_culture(culture);
             if let Some(sequencer) = self.sequencer.as_mut() {
                 if sequencer.set_kit(kit).is_err() {
@@ -1053,6 +1058,7 @@ impl GrooveboxController {
         if self.clock_running() {
             self.pending_scale = Some(scale);
         } else {
+            self.pending_scale = None;
             self.commit_scale(scale);
         }
     }

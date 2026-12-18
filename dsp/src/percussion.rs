@@ -1927,9 +1927,11 @@ fn soft_limit(sample: f32) -> f32 {
 }
 
 fn bounded_normal(random: &mut impl Random) -> Result<f32, Error> {
+    // `Random::normal` is uniform [0, 1); convert to zero-mean
+    // with unit-ish variance (uniform scaled by sqrt(3)).
     let value = random.normal();
     if value.is_finite() {
-        Ok(value.clamp_f32(-3.0, 3.0))
+        Ok(((value * 2.0 - 1.0) * 1.732).clamp_f32(-3.0, 3.0))
     } else {
         Err(Error::InvalidRandomValue)
     }
@@ -1977,7 +1979,7 @@ mod tests {
                 .wrapping_mul(6_364_136_223_846_793_005)
                 .wrapping_add(1_442_695_040_888_963_407);
             let value = (self.state >> 40) as f32 / (1u32 << 24) as f32;
-            (value * 2.0 - 1.0) * 1.732
+            value
         }
     }
 

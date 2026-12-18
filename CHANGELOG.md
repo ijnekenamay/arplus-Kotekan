@@ -23,7 +23,7 @@ backwards compatibility.
   (quarter rate measured 6-9 dB down solo). Robustness:
   quarter-rate worst-case test (retrigger flood + external +
   culture switch, bounded, tail sleeps to exact silence).
-  New `kotekan-groovebox.bin` (112,504 bytes).
+  New `kotekan-groovebox.bin` (113,152 bytes).
 
 * Kotekan: hardware round 8 — round-7 bin still distorted and
   now small. New owner recording vs round 6: DMA repeats mostly

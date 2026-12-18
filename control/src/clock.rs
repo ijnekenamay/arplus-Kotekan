@@ -229,7 +229,7 @@ impl ClockEngine {
                     // edge is still measured against the previous real
                     // one. The raw edge is still recorded: a train of
                     // consistent "double edges" is a tempo speedup.
-                    self.uncredited_edges += 1;
+                    self.uncredited_edges = (self.uncredited_edges + 1).min(64);
                     self.last_edge_sample = Some(sample);
                     self.last_spacing = Some(spacing);
                     return Ok(());

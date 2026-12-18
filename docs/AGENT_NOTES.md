@@ -779,3 +779,25 @@ three recommended parameters as a separate batch.
   SHA-256 f0f52acf5513e6c18c0531cbb9433f1b4a3546bd6bf7778c8986b5bba71b0c94. Hardware retest pending: volume down first;
   listen for beep/distortion gone, level, kit separation;
   fresh recording if distortion remains.
+
+- Round 9 audit follow-up (same day): CPU + robustness child
+  audits landed after the first round-9 commit. Implemented:
+  apply_snapshot batch setter (routing at most once per
+  snapshot; was up to 3x per trigger/block), routing_dirty only
+  on actual personality/tuning/character flip, routing refresh
+  moved into next_sample once per idle flip (unchanged
+  republication bit-identical again), firmware RNG xorshift32
+  seeded from HW RNG (HW RNG busy-waits DRDY per read, up to
+  ~54 reads/strike in ISR), Random contract documented uniform
+  [0,1) with bounded_normal converting to zero-mean and test
+  doubles following it (host renders now match hardware
+  exciter distribution), stale pending culture/scale cleared
+  on immediate commit, uncredited_edges clamped to 64,
+  Tuning::is_valid len guard. Deferred (recorded, not done):
+  tick/pending queue capacity consistency, CV pending cancel,
+  public LoopWindow/PhraseLock validation, trigger error
+  atomicity, NaN control sanitization, pending queue head
+  index, trigger configure cache, settled-flag slew skips.
+  Tests dsp 114+doc2, groovebox 161, clippy/fmt clean, load
+  113,148/122,880, stack OK, legacy builds. Bin 113,152 B
+  SHA-256 23e790b748771a0b22d752d71e0497a8ffd19d3af7185f39be2baeea484530cf. Demos re-rendered after RNG contract change.

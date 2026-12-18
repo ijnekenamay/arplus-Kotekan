@@ -84,7 +84,7 @@ pub enum Role {
     Shimmer,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct VoicePersonality {
     pub base_size: f32,
     /// Scale degree within the octave (Phase 7, spec undecided item
@@ -116,7 +116,7 @@ pub struct VoicePersonality {
 /// collapse the kits into each other. Neutral values (all
 /// multipliers 1, harmonic 0, ranges covering the old mapping,
 /// filter open) reproduce the pre-batch behavior.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct KitCharacter {
     /// Inharmonic stretch multiplier (Metal clangorous, Tabla tidy).
     pub stretch: f32,
@@ -303,7 +303,10 @@ impl Tuning {
     }
 
     fn is_valid(self) -> bool {
-        Self::new(self.tonic_hz, &self.cents[..self.len as usize]).is_some()
+        // Public fields: guard len before slicing (len 0 or >24
+        // would panic / divide by zero downstream).
+        (1..=24).contains(&self.len)
+            && Self::new(self.tonic_hz, &self.cents[..self.len as usize]).is_some()
     }
 
     /// Cents above the tonic for a personality's degree/octave.
@@ -1459,6 +1462,43 @@ impl<'a, const MODES: usize> KitEngine<'a, MODES> {
         Ok(())
     }
 
+    /// Apply kit/tuning/macros/width as one batch, routing at
+    /// most once. Firmware snapshot application previously ran
+    /// up to three routing passes per trigger/block (audit
+    /// round 9: routing is 20-28% of an audio block on hardware).
+    pub fn apply_snapshot(
+        &mut self,
+        kit: &'a KitDefinition,
+        tuning: Tuning,
+        macros: MacroValues,
+        width: f32,
+    ) -> Result<(), Error> {
+        if !kit.is_valid() {
+            return Err(Error::InvalidKit);
+        }
+        if !tuning.is_valid() {
+            return Err(Error::InvalidTuning);
+        }
+        if !macros.is_valid() {
+            return Err(Error::InvalidMacros);
+        }
+        let changed = !core::ptr::eq(self.kit, kit)
+            || tuning != self.tuning
+            || !macros.approx_eq(self.macros)
+            || self.routing_dirty;
+        self.kit = kit;
+        if tuning != self.tuning {
+            self.bridge.set_tonic(tuning.tonic_hz, self.sample_rate);
+        }
+        self.tuning = tuning;
+        self.macros = macros;
+        self.set_width(width)?;
+        if changed {
+            self.update_routing();
+        }
+        Ok(())
+    }
+
     pub fn trigger_voice(
         &mut self,
         index: usize,
@@ -1504,7 +1544,12 @@ impl<'a, const MODES: usize> KitEngine<'a, MODES> {
         let (mut parameters, tune_semitones) =
             self.macros
                 .resolve(personality, self.kit.character, index, self.tuning);
-        self.routing_dirty = true;
+        if self.active_personalities[index] != personality
+            || self.active_tunings[index] != self.tuning
+            || self.active_characters[index] != self.kit.character
+        {
+            self.routing_dirty = true;
+        }
         self.active_personalities[index] = personality;
         self.active_tunings[index] = self.tuning;
         self.active_characters[index] = self.kit.character;
@@ -1580,6 +1625,14 @@ impl<'a, const MODES: usize> KitEngine<'a, MODES> {
                 .any(|(voice, routed)| voice.is_idle() != *routed)
         {
             self.routing_dirty = true;
+        }
+        // Route once per idle/personality flip, here, rather than
+        // on the next setter republication: republication of
+        // unchanged state then never changes audio (bit-identical
+        // test), and firmware snapshot application cannot stack
+        // multiple routing passes into one block (round-9 audit).
+        if self.routing_dirty {
+            self.update_routing();
         }
         // Refresh cached send weights when the receptive set
         // changes (gate open/close), not per sample.
@@ -1935,7 +1988,7 @@ mod tests {
                 .wrapping_mul(6_364_136_223_846_793_005)
                 .wrapping_add(1_442_695_040_888_963_407);
             let value = (self.state >> 40) as f32 / (1u32 << 24) as f32;
-            (value * 2.0 - 1.0) * 1.732
+            value
         }
     }
 
@@ -3458,10 +3511,11 @@ mod tests {
     }
 
     #[test]
-    fn idle_state_flip_reroutes_on_republication() {
+    fn idle_state_flip_reroutes_on_next_sample() {
         // A voice finishing its hand mute must adopt the current
         // kit for sympathy reception even if kit/macros never
-        // changed: the next republication notices the idle flip.
+        // changed: routing refreshes on the next sample after
+        // the flip, so unchanged republication never reroutes.
         let mut memory = memory();
         let mut engine = KitEngine::<6>::new(48_000.0, &mut memory, &METAL_KIT).unwrap();
         let mut random = TestRandom::new(0x1D1E);
@@ -3472,11 +3526,11 @@ mod tests {
         for _ in 0..48_000 {
             engine.next_sample();
         }
-        engine.set_macros(MacroValues::default()).unwrap();
-        assert_eq!(engine.routing_update_count, after_strike + 1);
+        // One routing for the strike flip, one for the mute flip.
+        assert_eq!(engine.routing_update_count, after_strike + 2);
         // Settled again: further republication skips.
         engine.set_macros(MacroValues::default()).unwrap();
-        assert_eq!(engine.routing_update_count, after_strike + 1);
+        assert_eq!(engine.routing_update_count, after_strike + 2);
     }
 
     #[test]
