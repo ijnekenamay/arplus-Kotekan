@@ -12,8 +12,8 @@ pub struct Chord {
 
 #[derive(Default, PartialEq, Debug, Clone, Copy, defmt::Format)]
 pub struct PersistentConfig {
-    group: DiscretePersistentConfig,
-    chord: DiscretePersistentConfig,
+    pub(crate) group: DiscretePersistentConfig,
+    pub(crate) chord: DiscretePersistentConfig,
 }
 
 impl Chord {

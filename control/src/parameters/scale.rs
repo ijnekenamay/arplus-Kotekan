@@ -31,15 +31,15 @@ pub struct Scale {
 
 #[derive(Default, PartialEq, Debug, Clone, Copy, defmt::Format)]
 pub struct PersistentConfig {
-    note: DiscretePersistentConfig,
-    octave: DiscretePersistentConfig,
-    pot_tonic: DiscretePersistentConfig,
-    cv_tonic: DiscretePersistentConfig,
-    button_group: TogglePersistentConfig,
-    cv_group: DiscretePersistentConfig,
-    button_scale: TogglePersistentConfig,
-    cv_scale: DiscretePersistentConfig,
-    selected_scale_per_group: SelectedScalePerGroup,
+    pub(crate) note: DiscretePersistentConfig,
+    pub(crate) octave: DiscretePersistentConfig,
+    pub(crate) pot_tonic: DiscretePersistentConfig,
+    pub(crate) cv_tonic: DiscretePersistentConfig,
+    pub(crate) button_group: TogglePersistentConfig,
+    pub(crate) cv_group: DiscretePersistentConfig,
+    pub(crate) button_scale: TogglePersistentConfig,
+    pub(crate) cv_scale: DiscretePersistentConfig,
+    pub(crate) selected_scale_per_group: SelectedScalePerGroup,
 }
 
 impl Scale {

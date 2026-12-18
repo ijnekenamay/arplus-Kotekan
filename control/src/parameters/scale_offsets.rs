@@ -12,7 +12,7 @@ pub struct ScaleOffsets {
 
 #[derive(Default, PartialEq, Debug, Clone, Copy, defmt::Format)]
 pub struct PersistentConfig {
-    offsets: Offsets,
+    pub(crate) offsets: Offsets,
 }
 
 impl ScaleOffsets {

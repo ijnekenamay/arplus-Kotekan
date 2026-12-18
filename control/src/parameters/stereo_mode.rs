@@ -27,7 +27,7 @@ pub struct StereoModeHandler {
 
 #[derive(Default, PartialEq, Debug, Clone, Copy, defmt::Format)]
 pub struct PersistentConfig {
-    toggle: TogglePersistentConfig,
+    pub(crate) toggle: TogglePersistentConfig,
 }
 
 impl StereoModeHandler {

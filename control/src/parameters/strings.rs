@@ -10,7 +10,7 @@ pub struct Strings {
 
 #[derive(Default, PartialEq, Debug, Clone, Copy, defmt::Format)]
 pub struct PersistentConfig {
-    length: DiscretePersistentConfig,
+    pub(crate) length: DiscretePersistentConfig,
 }
 
 impl Strings {

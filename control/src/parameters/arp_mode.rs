@@ -11,8 +11,8 @@ pub struct ArpMode {
 
 #[derive(Default, PartialEq, Debug, Clone, Copy, defmt::Format)]
 pub struct PersistentConfig {
-    toggle: TogglePersistentConfig,
-    discrete: DiscretePersistentConfig,
+    pub(crate) toggle: TogglePersistentConfig,
+    pub(crate) discrete: DiscretePersistentConfig,
 }
 
 impl ArpMode {

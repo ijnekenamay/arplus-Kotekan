@@ -10,7 +10,7 @@ pub struct Discrete {
 
 #[derive(Default, PartialEq, Debug, Clone, Copy, defmt::Format)]
 pub struct PersistentConfig {
-    selected_value: usize,
+    pub(crate) selected_value: usize,
 }
 
 impl Discrete {

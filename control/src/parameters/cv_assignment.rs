@@ -7,7 +7,7 @@ pub struct CvAssignmentHandler {
 
 #[derive(Clone, Copy, defmt::Format, PartialEq, Default, Debug)]
 pub struct PersistentConfig {
-    toggle: TogglePersistentConfig,
+    pub(crate) toggle: TogglePersistentConfig,
 }
 
 // ALLOW: `None` is constructed as the default from usize.
