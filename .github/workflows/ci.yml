@@ -15,27 +15,31 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Fetch sources
-        uses: actions/checkout@v2
-      - name: Install x86 Rust toolchain
-        uses: actions-rs/toolchain@v1
+        uses: actions/checkout@v4
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@1.86.0
         with:
-          target: x86_64-unknown-linux-gnu
-          toolchain: 1.86.0
-          default: true
-          override: true
-          components: rustfmt, clippy
-      - name: Install ARM Rust toolchain
-        uses: actions-rs/toolchain@v1
-        with:
-          target: thumbv7em-none-eabihf
-          toolchain: 1.86.0
-          override: true
+          targets: thumbv7em-none-eabihf
           components: rustfmt, clippy
       - name: Check formatting
         run: make check-format
       - name: Check clippy
         run: make clippy
+      # The groovebox path is not clippy-clean yet (28 pre-existing
+      # warnings in arplus-control); run it without -D warnings so the
+      # warnings stay visible. Tighten once they are fixed.
+      - name: Check clippy (groovebox)
+        working-directory: firmware
+        run: cargo +1.86.0 clippy --features groovebox
       - name: Run tests
         run: make test
+      - name: Run groovebox control tests
+        run: make test-groovebox
       - name: Run slow tests
         run: make test SLOW=yes
+      - name: Install flip-link
+        run: cargo +1.86.0 install flip-link
+      - name: Build firmware (legacy)
+        run: make build-firmware
+      - name: Build firmware (groovebox) and enforce 120KiB size gate
+        run: make check-groovebox-size
