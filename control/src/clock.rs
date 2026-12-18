@@ -45,6 +45,12 @@ pub struct ClockEngine {
     quarter_period_q32: u64,
     last_external_sample: Option<u64>,
     last_tap_sample: Option<u64>,
+    /// Latest timestamp at which an input edge or poll was observed. Observed
+    /// timestamps must be monotonic; phase may additionally be advanced
+    /// ahead of them by `poll_ahead` lookahead.
+    last_observed_sample: Option<u64>,
+    /// Timestamp the beat phase has been advanced to. May be ahead of the
+    /// latest observed timestamp when polling with lookahead.
     last_advanced_sample: Option<u64>,
     phase_q32: u64,
     beat_start_sample: u64,
@@ -74,6 +80,7 @@ impl ClockEngine {
             quarter_period_q32: 0,
             last_external_sample: None,
             last_tap_sample: None,
+            last_observed_sample: None,
             last_advanced_sample: None,
             phase_q32: 0,
             beat_start_sample: 0,
@@ -161,6 +168,7 @@ impl ClockEngine {
     /// External TRIGGER edges are counted according to the selected PPQN.
     pub fn on_external_pulse(&mut self, sample: u64) -> Result<(), ClockError> {
         self.check_time(sample)?;
+        self.last_observed_sample = Some(sample);
         self.expire_external(sample);
 
         if self.source == ClockSource::External {
@@ -220,6 +228,7 @@ impl ClockEngine {
     /// RESET-button taps establish or adjust the internal quarter-note tempo.
     pub fn on_tap(&mut self, sample: u64) -> Result<(), ClockError> {
         self.check_time(sample)?;
+        self.last_observed_sample = Some(sample);
         self.expire_external(sample);
         if self.source == ClockSource::External {
             return Ok(());
@@ -239,6 +248,7 @@ impl ClockEngine {
     /// Reset to a bar head without changing the selected clock source or tempo.
     pub fn reset(&mut self, sample: u64) -> Result<(), ClockError> {
         self.check_time(sample)?;
+        self.last_observed_sample = Some(sample);
         self.reset_bar(sample);
         self.last_advanced_sample = Some(sample);
         self.wait_for_external_beat = self.source == ClockSource::External;
@@ -248,10 +258,30 @@ impl ClockEngine {
 
     /// Poll once per controller update; repeat at the same timestamp to drain due events.
     pub fn poll(&mut self, sample: u64) -> Result<Option<ClockEvent>, ClockError> {
+        self.poll_ahead(sample, sample)
+    }
+
+    /// Poll with lookahead: emit events whose grid sample is at or before
+    /// `horizon`, where `horizon >= sample` is how far ahead of the current
+    /// audio sample the caller wants events scheduled. This lets the caller
+    /// apply negative microtiming offsets to an event before its grid time
+    /// arrives. Input edges (`on_external_pulse`, `on_tap`, `reset`) are
+    /// still timestamped with the current sample and re-anchor the phase
+    /// there; events already emitted into the lookahead window are not
+    /// recalled. Repeat at the same timestamps to drain due events.
+    pub fn poll_ahead(
+        &mut self,
+        sample: u64,
+        horizon: u64,
+    ) -> Result<Option<ClockEvent>, ClockError> {
         self.check_time(sample)?;
-        self.expire_external(sample);
-        self.advance_phase(sample)?;
-        self.last_advanced_sample = Some(sample);
+        self.last_observed_sample = Some(sample);
+        let horizon = horizon.max(sample);
+        self.expire_external(horizon);
+        self.advance_phase(horizon)?;
+        if self.last_advanced_sample.is_none_or(|last| horizon > last) {
+            self.last_advanced_sample = Some(horizon);
+        }
 
         if self.source == ClockSource::Stopped || self.wait_for_external_beat {
             return Ok(None);
@@ -261,7 +291,7 @@ impl ClockEngine {
         loop {
             if self.event_pending {
                 let event = self.event_at(0)?;
-                if event.sample <= sample {
+                if event.sample <= horizon {
                     self.event_pending = false;
                     self.next_event = 1;
                     return Ok(Some(event));
@@ -289,7 +319,7 @@ impl ClockEngine {
             }
 
             let event = self.event_at(self.next_event)?;
-            if event.sample > sample {
+            if event.sample > horizon {
                 return Ok(None);
             }
             self.next_event += 1;
@@ -298,7 +328,7 @@ impl ClockEngine {
     }
 
     fn check_time(&self, sample: u64) -> Result<(), ClockError> {
-        if self.last_advanced_sample.is_some_and(|last| sample < last) {
+        if self.last_observed_sample.is_some_and(|last| sample < last) {
             return Err(ClockError::TimeWentBackwards);
         }
         Ok(())
@@ -352,7 +382,11 @@ impl ClockEngine {
         let Some(last) = self.last_advanced_sample else {
             return Ok(());
         };
-        let elapsed = sample - last;
+        // A shrinking lookahead horizon (tempo sped up) leaves the phase
+        // already advanced past `sample`; there is nothing to add.
+        let Some(elapsed) = sample.checked_sub(last) else {
+            return Ok(());
+        };
         if elapsed > u32::MAX as u64 {
             return Err(ClockError::TimeJumpTooLarge);
         }
@@ -647,5 +681,57 @@ mod tests {
         assert_eq!((event.bar, event.step), (1, 0));
         assert_eq!(clock.ppqn, 8);
         assert_eq!(clock.pending_ppqn, None);
+    }
+
+    #[test]
+    fn poll_ahead_emits_events_before_their_grid_sample() {
+        // 120 BPM at 48 kHz: quarter = 24,000 samples, step = 6,000.
+        let mut clock = started_internal_clock(1);
+        let start = 24_000_u64;
+        let bar_head = clock
+            .poll_ahead(start, start)
+            .unwrap()
+            .expect("bar head should fire");
+        assert_eq!((bar_head.step, bar_head.sample), (0, start));
+
+        // 480 samples (the maximum Pocket offset at this tempo) before the
+        // step-1 grid time, a lookahead poll already emits step 1, while a
+        // plain poll at the same instant does not.
+        let now = start + 6_000 - 480;
+        assert!(clock.poll(now).unwrap().is_none());
+        let step1 = clock
+            .poll_ahead(now, now + 480)
+            .unwrap()
+            .expect("lookahead should emit step 1 early");
+        assert_eq!((step1.step, step1.sample), (1, start + 6_000));
+
+        // Input edges timestamped at the current sample still work after
+        // the phase has been advanced into the lookahead window: a tap
+        // re-anchors the bar there instead of failing as time travel.
+        clock.on_tap(now + 48).unwrap();
+        let reanchored = clock
+            .poll_ahead(now + 48, now + 48)
+            .unwrap()
+            .expect("tap should restart the bar");
+        assert_eq!((reanchored.bar, reanchored.step), (0, 0));
+        assert_eq!(reanchored.sample, now + 48);
+    }
+
+    #[test]
+    fn poll_ahead_with_shrinking_horizon_does_not_go_backwards() {
+        let mut clock = started_internal_clock(1);
+        let start = 24_000_u64;
+        let first = clock.poll_ahead(start, start + 12_000).unwrap().unwrap();
+        assert_eq!(first.step, 0);
+        // Horizon shrinks (tempo sped up): no error, no duplicate events.
+        let mut steps = [0_u8; 8];
+        let mut count = 0;
+        for now in (start..start + 24_000).step_by(48) {
+            while let Some(event) = clock.poll_ahead(now, now + 480).unwrap() {
+                steps[count] = event.step;
+                count += 1;
+            }
+        }
+        assert_eq!(&steps[..count], &[1, 2, 3, 4]);
     }
 }
