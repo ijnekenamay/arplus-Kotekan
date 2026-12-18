@@ -1,19 +1,105 @@
 # Hardware Validation Checklist
 
-Run these checks manually on a Patch SM. No hardware was flashed during implementation.
+Run these checks manually on a Patch SM. No hardware was flashed during
+implementation (batches 1–7 included). Flash the groovebox firmware with
+`make flash-groovebox` (ST-Link) or `make flash-dfu-groovebox` (DFU) —
+plain `make flash` writes the legacy firmware. Record the firmware commit
+with every result.
 
-1. **Phase 7 entry gate — human first-light and listening stress test.** With the current groovebox build, run about 160 BPM for 5 minutes with Density at maximum, all six voices active, and Strike, Sympathy+Body, and Decay high. During playback, operate the knobs and switch culture groups. Record the firmware commit, tempo, duration, PASS/FAIL, and observations. Pass only if there are no audio interruptions, dropouts, or audible noise; otherwise stop Phase 7.
-2. **Cyclemon — before Phase 9.** DWT measurement is deferred while no probe is available. Before Phase 9, use the cyclemon LED meter under the same worst-case load and record its indication. Keep the maximum at or below 60% of the audio-block budget; if it exceeds the limit or the meter cannot be interpreted, stop for a human decision.
-3. During the six-voice stress interval, verify audio remains finite and unclipped; listen for unexpected silence or persistent ringing after gates close.
-4. Verify external TRIGGER pulses start the clock, RESET jack returns to the bar head, RESET button taps establish internal tempo, external clock takes priority, and stopped clocks stop new events while existing voices ring out.
-5. Verify each knob mapping: TONE/Tune, CHORD/Pattern, CUTOFF/Material, RESON./Sympathy+Body, CONTOUR/Strike, SIZE/Density, STRINGS/Scene, PLUCK/Decay, TONIC/Pocket, WIDTH/Width. Slowly sweep TONIC around a fixed position and confirm Pocket does not wander from noise.
-6. Verify CV assignment can control Density, Scene, Decay, Pocket, and Width; verify TONE CV calibration still works and remains stored.
-7. With an external audio source patched to BURST INPUT, trigger voice 1 and verify the input excites the resonator. Confirm QUANT outputs a 0-to-5 V trigger for voice 1 (not pitch CV) and measure the pulse width on a scope.
-8. Verify GROUP changes only at the next bar head, SCALE still cycles scale groups, and unavailable culture kits fall back to Metal. Verify ARP cycles all eight template slots and RESET realigns the sequence.
-9. Verify LEDs show voice activity and decaying tails, the idle 8-step silhouette, pending-switch blinking, confirmation flash, and the existing long-press value display.
-10. Load a pre-groovebox saved record and verify input/output calibration remains intact. Confirm groovebox-only controls do not rewrite the saved legacy parameter record.
-11. In the RESET-long-press settings menu, confirm RS/NX defaults to Reset and can be changed to Gesture; verify a RESET-button short press realigns to a bar head at the next click pulse, Reset jack pulses realign likewise, and nothing runs without a click (no tap tempo / internal clock since batch 6.6).
-12. With Gesture selected, verify Irama density changes only at bar heads, alternates between half and double, and repeated pulses before a boundary do not create an immediate step or leave a stuck state. Confirm non-Metal culture selections do nothing.
-13. Compare both `OMBAK_FROM_MATERIAL` compile-time settings at matched macro values. Record the selected mode and listening notes before making it the default.
-14. Audition Metal voice personalities, Kotekan/Colotomic templates, and Irama's half/double density. Record whether the sound and CPU margin are acceptable, then make the G2 decision.
-15. After changing RS/NX to Gesture, wait at least 10 seconds and power-cycle. Confirm the mode is restored and legacy calibration data remains intact.
+## Bring-up and load gates
+
+1. **First light / listening stress test.** With the current groovebox
+   build, run about 160 BPM for 5 minutes with Density at maximum, all six
+   voices active, and Strike, Sympathy+Body, and Decay high. During
+   playback, operate the knobs and switch GROUP. Record the firmware
+   commit, tempo, duration, PASS/FAIL, and observations. Pass only if
+   there are no audio interruptions, dropouts, or audible noise.
+2. **Cyclemon — before Phase 9.** DWT measurement is deferred while no
+   probe is available. Before Phase 9, use the cyclemon LED meter under
+   the same worst-case load and record its indication. Keep the maximum
+   at or below 60% of the audio-block budget; if it exceeds the limit or
+   the meter cannot be interpreted, stop for a human decision.
+3. During the six-voice stress interval, verify audio remains finite and
+   unclipped; listen for unexpected silence or persistent ringing after
+   gates close.
+
+## Clock (click required since batch 6.6)
+
+4. Verify nothing runs without a click: no tap tempo, no internal clock.
+   External TRIGGER pulses start the clock; the first pulse is the bar
+   head and tempo is established by the second pulse. Check the feel when
+   the click starts mid-bar, and re-align with a RESET short press (next
+   pulse becomes the bar head) or the RS/NX jack in Reset mode.
+5. Verify stopped clocks stop new events while existing voices ring out,
+   and that a single missing pulse or a bounced/double edge does not
+   disturb position or tempo. From a real sequencer, switch clock
+   division and jump tempo instantly (halving/doubling): the sequencer
+   should re-anchor within a couple of pulses without sticking at the
+   old or half tempo.
+6. Grid delay feel (batch 2): the audible grid is delayed by the maximum
+   Pocket offset (about 10 ms at 120 BPM, 20 ms at 60, 5 ms at 240).
+   Play against the click source and judge whether the fixed delay is
+   noticeable, especially at slow tempos and with Pocket at zero.
+7. In the RESET-long-press settings menu, confirm RS/NX defaults to
+   Reset and can be changed to Gesture; confirm settings (including
+   PPQN) can be changed before the click starts, and that entering or
+   leaving settings while running does not jump tempo or bar position.
+
+## Sound (batches 4, 4.5, 6.5)
+
+8. Modal/body balance: the modal bank should now be clearly audible
+   against the string/body. Judge solo level (-24..-33 dBFS) against the
+   output chain, ombak beat rate (default about 1.3 Hz, max about 5 Hz),
+   and Decay/Body knobs turned while voices ring.
+9. Gate tails: phrase endings should ring to natural decay (especially
+   colotomic at slow tempos, 2 s gate at 60 BPM); shimmer's one-step
+   gate should not feel too dry at fast tempos (62.5 ms at 240 BPM).
+   Sympathy should be audible in steady playing (about 28 dB under the
+   struck voice), not only before the first strike, and should not
+   self-oscillate at Decay 0 / maximum Sympathy.
+10. Ghost steps should sit audibly below normal hits (about -9 dB) and
+    accents above them.
+11. BURST INPUT: percussive bursts excite voice 1; a sustained tone or
+    drone at a resonant frequency rings bounded instead of clipping or
+    squashing. Confirm QUANT outputs a 0-to-5 V trigger for voice 1
+    (not pitch CV), aligned to the audible hit, and measure pulse width
+    on a scope.
+
+## Controls and display
+
+12. Verify each knob mapping: TONE/Tune, CHORD/Pattern, CUTOFF/Material,
+    RESON./Sympathy+Body, CONTOUR/Strike, SIZE/Density, STRINGS/Scene,
+    PLUCK/Decay, TONIC/Pocket, WIDTH/Width. Slowly sweep TONIC around a
+    fixed position and confirm Pocket does not wander from noise.
+13. Verify CV assignment can control Density, Scene, Decay, Pocket, and
+    Width; verify TONE CV calibration still works and remains stored.
+14. Verify GROUP changes only at the next bar head and SCALE still cycles
+    scale groups. Note: culture linkage is not implemented yet — every
+    group plays the Metal kit. Verify ARP cycles all eight template
+    slots (slots 3/4/7/8 are stubs).
+15. Verify LEDs show voice activity and decaying tails, pending-switch
+    blinking, confirmation flash, and the existing long-press value
+    display. (LEDs are binary; no brightness levels or silhouette yet.)
+16. With Gesture selected, verify Irama density changes only at bar
+    heads, alternates between half and double, and repeated pulses
+    before a boundary do not create an immediate step or leave a stuck
+    state. Confirm non-Metal culture selections do nothing.
+17. Compare both `OMBAK_FROM_MATERIAL` compile-time settings at matched
+    macro values. Record the selected mode and listening notes before
+    making it the default.
+18. Audition Metal voice personalities, Kotekan/Colotomic templates, and
+    Irama's half/double density. Record whether the sound and CPU margin
+    are acceptable, then make the G2 decision.
+
+## Persistence (batch 6)
+
+19. Load a pre-groovebox saved record and verify input/output calibration
+    remains intact after the first boot on the new firmware (Save v1 →
+    v2 migration). If calibration resets to defaults, the old record's
+    layout may have drifted — report it rather than recalibrating
+    silently.
+20. Change PPQN in the settings menu, wait at least 10 seconds, and
+    power-cycle: the chosen PPQN must be restored (it was volatile
+    before batch 6). Likewise change RS/NX to Gesture, wait 10 seconds,
+    power-cycle, and confirm the mode is restored and legacy calibration
+    data remains intact.

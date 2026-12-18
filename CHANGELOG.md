@@ -7,6 +7,18 @@ backwards compatibility.
 ## Unreleased
 
 * Increase PCB edge clearance.
+* Kotekan groovebox firmware (alternative firmware, `groovebox` Cargo
+  feature; not yet released or hardware-verified). Metal kit vertical
+  slice: 6-voice physical-modeling percussion, click-driven sequencer
+  (external clock required, no tap tempo / internal clock), groove
+  templates, Pocket microtiming, settings menu with persisted PPQN.
+  Fix batches 1-7 (2026-12-18, see docs/AGENT_NOTES.md): CI with
+  groovebox build and 120 KiB size gate; lookahead timing and single
+  time source; external-clock robustness; gain normalization, gate
+  hand-mute, velocity curve, role-based gate lengths; flash size
+  recovery (f32::clamp); Save format v2 with v1 migration and A/B
+  settings slots; audit bug fixes; documentation sync including
+  groovebox flash targets (`make flash-groovebox`).
 
 ## 1.0.1
 
