@@ -816,3 +816,21 @@ three recommended parameters as a separate batch.
   test bounds scaled x1.5. Tests dsp 114+doc2, control 117,
   groovebox 161, clippy/fmt clean, size/stack gates OK.
   Bin 113,152 B SHA-256 2edeadf2a698c3d01e2e6527285bac8241559db3f712f040fd1f95a83f100572.
+
+- Hardware round 11 (2026-12-18): owner flashed round-10 bin,
+  much better, wants more volume, slight distortion remains.
+  Mix 1.875 -> 2.65, kit knee 0.45 -> 0.64 (x1.41, +3 dB);
+  asymptotes capped at 0.90 (kit limit 0.72 -> 0.90, fw
+  safety 0.63/0.84 -> 0.72/0.90) since x1.41 scaling would
+  breach DAC full scale. Host worst case: Metal peak
+  0.433 -> 0.613 RMS 0.082 -> 0.115 (below 0.64 knee),
+  Wood 0.528/0.065, Taiko 0.409/0.079, Skin 0.328/0.066,
+  Tabla 0.463/0.067. Dense-groove peaks 0.23-0.35,
+  low120 13.4-18.6%, max_jump <= 0.037. Distortion root
+  cause candidate found in code: per-voice cubic soft_limit
+  discontinuous at 0.25 identity boundary (0.25 vs ~0.239
+  cubic, ~4% step/crossing) -- replaced with C1 rational
+  curve, same ceiling, continuity test added. Modal
+  Nyquist fade squared. Output limiters were identity at
+  typical/worst peaks, so they were not the distortion
+  source. Bin 113,152 B SHA-256 516b7c1d91fabbb2f09e943f2b733174668b8aa0d5260be4ce78e640bfeef33e.

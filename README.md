@@ -66,7 +66,7 @@ A prebuilt groovebox image for the Daisy Patch SM is committed at the
 repository root: [`kotekan-groovebox.bin`](kotekan-groovebox.bin)
 (113,152 bytes, built 2026-12-18 with the `groovebox` feature only;
 SHA-256
-`2edeadf2a698c3d01e2e6527285bac8241559db3f712f040fd1f95a83f100572`).
+`516b7c1d91fabbb2f09e943f2b733174668b8aa0d5260be4ce78e640bfeef33e`).
 Hardware rounds 7-8: owner recordings showed DMA-buffer
 repeats from audio ISR overrun (round 6: 72% of energy in
 500-1000 Hz; round 7 half-rate engine: 27%, repeats mostly
@@ -89,6 +89,15 @@ could be louder"), so mix gain, limiter knee/limit, and the
 firmware safety limiter all scale x1.5 (+3.5 dB) together;
 limiter character and low-end balance unchanged, host
 worst-case peak 0.43 (Metal) still below the 0.45 knee.
+Round 11: owner asked for still more level with slight
+distortion remaining. Mix/knee scale x1.41 (+3 dB) to
+2.65/0.64, asymptotes cap at 0.90 (kit and firmware safety
+0.72/0.90) below DAC full scale; worst-case Metal peak
+0.61 stays below the knee. Distortion hunt found the
+per-voice cubic limiter discontinuous at its 0.25 identity
+boundary (~4% downward step per crossing) -- replaced with
+a C1 rational curve; modal Nyquist fade squared for less
+quarter-rate alias harshness.
 Flash it to internal flash at `0x08000000`, e.g. via DFU:
 `dfu-util -a 0 -s 0x08000000:leave -D kotekan-groovebox.bin -d ,0483:df11`,
 or rebuild and flash in one step with `make flash-groovebox` /

@@ -53,12 +53,20 @@ const BUS_RETURN_GAIN: f32 = 1.0;
 /// voices full velocity every 25 ms, macros maxed, sustained
 /// external excitation) peaked 0.289 at the old gain, i.e.
 /// ~0.43 after scaling, still below the 0.45 knee and far
-/// under the 0.72 asymptote.
-const MIX_GAIN: f32 = 1.875;
+/// under the 0.72 asymptote. Round 11: owner wants another
+/// ~+3 dB with slight distortion remaining. Mix and knee
+/// scale x1.41 (2.65/0.64) but the asymptote caps at 0.90
+/// (x1.41 would breach DAC full scale); worst-case Metal
+/// peak 0.433 -> ~0.61 stays below the knee, so measured
+/// operation remains purely linear and the limiter adds no
+/// distortion. The remaining distortion hunt found the
+/// per-voice cubic limiter discontinuous at its identity
+/// boundary (see percussion::soft_limit).
+const MIX_GAIN: f32 = 2.65;
 /// Soft-limiter knee: below this the output is exact.
-const OUTPUT_KNEE: f32 = 0.45;
+const OUTPUT_KNEE: f32 = 0.64;
 /// Soft-limiter asymptote: output magnitude never reaches this.
-const OUTPUT_LIMIT: f32 = 0.72;
+const OUTPUT_LIMIT: f32 = 0.90;
 
 /// Rational soft limiter: identity below OUTPUT_KNEE, then
 /// smoothly approaching OUTPUT_LIMIT with unit slope at the
@@ -2323,8 +2331,8 @@ mod tests {
             solo_peak = solo_peak.max(left.abs());
             dc_sum += left;
         }
-        // Round 10 gain-up (+3.5 dB): bounds scale x1.5 with MIX_GAIN.
-        assert!((0.03..=0.15).contains(&solo_peak), "solo peak={solo_peak}");
+        // Round 11 gain-up (+3 dB): bounds scale x1.41 with MIX_GAIN.
+        assert!((0.042..=0.21).contains(&solo_peak), "solo peak={solo_peak}");
         assert!(
             (dc_sum / 24_000.0).abs() < 1e-5,
             "kit output DC={}",
@@ -2359,7 +2367,7 @@ mod tests {
                 assert!(left.is_finite() && right.is_finite());
                 peak = peak.max(left.abs()).max(right.abs());
             }
-            assert!(peak < 0.5, "tune={tune}, worst-case peak={peak}");
+            assert!(peak < 0.71, "tune={tune}, worst-case peak={peak}");
             // After retriggers stop the sympathy loop must decay, not
             // sustain: RMS 1-2 s after the last hit is far under the
             // driven level (a sustaining loop measured RMS ~0.6).
@@ -2426,10 +2434,10 @@ mod tests {
         // with MIX_GAIN; the low voice stays bounded and
         // audible, limiter inactive at solo level.
         // Round 10 gain-up (+3.5 dB): bounds scale x1.5.
-        assert!(peak < 0.027, "low voice peak={peak}");
-        assert!(peak > 0.009, "low voice lost weight, peak={peak}");
-        assert!(rms < 0.0033, "low voice RMS={rms}");
-        assert!(rms > 0.0009, "low voice too thin, RMS={rms}");
+        assert!(peak < 0.038, "low voice peak={peak}");
+        assert!(peak > 0.013, "low voice lost weight, peak={peak}");
+        assert!(rms < 0.0047, "low voice RMS={rms}");
+        assert!(rms > 0.0013, "low voice too thin, RMS={rms}");
     }
 
     /// Shared kit measurement (Phases 9-12): solo peaks at vel 255
@@ -2473,7 +2481,7 @@ mod tests {
         }
         for (voice, peak) in solo_peaks.iter().enumerate() {
             assert!(
-                (0.009..=0.21).contains(peak), // round 9 rate comp, round 10 +3.5 dB
+                (0.013..=0.30).contains(peak), // round 11 +3 dB
                 "{} voice {voice} solo peak={peak}",
                 kit.name
             );
@@ -2511,7 +2519,7 @@ mod tests {
                 assert!(left.is_finite() && right.is_finite());
                 peak = peak.max(left.abs()).max(right.abs());
             }
-            assert!(peak < 0.5, "{} tune={tune} worst peak={peak}", kit.name);
+            assert!(peak < 0.71, "{} tune={tune} worst peak={peak}", kit.name);
             worst_peak = worst_peak.max(peak);
             for _ in 0..48_000 {
                 engine.next_sample();
@@ -3220,7 +3228,7 @@ mod tests {
             );
             peak = peak.max(left.abs()).max(right.abs());
         }
-        assert!(peak < 0.5, "peak={peak}");
+        assert!(peak < 0.71, "peak={peak}");
     }
 
     #[test]
@@ -3273,7 +3281,7 @@ mod tests {
                 );
                 peak = peak.max(left.abs()).max(right.abs());
             }
-            assert!(peak < 0.5, "tune={tune}, peak={peak}");
+            assert!(peak < 0.71, "tune={tune}, peak={peak}");
         }
     }
 
@@ -3343,7 +3351,7 @@ mod tests {
                 );
                 peak = peak.max(left.abs()).max(right.abs());
             }
-            assert!(peak < 0.5, "tune={tune}, peak={peak}");
+            assert!(peak < 0.71, "tune={tune}, peak={peak}");
         }
     }
 
@@ -3903,7 +3911,7 @@ mod tests {
                 assert!(peak <= OUTPUT_LIMIT, "{} {label} peak={peak}", kit.name);
                 // Sample-to-sample jump bound: HF spikes/clicks
                 // read as distortion even at moderate peak.
-                assert!(max_jump < 0.03, "{} {label} max_jump={max_jump}", kit.name);
+                assert!(max_jump < 0.042, "{} {label} max_jump={max_jump}", kit.name);
             }
         }
     }

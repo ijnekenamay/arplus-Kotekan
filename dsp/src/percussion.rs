@@ -1838,8 +1838,13 @@ impl<const MODES: usize> Percussion<MODES> {
             // Fade modes approaching the engine Nyquist instead of
             // letting them pile onto the clamp frequency and alias
             // (quarter-rate hardware: images above ~7.5 kHz).
-            let nyquist_fade = ((self.sample_rate * 0.42 - frequency) / (self.sample_rate * 0.15))
+            // Squared (round 11): partials in the fade band are
+            // suppressed more strongly, reducing quarter-rate
+            // alias/image harshness; below the band unchanged.
+            let nyquist_fade_linear = ((self.sample_rate * 0.42 - frequency)
+                / (self.sample_rate * 0.15))
                 .clamp_f32(0.0, 1.0);
+            let nyquist_fade = nyquist_fade_linear * nyquist_fade_linear;
             // Comb notch from strike position: mode n is not
             // excited when the strike point sits on its node.
             // Floored at 0.30 so no partial vanishes entirely
@@ -1910,19 +1915,29 @@ fn lowpass_coeffs(cutoff_hz: f32, q: f32, sample_rate: f32) -> [f32; 5] {
     ]
 }
 
-/// Cubic soft limiter: identity near zero, saturating smoothly at
-/// 2/3 * `VOICE_SOFT_LIMIT` with zero slope at the threshold.
+/// Voice soft limiter: identity below the knee, then a rational
+/// curve approaching the ceiling with unit slope at the knee
+/// (C1 continuous, like the kit output limiter). Round 11
+/// distortion hunt: the previous cubic was discontinuous at its
+/// 0.25 identity boundary -- identity returned 0.25 while the
+/// cubic just above returned ~0.239, a ~4% downward step every
+/// time a voice waveform crossed the boundary, i.e. a small
+/// click/harmonic spray on loud hits at moderate level. The
+/// ceiling matches the old cubic asymptote (2/3 * threshold).
 fn soft_limit(sample: f32) -> f32 {
-    // Identity in the normal operating range: always-on cubic
-    // waveshaping was a small but constant synthetic cue.
-    if sample.abs() <= 0.25 {
-        return sample;
-    }
-    let threshold = VOICE_SOFT_LIMIT;
-    if sample.abs() >= threshold {
-        threshold * (2.0 / 3.0) * sample.signum()
+    const KNEE: f32 = 0.25;
+    let ceiling = VOICE_SOFT_LIMIT * (2.0 / 3.0);
+    let magnitude = sample.abs();
+    if magnitude <= KNEE {
+        sample
     } else {
-        sample * (1.0 - sample * sample * (1.0 / (3.0 * threshold * threshold)))
+        let excess = (magnitude - KNEE) / (ceiling - KNEE);
+        let limited = KNEE + (ceiling - KNEE) * (excess / (1.0 + excess));
+        if sample < 0.0 {
+            -limited
+        } else {
+            limited
+        }
     }
 }
 
@@ -1981,6 +1996,26 @@ mod tests {
             let value = (self.state >> 40) as f32 / (1u32 << 24) as f32;
             value
         }
+    }
+
+    /// Round 11: the voice limiter must be continuous and
+    /// monotone (the old cubic stepped down ~4% at 0.25).
+    #[test]
+    fn voice_soft_limit_is_continuous_and_monotone() {
+        let mut previous = soft_limit(-2.0);
+        let mut x = -2.0f32;
+        while x < 2.0 {
+            x += 0.0005;
+            let y = soft_limit(x);
+            assert!(y >= previous, "non-monotone at {x}: {previous} -> {y}");
+            assert!(
+                (y - previous).abs() <= 0.001,
+                "discontinuity at {x}: {previous} -> {y}"
+            );
+            previous = y;
+        }
+        assert_eq!(soft_limit(0.25), 0.25);
+        assert!(soft_limit(10.0) < VOICE_SOFT_LIMIT * (2.0 / 3.0));
     }
 
     fn voice<const MODES: usize>() -> Percussion<MODES> {

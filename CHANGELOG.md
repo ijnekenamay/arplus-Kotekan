@@ -6,6 +6,24 @@ backwards compatibility.
 
 ## Unreleased
 
+* Kotekan: hardware round 11 gain/distortion — owner asked
+  for still more level, slight distortion remaining. Mix
+  gain 1.875 -> 2.65 and kit limiter knee 0.45 -> 0.64
+  (x1.41, +3 dB); asymptotes cap at 0.90 instead of scaling
+  past DAC full scale (kit limit 0.72 -> 0.90, firmware
+  safety 0.63/0.84 -> 0.72/0.90). Host worst case: Metal
+  peak 0.433 -> 0.613, RMS 0.082 -> 0.115, still below the
+  knee; dense-groove peaks 0.23-0.35, low-band share
+  13-19%. Distortion: per-voice cubic limiter was
+  discontinuous at its 0.25 identity boundary (identity
+  0.25 vs cubic ~0.239 just above, a ~4% step per crossing)
+  — replaced with a C1 rational curve to the same ceiling,
+  with a continuity/monotonicity regression test. Modal
+  Nyquist fade squared (stronger suppression of partials in
+  the 6.5-10 kHz fade band at quarter rate). Level-test
+  bounds scaled x1.41. New `kotekan-groovebox.bin`
+  (113,152 bytes).
+
 * Kotekan: hardware round 10 gain-up — owner auditioned the
   round-9 bin on hardware and asked for more level. Mix gain,
   kit limiter knee/limit (0.30/0.48 -> 0.45/0.72), and the
