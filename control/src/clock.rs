@@ -86,6 +86,10 @@ pub struct ClockEngine {
     microtiming_offset_samples: i32,
     event_pending: bool,
     wait_for_external_beat: bool,
+    /// Events with grid sample before this are consumed silently.
+    /// Set by a deferred tap commit so steps between the press edge
+    /// and the commit (release) do not burst-emit in the past.
+    event_floor_sample: u64,
 }
 
 impl ClockEngine {
@@ -120,6 +124,7 @@ impl ClockEngine {
             microtiming_offset_samples: 0,
             event_pending: false,
             wait_for_external_beat: false,
+            event_floor_sample: 0,
         })
     }
 
@@ -226,8 +231,8 @@ impl ClockEngine {
                         return Err(ClockError::InvalidInterval);
                     }
                     self.quarter_period_q32 = quarter_interval << 32;
-                    let advance = (self.uncredited_edges + 1)
-                        .saturating_sub(self.suspect_overcredit);
+                    let advance =
+                        (self.uncredited_edges + 1).saturating_sub(self.suspect_overcredit);
                     self.uncredited_edges = 0;
                     self.suspect_overcredit = 0;
                     self.advance_external_position(sample, advance, true)?;
@@ -331,18 +336,30 @@ impl ClockEngine {
     ///
     /// A tap after a long pause starts a new series: it is only recorded,
     /// leaving a running internal clock's tempo and phase untouched, and
-    /// the next tap sets the tempo and restarts the bar. This also makes
-    /// the press that begins a settings long-press harmless while playing.
+    /// the next tap sets the tempo and restarts the bar.
     pub fn on_tap(&mut self, sample: u64) -> Result<(), ClockError> {
-        self.check_time(sample)?;
-        self.last_observed_sample = Some(sample);
-        self.expire_external(sample);
+        self.on_tap_at(sample, sample)
+    }
+
+    /// Deferred tap commit: the press edge was at `press_sample`, but
+    /// the caller only decided it was a tap (not a long-press) at
+    /// `now`. The interval is measured press-to-press and the bar is
+    /// anchored at the press edge, so grid phase is exact; steps whose
+    /// grid time fell between press and commit are skipped instead of
+    /// burst-emitting in the past. This lets the caller distinguish a
+    /// tap from a settings/stop long-press without the long-press's
+    /// initial press disturbing tempo or bar (batch 6.5 audit).
+    pub fn on_tap_at(&mut self, press_sample: u64, now: u64) -> Result<(), ClockError> {
+        self.check_time(now)?;
+        self.last_observed_sample = Some(now);
+        self.expire_external(now);
         if self.source == ClockSource::External {
             return Ok(());
         }
+        let press_sample = press_sample.min(now);
 
         if let Some(last) = self.last_tap_sample {
-            let gap = sample - last;
+            let gap = press_sample.saturating_sub(last);
             if gap < self.sample_rate as u64 * TAP_MIN_INTERVAL_MS / 1_000 {
                 // Bounce: keep the series timing from the real tap.
                 return Ok(());
@@ -353,14 +370,15 @@ impl ClockEngine {
             if gap <= expiry {
                 self.observe_interval(gap)?;
                 self.source = ClockSource::Internal;
-                self.reset_bar(sample);
+                self.reset_bar(press_sample);
                 self.event_pending = true;
-                self.last_advanced_sample = Some(sample);
+                self.event_floor_sample = now;
+                self.last_advanced_sample = Some(press_sample);
             }
             // A stale tap falls through and only re-arms the series; a
             // running internal clock keeps playing undisturbed.
         }
-        self.last_tap_sample = Some(sample);
+        self.last_tap_sample = Some(press_sample);
         Ok(())
     }
 
@@ -429,6 +447,15 @@ impl ClockEngine {
         loop {
             if self.event_pending {
                 let event = self.event_at(0)?;
+                if (event.sample as i64 - self.microtiming_offset_samples as i64)
+                    < self.event_floor_sample as i64
+                {
+                    // Deferred tap commit: this beat head's grid time
+                    // fell before the commit; skip it silently.
+                    self.event_pending = false;
+                    self.next_event = 1;
+                    continue;
+                }
                 if event.sample <= horizon {
                     self.event_pending = false;
                     self.next_event = 1;
@@ -457,6 +484,12 @@ impl ClockEngine {
             }
 
             let event = self.event_at(self.next_event)?;
+            if (event.sample as i64 - self.microtiming_offset_samples as i64)
+                < self.event_floor_sample as i64
+            {
+                self.next_event += 1;
+                continue;
+            }
             if event.sample > horizon {
                 return Ok(None);
             }
@@ -630,6 +663,7 @@ impl ClockEngine {
     }
 
     fn reset_bar(&mut self, sample: u64) {
+        self.event_floor_sample = 0;
         self.phase_q32 = 0;
         self.beat_start_sample = sample;
         self.beat_start_fraction = 0;
@@ -854,6 +888,24 @@ mod tests {
         assert!((110_000..120_000).contains(&tempo), "tempo={tempo}");
         let event = clock.poll(254_000).unwrap().expect("bar restarts");
         assert_eq!((event.bar, event.step, event.sample), (0, 0, 254_000));
+    }
+
+    #[test]
+    fn deferred_tap_commit_anchors_bar_at_press_edge() {
+        // Batch 6.5 audit: a press that becomes a long-press must not
+        // count as a tap, so the caller commits on release with the
+        // press-edge timestamp. Interval and grid phase come from the
+        // press edge; steps between press and commit are skipped.
+        let mut clock = ClockEngine::new(48_000).unwrap();
+        clock.on_tap_at(0, 2_400).unwrap();
+        clock.on_tap_at(24_000, 26_400).unwrap();
+        assert_eq!(clock.source(), ClockSource::Internal);
+        assert_eq!(clock.tempo_milli_bpm(), Some(120_000));
+        // Step 0's grid time (24,000) fell before the commit; the
+        // first emitted event is step 1 on the press-anchored grid.
+        assert!(clock.poll(26_400).unwrap().is_none());
+        let event = clock.poll(30_000).unwrap().expect("step 1 should fire");
+        assert_eq!((event.bar, event.step, event.sample), (0, 1, 30_000));
     }
 
     #[test]
@@ -1200,8 +1252,8 @@ mod tests {
             .expect("step 10 should fire on the new grid");
         assert_eq!((event.step, event.sample), (10, 54_000));
         clock.on_external_pulse(57_000).unwrap();
-        let event = drain_steps(&mut clock, 57_000, &mut steps, &mut count)
-            .expect("step 11 should fire");
+        let event =
+            drain_steps(&mut clock, 57_000, &mut steps, &mut count).expect("step 11 should fire");
         assert_eq!((event.step, event.sample), (11, 57_000));
         // Step 9's new-grid time (51,000) was already past when the
         // ratio was confirmed; it is skipped, never duplicated.
@@ -1238,8 +1290,8 @@ mod tests {
             .expect("step 10 should fire on the new grid");
         assert_eq!((event.step, event.sample), (10, 52_000));
         clock.on_external_pulse(54_000).unwrap();
-        let event = drain_steps(&mut clock, 54_000, &mut steps, &mut count)
-            .expect("step 11 should fire");
+        let event =
+            drain_steps(&mut clock, 54_000, &mut steps, &mut count).expect("step 11 should fire");
         assert_eq!((event.step, event.sample), (11, 54_000));
     }
 
