@@ -2,7 +2,7 @@
 //! Fixed-capacity, host-testable sequencing transforms for the groovebox.
 
 use arplus_dsp::kit::{
-    KitDefinition, Role, METAL_KIT, SKIN_KIT, TAIKO_KANE_KIT, VOICE_COUNT, WOOD_BLIP_KIT,
+    KitDefinition, Role, METAL_KIT, SKIN_KIT, TABLA_KIT, TAIKO_KANE_KIT, VOICE_COUNT, WOOD_BLIP_KIT,
 };
 
 pub const STEPS_PER_BAR: u8 = 16;
@@ -243,6 +243,18 @@ pub const TAIKO_KANE_SEQUENCER_KIT: SequencerKit = SequencerKit {
 pub const SKIN_SEQUENCER_KIT: SequencerKit = SequencerKit {
     definition: SKIN_KIT,
     scene_masks: [0b11_1111, 0b00_1111, 0b00_1011, 0b11_0001, 0, 0, 0, 0],
+    scene_count: 4,
+    colotomic_voices: [Some(5), Some(1), Some(0)],
+};
+
+/// Indian slice (Phase 12): Tabla. Scenes: full kit, bayan +
+/// dayan + high tabla + rim (the hand-drum core), bayan with
+/// key/shimmer ring, and a minimal bayan/high-tabla/key
+/// triangle. Every scene keeps voice 0 (spec 6.5); colotomic
+/// hierarchy mirrors Metal.
+pub const TABLA_SEQUENCER_KIT: SequencerKit = SequencerKit {
+    definition: TABLA_KIT,
+    scene_masks: [0b11_1111, 0b00_1111, 0b11_0001, 0b01_0101, 0, 0, 0, 0],
     scene_count: 4,
     colotomic_voices: [Some(5), Some(1), Some(0)],
 };

@@ -24,14 +24,14 @@ module into a rhythm instrument built around complementary interlocking
 
 ## Current state
 
-The Metal (microtonal) and Wood & Blip (Western, Phase 9) kit
-vertical slices are implemented, with the sequencer/clock engine,
-settings menu, and persistence. GROUP culture-sphere linkage (kit +
-scale group switching together) and the Phase 7 tuning connection
-(`scale_degree`, 33 scales including slendro/pelog approximations)
-are implemented; the remaining culture kits (Japanese, Arab, Indian)
-are not — those cultures play the Metal kit retuned to their scale
-group until Phases 10-12. See the
+All five culture kit vertical slices are implemented — Metal
+(microtonal), Wood & Blip (Western, Phase 9), Taiko & Kane
+(Japanese, Phase 10), Skin (Arab, Phase 11), and Tabla (Indian,
+Phase 12, with the layakari subdivision gesture) — with the
+sequencer/clock engine, settings menu, and persistence. GROUP
+culture-sphere linkage (kit + scale group switching together) and
+the Phase 7 tuning connection (`scale_degree`, 33 scales
+including slendro/pelog approximations) are implemented. See the
 roadmap and status annotations
 in [docs/groovebox-spec.md](docs/groovebox-spec.md) (§12) and the interim
 review in [docs/review-2026-12-18.md](docs/review-2026-12-18.md).

@@ -74,6 +74,35 @@ impl Gesture for MetalGesture {
     }
 }
 
+/// Layakari states (spec 6.6.3, Phase 12): subdivisions per
+/// step cycle 1 -> 3 -> 5 -> 7 -> 9 -> 1. The clock engine
+/// itself pends a subdivision change to the next bar head
+/// (sam), so a request computes the target immediately and the
+/// caller hands it to the clock; repeated requests before the
+/// bar head advance multiple states, last pending value wins.
+const LAYAKARI_CYCLE: [u32; 5] = [1, 3, 5, 7, 9];
+
+#[derive(Default)]
+struct LayakariGesture {
+    index: usize,
+}
+
+impl LayakariGesture {
+    fn request(&mut self) -> u32 {
+        self.index = (self.index + 1) % LAYAKARI_CYCLE.len();
+        LAYAKARI_CYCLE[self.index]
+    }
+
+    fn reset(&mut self) {
+        self.index = 0;
+    }
+
+    #[cfg(test)]
+    fn subdivisions(&self) -> u32 {
+        LAYAKARI_CYCLE[self.index]
+    }
+}
+
 struct StubGesture;
 
 impl Gesture for StubGesture {
@@ -250,6 +279,7 @@ pub struct GrooveboxController {
     settings_dirty: bool,
     irama: u8,
     metal_gesture: MetalGesture,
+    layakari_gesture: LayakariGesture,
     sequence_position: (u64, u8),
     last_clock_step: Option<u8>,
     fault: bool,
@@ -330,6 +360,7 @@ impl GrooveboxController {
             settings_dirty: false,
             irama: IRAMA_UNITY,
             metal_gesture: MetalGesture::default(),
+            layakari_gesture: LayakariGesture::default(),
             sequence_position: (0, 15),
             last_clock_step: None,
             fault: clock_failed || sequencer_failed,
@@ -367,7 +398,15 @@ impl GrooveboxController {
             match self.settings.rsnx_jack_mode {
                 RsnxJackMode::Reset => self.reset_bar_position(),
                 RsnxJackMode::Gesture => {
-                    request_gesture(CULTURES[self.culture].gesture, &mut self.metal_gesture)
+                    if let Some(subdivisions) = request_gesture(
+                        CULTURES[self.culture].gesture,
+                        &mut self.metal_gesture,
+                        &mut self.layakari_gesture,
+                    ) {
+                        if let Some(clock) = self.clock.as_mut() {
+                            let _ = clock.set_subdivisions_per_step(subdivisions);
+                        }
+                    }
                 }
             }
         }
@@ -417,6 +456,12 @@ impl GrooveboxController {
                         // Inlined commit_culture: sequencer is
                         // borrowed from self in this loop.
                         self.culture = culture % CULTURE_COUNT;
+                        // Layakari belongs to the Indian slice:
+                        // entering or leaving it restarts the
+                        // subdivision cycle at 1 (no ornament
+                        // ghosts leak into other cultures).
+                        self.layakari_gesture.reset();
+                        let _ = clock.set_subdivisions_per_step(1);
                         if sequencer.set_kit(CULTURES[self.culture].kit).is_err() {
                             self.fault = true;
                         }
@@ -521,12 +566,10 @@ impl GrooveboxController {
     }
 
     /// Set clock subdivisions per step (3/5/7/9 for mixed tuplets,
-    /// spec 3.1). No panel UI exists yet — the India slice
-    /// (Phase 12) is their spec'd home — but the path is reachable
-    /// and audible (subdivision ornament ghosts) instead of the
-    /// clock code being test-only (review K-7). Takes effect at
-    /// the next bar head, per the clock engine.
-    #[allow(dead_code)] // panel UI arrives with the India slice (Phase 12)
+    /// spec 3.1). The panel path is the Indian culture's layakari
+    /// gesture (Phase 12, RS/NX in Gesture mode); this API remains
+    /// for hosts/renderers. Takes effect at the next bar head,
+    /// per the clock engine.
     pub fn set_subdivisions_per_step(&mut self, subdivisions: u32) -> bool {
         match self.clock.as_mut() {
             Some(clock) => clock.set_subdivisions_per_step(subdivisions).is_ok(),
@@ -710,6 +753,10 @@ impl GrooveboxController {
     /// (borrow split: the update loop holds the sequencer).
     fn commit_culture(&mut self, culture: usize) -> crate::sequencer::SequencerKit {
         self.culture = culture % CULTURE_COUNT;
+        self.layakari_gesture.reset();
+        if let Some(clock) = self.clock.as_mut() {
+            let _ = clock.set_subdivisions_per_step(1);
+        }
         self.scale = culture_default_scale(&self.scales, self.culture);
         self.switch_display = Some((CULTURES[self.culture].silhouette, 500));
         self.persist_selection();
@@ -923,12 +970,25 @@ fn push_trigger(
     true
 }
 
-fn request_gesture(kind: GestureKind, metal_gesture: &mut MetalGesture) {
-    if kind == GestureKind::Irama {
-        metal_gesture.request();
-    } else {
-        let mut stub = StubGesture;
-        stub.request();
+/// Returns the subdivision count to hand to the clock for the
+/// layakari gesture (the clock pends it to the next bar head);
+/// other gestures queue internally and return `None`.
+fn request_gesture(
+    kind: GestureKind,
+    metal_gesture: &mut MetalGesture,
+    layakari_gesture: &mut LayakariGesture,
+) -> Option<u32> {
+    match kind {
+        GestureKind::Irama => {
+            metal_gesture.request();
+            None
+        }
+        GestureKind::Layakari => Some(layakari_gesture.request()),
+        GestureKind::Stub => {
+            let mut stub = StubGesture;
+            stub.request();
+            None
+        }
     }
 }
 
@@ -943,6 +1003,10 @@ fn apply_bar_head_gesture(
     }
     if kind == GestureKind::Irama {
         metal_gesture.on_bar_head(irama);
+    } else if kind == GestureKind::Layakari {
+        // Subdivision changes were handed to the clock at request
+        // time and pend to this bar head inside the clock engine.
+        metal_gesture.cancel_pending();
     } else {
         metal_gesture.cancel_pending();
         let mut stub = StubGesture;
@@ -1818,7 +1882,11 @@ mod tests {
         // 1x is always reachable; changes land only at bar heads.
         let mut irama = IRAMA_UNITY;
         let mut gesture = MetalGesture::default();
-        request_gesture(GestureKind::Irama, &mut gesture);
+        request_gesture(
+            GestureKind::Irama,
+            &mut gesture,
+            &mut LayakariGesture::default(),
+        );
         apply_bar_head_gesture(
             clock_event(1, 1),
             GestureKind::Irama,
@@ -1833,7 +1901,11 @@ mod tests {
             &mut gesture,
         );
         assert_eq!(irama, IRAMA_DOUBLE);
-        request_gesture(GestureKind::Irama, &mut gesture);
+        request_gesture(
+            GestureKind::Irama,
+            &mut gesture,
+            &mut LayakariGesture::default(),
+        );
         apply_bar_head_gesture(
             clock_event(2, 0),
             GestureKind::Irama,
@@ -1841,7 +1913,11 @@ mod tests {
             &mut gesture,
         );
         assert_eq!(irama, IRAMA_HALF);
-        request_gesture(GestureKind::Irama, &mut gesture);
+        request_gesture(
+            GestureKind::Irama,
+            &mut gesture,
+            &mut LayakariGesture::default(),
+        );
         apply_bar_head_gesture(
             clock_event(3, 0),
             GestureKind::Irama,
@@ -1855,8 +1931,16 @@ mod tests {
     fn repeated_gesture_requests_advance_multiple_states() {
         let mut irama = IRAMA_UNITY;
         let mut gesture = MetalGesture::default();
-        request_gesture(GestureKind::Irama, &mut gesture);
-        request_gesture(GestureKind::Irama, &mut gesture);
+        request_gesture(
+            GestureKind::Irama,
+            &mut gesture,
+            &mut LayakariGesture::default(),
+        );
+        request_gesture(
+            GestureKind::Irama,
+            &mut gesture,
+            &mut LayakariGesture::default(),
+        );
         apply_bar_head_gesture(
             clock_event(1, 0),
             GestureKind::Irama,
@@ -1865,7 +1949,11 @@ mod tests {
         );
         assert_eq!(irama, IRAMA_HALF);
         // Other cultures remain no-ops and cancel pending metal steps.
-        request_gesture(GestureKind::Irama, &mut gesture);
+        request_gesture(
+            GestureKind::Irama,
+            &mut gesture,
+            &mut LayakariGesture::default(),
+        );
         apply_bar_head_gesture(
             clock_event(2, 0),
             GestureKind::Stub,
@@ -1873,6 +1961,30 @@ mod tests {
             &mut gesture,
         );
         assert_eq!(irama, IRAMA_HALF);
+    }
+
+    #[test]
+    fn layakari_gesture_cycles_subdivisions_and_resets() {
+        // Phase 12 (spec 6.6.3): 1 -> 3 -> 5 -> 7 -> 9 -> 1;
+        // repeated requests advance multiple states; reset (on
+        // culture commit) returns to 1.
+        let mut metal = MetalGesture::default();
+        let mut layakari = LayakariGesture::default();
+        assert_eq!(layakari.subdivisions(), 1);
+        for want in [3, 5, 7, 9, 1, 3] {
+            assert_eq!(
+                request_gesture(GestureKind::Layakari, &mut metal, &mut layakari),
+                Some(want)
+            );
+        }
+        layakari.reset();
+        assert_eq!(layakari.subdivisions(), 1);
+        // Other gestures do not touch the layakari state.
+        assert_eq!(
+            request_gesture(GestureKind::Stub, &mut metal, &mut layakari),
+            None
+        );
+        assert_eq!(layakari.subdivisions(), 1);
     }
 
     #[test]

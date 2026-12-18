@@ -3,11 +3,8 @@
 //! which links a kit and a scale group. SCALE then cycles every
 //! scale across all groups without changing the kit.
 //!
-//! Metal (microtonal), Wood & Blip (Western, Phase 9),
-//! Taiko & Kane (Japanese, Phase 10), and Skin (Arab, Phase 11)
-//! kits exist; the Indian culture maps to the Metal kit
-//! definition until its slice lands (Phase 12), but its scale group
-//! applies immediately, so GROUP is audibly meaningful today.
+//! All five culture kits exist (Metal, Wood & Blip Phase 9,
+//! Taiko & Kane Phase 10, Skin Phase 11, Tabla Phase 12).
 //! Adding a kit later is a table change here (one `kit` field),
 //! not a code change.
 
@@ -15,8 +12,8 @@ use arplus_dsp::kit::Tuning;
 
 use crate::scales::{GroupId, Scales};
 use crate::sequencer::{
-    SequencerKit, METAL_SEQUENCER_KIT, SKIN_SEQUENCER_KIT, TAIKO_KANE_SEQUENCER_KIT,
-    WOOD_BLIP_SEQUENCER_KIT,
+    SequencerKit, METAL_SEQUENCER_KIT, SKIN_SEQUENCER_KIT, TABLA_SEQUENCER_KIT,
+    TAIKO_KANE_SEQUENCER_KIT, WOOD_BLIP_SEQUENCER_KIT,
 };
 
 /// Kit tonic reference. Voice 0 of the Metal kit sits on the tonic
@@ -27,8 +24,12 @@ pub const TONIC_HZ: f32 = 55.0;
 pub enum GestureKind {
     /// Irama cycle (spec 6.6.2), the microtonal/Metal gesture.
     Irama,
-    /// No gesture yet for this culture (Western's Pocket/Drift
-    /// Memory is a backlog idea, spec 6.6.3/11; Phases 10-12 TBD).
+    /// Layakari subdivision cycle (spec 6.6.3, Phase 12): the
+    /// Next gesture cycles subdivisions per step 1 -> 3 -> 5 ->
+    /// 7 -> 9 -> 1, landing at the next bar head (sam).
+    Layakari,
+    /// No gesture yet for this culture (Western/Japanese/Arab
+    /// candidates are memos only, spec 6.6.3).
     Stub,
 }
 
@@ -82,11 +83,11 @@ pub const CULTURES: [CultureSphere; 5] = [
     CultureSphere {
         name: "Indian",
         kit_name: "Tabla",
-        kit: METAL_SEQUENCER_KIT, // Phase 12
+        kit: TABLA_SEQUENCER_KIT,
         scale_group: GroupId::Melakarta,
         default_scale: 2, // Mayamalavagowla
         silhouette: silhouette(0b1011_0100),
-        gesture: GestureKind::Stub,
+        gesture: GestureKind::Layakari,
     },
     CultureSphere {
         name: "Japanese",
@@ -204,8 +205,8 @@ mod tests {
     #[test]
     fn western_culture_plays_wood_blip_kit() {
         // Phase 9: the Western slice drops its own kit into the
-        // table; Indian still falls back to Metal until Phase 12
-        // (Japanese landed in Phase 10, Arab in Phase 11).
+        // table (Japanese Phase 10, Arab Phase 11, Indian
+        // Phase 12 followed; every culture has its own kit).
         let western = &CULTURES[0];
         assert_eq!(western.name, "Western");
         assert_eq!(western.kit_name, "Wood & Blip");
@@ -218,9 +219,6 @@ mod tests {
             .take(western.kit.scene_count as usize)
         {
             assert_ne!(mask & 0b00_0001, 0, "scene {mask:06b} drops voice 0");
-        }
-        for culture in &CULTURES[2..3] {
-            assert_eq!(culture.kit.definition.name, "Metal", "{}", culture.name);
         }
         assert_eq!(CULTURES[STARTUP_CULTURE].kit.definition.name, "Metal");
     }
@@ -258,6 +256,32 @@ mod tests {
             .take(arab.kit.scene_count as usize)
         {
             assert_ne!(mask & 0b00_0001, 0, "scene {mask:06b} drops voice 0");
+        }
+    }
+
+    #[test]
+    fn indian_culture_plays_tabla_kit_with_layakari() {
+        // Phase 12: the Indian slice drops its own kit into the
+        // table and carries the layakari gesture; every scene
+        // keeps the colotomic low (spec 6.5). No culture falls
+        // back to Metal anymore.
+        let indian = &CULTURES[2];
+        assert_eq!(indian.name, "Indian");
+        assert_eq!(indian.kit_name, "Tabla");
+        assert_eq!(indian.kit.definition.name, "Tabla");
+        assert_eq!(indian.gesture, GestureKind::Layakari);
+        for mask in indian
+            .kit
+            .scene_masks
+            .iter()
+            .take(indian.kit.scene_count as usize)
+        {
+            assert_ne!(mask & 0b00_0001, 0, "scene {mask:06b} drops voice 0");
+        }
+        for culture in &CULTURES {
+            if culture.name != "Microtonal" {
+                assert_ne!(culture.kit.definition.name, "Metal", "{}", culture.name);
+            }
         }
     }
 

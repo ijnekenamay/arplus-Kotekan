@@ -172,3 +172,21 @@ with every result.
     piercing, scenes (full / membranes / dum-tak skeleton /
     tongue over low), sympathy present, external burst/drone
     bounded. Switch back to Microtonal, Metal unchanged.
+
+## Indian slice / Tabla + layakari (Phase 12)
+
+26. GROUP to Indian: asymmetric silhouette blinks pending, kit
+    lands on the next bar head with scale reset to
+    Mayamalavagowla, previous kit rings out. Voices: 1 bayan
+    (55 Hz tonic, largest pitch glide — bend audible), 2 dayan
+    fifth, 3 high tabla, 4 rim click, 5 tongue key (349 Hz),
+    6 high metal shimmer (831 Hz at Tune center — tuner
+    spot-check). With RS/NX in Gesture mode, pulse Next
+    repeatedly: subdivision ornament ghosts cycle 3/5/7/9 per
+    step, landing at bar heads, and return to 1; leaving the
+    Indian culture resets subdivisions to 1 (no ornament leak
+    into other kits). Judge: bayan bend, membrane body,
+    layakari density feel at 7/9 (not muddy), scenes (full /
+    hand-drum core / ring over bayan / minimal triangle),
+    sympathy present, external burst/drone bounded. Switch
+    back to Microtonal, Metal unchanged.

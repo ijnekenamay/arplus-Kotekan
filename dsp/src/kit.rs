@@ -574,6 +574,118 @@ pub const SKIN_KIT: KitDefinition = KitDefinition {
     ],
 };
 
+/// Indian culture kit (Phase 12, spec 4.4.3): "Tabla" (working
+/// name). Voice sketch from the spec: 1 low bayan-like membrane
+/// with large pitch glide, 2 mid membrane, 3 high tabla-like
+/// membrane (integer-ratio-leaning), 4-6 undecided — filled here
+/// as 4 rim click (kinar edge), 5 tuned tongue/key, 6 high
+/// metal shimmer (manjira-like), mirroring the other kits'
+/// skeleton so templates and scenes work unchanged. The kotekan
+/// pair is high tabla (upper) against rim click (lower).
+/// Degrees are chosen for the home scale (Mayamalavagowla,
+/// cents 0/100/400/500/700/800/1100): tonic bayan, fifth dayan,
+/// major-third/fourth pair, minor-sixth key, major-seventh
+/// shimmer. The bayan carries the largest pitch glide of any
+/// voice (the spec's defining trait); membranes stay low-bias
+/// and body-heavy, the shimmer rings metallic.
+pub const TABLA_KIT: KitDefinition = KitDefinition {
+    name: "Tabla",
+    voices: [
+        VoicePersonality {
+            // Bayan: tonic, largest pitch glide in any kit.
+            base_size: 0.75,
+            scale_degree: 0,
+            octave: 0,
+            material_bias: 0.05,
+            mode_ratio_offset: -0.04,
+            exciter: 0.50,
+            body: 0.60,
+            sympathy_send: 0.50,
+            pitch_glide: 0.50,
+            pan: -0.15,
+            priority: 6,
+            role: Role::Colotomic,
+        },
+        VoicePersonality {
+            // Dayan mid membrane on the fifth.
+            base_size: 0.45,
+            scale_degree: 4,
+            octave: 1,
+            material_bias: 0.08,
+            mode_ratio_offset: -0.02,
+            exciter: 0.70,
+            body: 0.45,
+            sympathy_send: 0.40,
+            pitch_glide: 0.15,
+            pan: 0.15,
+            priority: 5,
+            role: Role::Foundation,
+        },
+        VoicePersonality {
+            // High tabla, kotekan upper (major third):
+            // integer-ratio-leaning modes (small negative offset
+            // counteracts the material stretch).
+            base_size: 0.30,
+            scale_degree: 2,
+            octave: 2,
+            material_bias: 0.15,
+            mode_ratio_offset: -0.03,
+            exciter: 0.85,
+            body: 0.30,
+            sympathy_send: 0.35,
+            pitch_glide: 0.05,
+            pan: -0.40,
+            priority: 4,
+            role: Role::KotekanUpper,
+        },
+        VoicePersonality {
+            // Rim click (kinar), kotekan lower (fourth).
+            base_size: 0.15,
+            scale_degree: 3,
+            octave: 2,
+            material_bias: 0.30,
+            mode_ratio_offset: 0.04,
+            exciter: 0.95,
+            body: 0.08,
+            sympathy_send: 0.15,
+            pitch_glide: 0.0,
+            pan: 0.40,
+            priority: 4,
+            role: Role::KotekanLower,
+        },
+        VoicePersonality {
+            // Tuned tongue/key (minor sixth).
+            base_size: 0.28,
+            scale_degree: 5,
+            octave: 2,
+            material_bias: 0.40,
+            mode_ratio_offset: 0.05,
+            exciter: 0.78,
+            body: 0.18,
+            sympathy_send: 0.30,
+            pitch_glide: 0.04,
+            pan: 0.20,
+            priority: 2,
+            role: Role::Key,
+        },
+        VoicePersonality {
+            // High metal shimmer (major seventh), manjira-like.
+            base_size: 0.18,
+            scale_degree: 6,
+            octave: 3,
+            material_bias: 0.55,
+            mode_ratio_offset: 0.10,
+            exciter: 0.55,
+            body: 0.26,
+            sympathy_send: 0.30,
+            pitch_glide: 0.05,
+            pan: -0.10,
+            priority: 1,
+            role: Role::Shimmer,
+        },
+    ],
+};
+
 #[derive(Clone, Copy, Debug)]
 pub struct MacroValues {
     pub tune: f32,
@@ -1591,6 +1703,18 @@ mod tests {
     }
 
     #[test]
+    fn tabla_kit_levels_pitches_and_sympathy() {
+        // Phase 12 (Indian slice): Tabla in its home tuning
+        // (Mayamalavagowla, cents 0/100/400/500/700/800/1100).
+        let maya = Tuning::new(55.0, &[0, 100, 400, 500, 700, 800, 1100]).unwrap();
+        assert_kit_pitches(&TABLA_KIT, maya, [55.0, 164.8, 277.2, 293.7, 349.2, 830.6]);
+        // Measured 2026-12-18: solo peaks -23/-25/-26/-23/-21/-22
+        // dBFS, worst case -9.6 dBFS, faintest sympathy ~5.4e-4
+        // against 0.074 struck.
+        measure_kit(&TABLA_KIT, maya, [55.0, 164.8, 349.2]);
+    }
+
+    #[test]
     fn unstruck_voices_ring_sympathetically() {
         // Spec 4.3.4: one hit makes the other voices ring faintly, from
         // the very first hit (idle configuration), at a level well under
@@ -2085,6 +2209,76 @@ mod tests {
                     engine
                         .set_tuning(if wood { ionian } else { slendro })
                         .unwrap();
+                    engine.set_macros(macros).unwrap();
+                }
+                if sample % 11_948 == 0 {
+                    for voice in 0..VOICE_COUNT {
+                        engine
+                            .trigger_voice_with_velocity(voice, 255, 0.25, &mut random)
+                            .unwrap();
+                    }
+                }
+                let (left, right) = engine.next_sample();
+                assert!(
+                    left.is_finite() && right.is_finite(),
+                    "tune={tune}: non-finite output at sample {sample}"
+                );
+                peak = peak.max(left.abs()).max(right.abs());
+            }
+            assert!(peak < 0.5, "tune={tune}, peak={peak}");
+        }
+    }
+
+    #[test]
+    fn cycling_all_five_kits_stays_finite() {
+        // Phases 9-12: every culture kit switch (with its home
+        // tuning) while all voices retrigger each step, at Tune
+        // center and both extremes. Guards the coefficient-slew
+        // NaN class across every kit pair in the cycle.
+        let sample_rate = 95_586.0;
+        let kits: [(&KitDefinition, Tuning); 5] = [
+            (
+                &METAL_KIT,
+                Tuning::new(55.0, &[0, 240, 480, 720, 960]).unwrap(),
+            ),
+            (
+                &WOOD_BLIP_KIT,
+                Tuning::new(55.0, &[0, 200, 400, 500, 700, 900, 1100]).unwrap(),
+            ),
+            (
+                &TAIKO_KANE_KIT,
+                Tuning::new(55.0, &[0, 200, 300, 700, 800]).unwrap(),
+            ),
+            (
+                &SKIN_KIT,
+                Tuning::new(55.0, &[0, 100, 400, 500, 700, 800, 1000]).unwrap(),
+            ),
+            (
+                &TABLA_KIT,
+                Tuning::new(55.0, &[0, 100, 400, 500, 700, 800, 1100]).unwrap(),
+            ),
+        ];
+        for tune in [0.0, 0.5, 1.0] {
+            let mut memory = memory();
+            let mut engine = KitEngine::<6>::new(sample_rate, &mut memory, &METAL_KIT).unwrap();
+            let macros = MacroValues {
+                tune,
+                material: 0.55,
+                strike: 0.55,
+                sympathy_body: 0.65,
+                decay: 0.65,
+                ombak: 0.25,
+            };
+            engine.set_macros(macros).unwrap();
+            engine.set_width(0.6).unwrap();
+            let mut random = TestRandom::new(0xC0FFEE + tune.to_bits() as u64);
+            let mut peak = 0.0f32;
+            // Two full cycles through all five kits, 1 s each.
+            for sample in 0..(sample_rate as u64 * 10) {
+                let (kit, tuning) = kits[(sample / 95_586) as usize % kits.len()];
+                if sample % 96 == 0 {
+                    engine.set_kit(kit).unwrap();
+                    engine.set_tuning(tuning).unwrap();
                     engine.set_macros(macros).unwrap();
                 }
                 if sample % 11_948 == 0 {
