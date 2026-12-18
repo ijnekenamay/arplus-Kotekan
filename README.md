@@ -64,13 +64,19 @@ make flash-dfu-groovebox   # flash groovebox firmware via DFU
 
 A prebuilt groovebox image for the Daisy Patch SM is committed at the
 repository root: [`kotekan-groovebox.bin`](kotekan-groovebox.bin)
-(109,720 bytes, built 2026-12-18 with the `groovebox` feature only;
+(109,824 bytes, built 2026-12-18 with the `groovebox` feature only;
 SHA-256
-`623074bd7f4f1873ed69284051f95b96c5bb303af8049a1e97ca21be9e94e2d4`).
-This image halves the mix gain (-6 dB) and soft-limits the kit
-output (identity below 0.15, asymptote 0.25) after the first
-hardware audition came out loud and distorted; measured
-worst-case peak at the Patch SM sample rate is now 0.18.
+`f8f6d6ac1264b3b08418f8af6b85cd6d0efcc51a12f92b5213eb3589a2e14e4f`).
+Hardware round 7: analysis of the owner's recording showed
+~750 Hz periodicity dominating (72% of energy in 500-1000 Hz)
+= the whole 128-frame DMA buffer repeating, i.e. audio ISR
+overrun at 95,586 Hz, heard as beepy distortion. The kit
+engine now runs at half rate (47,793 Hz) with linear
+interpolation up to the hardware rate, halving DSP cost.
+Low-register trim deepened (55 Hz voice about -4 dB more,
+30 Hz output high-pass) while overall mix went slightly up
+(owner: volume was about right/slightly small) and the
+output limiter knee rose so it waveshapes less.
 Flash it to internal flash at `0x08000000`, e.g. via DFU:
 `dfu-util -a 0 -s 0x08000000:leave -D kotekan-groovebox.bin -d ,0483:df11`,
 or rebuild and flash in one step with `make flash-groovebox` /

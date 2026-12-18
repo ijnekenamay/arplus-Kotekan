@@ -48,15 +48,19 @@ const MUTE_DAMP_SECONDS: f32 = 0.04;
 /// decay/sympathy/sample-rate, and a 5 ms noise burst rings
 /// audibly above -40 dBFS. A cubic soft limiter on the voice output is
 /// the final safety net (also bounds the sympathy loop).
-const EXTERNAL_BASE_GAIN: f32 = 0.08;
+const EXTERNAL_BASE_GAIN: f32 = 0.16;
 const EXTERNAL_BUDGET_COEF: f32 = 400.0;
 /// Voice-output soft limiter threshold: output saturates smoothly at
 /// 2/3 of this. Solo hits peak near 0.1, so normal playing is
 /// untouched; only external-drive/sympathy extremes compress.
 const VOICE_SOFT_LIMIT: f32 = 0.7;
 /// Low-register gain trim reference: voices at/above this pitch are
-/// untrimmed; below it the trim falls as sqrt(f / reference), floored
-/// at 0.6. Measured 2026-12-18 (low-band clipping report): solo low
+/// untrimmed; below it the trim falls as (f / reference)^0.75,
+/// floored at 0.42. Hardware round 7 (2026-12-18) raised the
+/// reference 110 -> 160 Hz and deepened the curve after the
+/// owner still heard loud, distorted lows on the Patch SM:
+/// at 55 Hz the trim is now ~0.45 (was 0.71, about -4 dB more)
+/// and the 110 Hz foundation is trimmed too (~0.76). Measured 2026-12-18 (low-band clipping report): solo low
 /// voices peak only around -25 dBFS and the soft limiter is inactive,
 /// but 97% of a 55 Hz hit's energy sits in the fundamental band and
 /// <120 Hz carried 61% of the groove demo's energy. After peak
@@ -64,15 +68,19 @@ const VOICE_SOFT_LIMIT: f32 = 0.7;
 /// playback systems, masking the partials that carry pitch and attack.
 /// Trimming the low register (and its body contribution, below)
 /// restores balance without touching mid/high voices.
-const LOW_TRIM_REFERENCE_HZ: f32 = 110.0;
-const LOW_TRIM_FLOOR: f32 = 0.6;
+const LOW_TRIM_REFERENCE_HZ: f32 = 160.0;
+const LOW_TRIM_FLOOR: f32 = 0.42;
 
 fn low_register_trim(frequency: f32) -> f32 {
-    libm::sqrtf((frequency / LOW_TRIM_REFERENCE_HZ).clamp_f32(0.0, 1.0)).max(LOW_TRIM_FLOOR)
+    libm::powf(
+        (frequency / LOW_TRIM_REFERENCE_HZ).clamp_f32(0.0, 1.0),
+        0.75,
+    )
+    .max(LOW_TRIM_FLOOR)
 }
 
 fn low_body_scale(frequency: f32) -> f32 {
-    (frequency / LOW_TRIM_REFERENCE_HZ).clamp_f32(0.5, 1.0)
+    (frequency / LOW_TRIM_REFERENCE_HZ).clamp_f32(0.35, 1.0)
 }
 const LN_1000: f32 = 6.907_755;
 const LN_2: f32 = core::f32::consts::LN_2;
@@ -812,7 +820,7 @@ impl<const MODES: usize> Percussion<MODES> {
             (0.12 + parameters.strike * 0.42) * (0.55 + 0.45 * libm::sqrtf(amplitude_scale));
         let alpha = (brightness * (0.7 + 0.3 * self.strike_brightness)).clamp_f32(0.05, 0.85);
         let compensation = libm::sqrtf((2.0 - alpha) / alpha).min(2.4);
-        let direct = parameters.strike * parameters.strike * 0.04;
+        let direct = parameters.strike * parameters.strike * 0.015;
         let mut lowpass = 0.0;
         for (index, sample) in burst.iter_mut().take(burst_length).enumerate() {
             let noise = bounded_normal(random)?;
@@ -839,13 +847,13 @@ impl<const MODES: usize> Percussion<MODES> {
         // physical contact without low-band energy. Level is
         // velocity-proportional and deliberately small (~0.01 peak
         // at full velocity against a ~0.1 solo-voice peak).
-        let noise_length = ((self.sample_rate * 0.003) as usize).clamp(16, 256);
+        let noise_length = ((self.sample_rate * 0.0015) as usize).clamp(16, 144);
         // Contact noise is a kit trait (Wood driest/loudest, Metal
         // quietest); the clamp scales with it but stays bounded so
         // the attack crest cannot run away.
         let noise_level =
-            0.011 * parameters.noise * libm::sqrtf(amplitude_scale) * articulation.attack;
-        let noise_clamp = (0.018 * parameters.noise).clamp_f32(0.006, 0.036);
+            0.0065 * parameters.noise * libm::sqrtf(amplitude_scale) * articulation.attack;
+        let noise_clamp = (0.011 * parameters.noise).clamp_f32(0.004, 0.022);
         let mut noise_lp = 0.0;
         // Recursive envelope instead of expf per sample: a trigger
         // fills up to 256 noise samples inside the audio
@@ -1693,7 +1701,7 @@ impl<const MODES: usize> Percussion<MODES> {
             // only mode 0 below the reference pitch rebalances
             // toward the partials without thinning mid/high voices.
             let fundamental_trim = if index == 0 {
-                0.75 + 0.25 * (self.target_frequency / LOW_TRIM_REFERENCE_HZ).clamp_f32(0.0, 1.0)
+                0.55 + 0.45 * (self.target_frequency / LOW_TRIM_REFERENCE_HZ).clamp_f32(0.0, 1.0)
             } else {
                 1.0
             };

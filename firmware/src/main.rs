@@ -140,6 +140,15 @@ mod app {
         external_gate: ExternalExcitationGate,
         sample_cursor: u64,
         last_activity_tick: u64,
+        /// Previous half-rate engine output for linear
+        /// interpolation up to the hardware rate (round 7:
+        /// recording analysis showed ~750 Hz periodicity =
+        /// whole 128-frame DMA buffer repeating, i.e. the
+        /// audio ISR overrunning at 95,586 Hz; the kit engine
+        /// is ~4.8x the legacy DSP cost on host bench. Running
+        /// the engine at SAMPLE_RATE/2 halves that cost; the
+        /// kit lowpass cutoffs are <= 9 kHz so little is lost).
+        prev_output: (f32, f32),
     }
 
     #[cfg(feature = "groovebox")]
@@ -233,8 +242,11 @@ mod app {
             // the block budget and freeze the panel (excess stays
             // queued for the next block, ~0.67 ms later).
             let mut applied_triggers = 0_usize;
-            for (offset, sample) in buffer.iter_mut().enumerate() {
-                let current_sample = self.sample_cursor + offset as u64;
+            // Half-rate engine: one engine sample per output pair,
+            // linearly interpolated. Triggers due within the pair
+            // land on the pair (<=1 hardware sample early).
+            for (pair_index, pair) in buffer.chunks_exact_mut(2).enumerate() {
+                let current_sample = self.sample_cursor + (pair_index * 2 + 1) as u64;
                 while applied_triggers < 8
                     && self.pending_len > 0
                     && self.pending[0].trigger.sample <= current_sample
@@ -283,10 +295,19 @@ mod app {
                 // can re-trigger misdetection). Only inject after
                 // the first half second.
                 if external_open && self.sample_cursor > (SAMPLE_RATE / 2) as u64 {
-                    let excitation = self.external_gate.process_sample(sample.0);
+                    // Decimate the input pair by averaging.
+                    let excitation = self
+                        .external_gate
+                        .process_sample((pair[0].0 + pair[1].0) * 0.5);
                     self.engine.inject_external_excitation(excitation);
                 }
-                *sample = self.engine.next_sample();
+                let current = self.engine.next_sample();
+                pair[0] = (
+                    (self.prev_output.0 + current.0) * 0.5,
+                    (self.prev_output.1 + current.1) * 0.5,
+                );
+                pair[1] = current;
+                self.prev_output = current;
             }
             // Startup mute + fade-in: the first ~0.25 s after audio
             // start is silent, then gain ramps over ~0.25 s, so a
@@ -494,6 +515,7 @@ mod app {
             );
             core::ptr::write(core::ptr::addr_of_mut!((*slot).sample_cursor), 0);
             core::ptr::write(core::ptr::addr_of_mut!((*slot).last_activity_tick), 0);
+            core::ptr::write(core::ptr::addr_of_mut!((*slot).prev_output), (0.0, 0.0));
         }
         // SAFETY: the engine field is written once, here, during
         // init; the other GrooveboxAudio fields were written above.
@@ -501,7 +523,12 @@ mod app {
             &mut *core::ptr::addr_of_mut!((*slot).engine)
                 .cast::<MaybeUninit<KitEngine<'static, 6>>>()
         };
-        match KitEngine::<6>::init_in_place(engine_slot, SAMPLE_RATE as f32, memory, &METAL_KIT) {
+        match KitEngine::<6>::init_in_place(
+            engine_slot,
+            (SAMPLE_RATE / 2) as f32,
+            memory,
+            &METAL_KIT,
+        ) {
             Ok(engine) => {
                 if engine.set_macros(MacroValues::default()).is_err() {
                     defmt::error!("Failed to initialize groovebox macros");

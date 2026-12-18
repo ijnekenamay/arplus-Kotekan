@@ -679,3 +679,31 @@ three recommended parameters as a separate batch.
   New bin 109,720 B SHA-256
   623074bd7f4f1873ed69284051f95b96c5bb303af8049a1e97ca21be9e94e2d4.
   Hardware retest pending; start with volume down, raise slowly.
+
+- [fact] Hardware round 7 (2026-12-18): owner recording
+  (15.5 s AAC) analyzed: peak 0.88, RMS 0.06, no clipping/DC;
+  72% of energy in 500-1000 Hz, dominant ~758-770 Hz all
+  through, autocorr lag 64 samples at 48 kHz (750 Hz) =
+  128-frame DMA buffer repeat period at 95,586 Hz (747 Hz).
+  Conclusion: audio ISR overrun repeating the DMA buffer,
+  heard as beepy distortion; host renders have only ~9% in
+  500-1000 Hz and ~55% below 250 Hz vs recording 8.5%.
+  Kit engine host bench 1078 ns/sample vs legacy 225 (4.8x).
+  Fix: engine at half rate 47,793 Hz + linear interpolation
+  in firmware (trigger timing <=1 hw sample early, external
+  input pair-averaged); low trim reference 160 Hz exponent
+  0.75 floor 0.42, fundamental trim 0.55+0.45x, body scale
+  floor 0.35, DC blocker 12->30 Hz, bus 110 Hz weight 0.65,
+  BUS_SEND 0.6->0.95 and EXTERNAL_BASE_GAIN 0.08->0.16 to
+  compensate sympathy/burst audibility; MIX_GAIN 0.675->0.78
+  (owner: volume about right/slightly small), limiter
+  0.16/0.28; mechanical noise halved length/level, direct
+  excitation 0.04->0.015. Host groove (120 BPM dense pattern,
+  demo macros): peak 0.076-0.109, RMS 0.0048-0.0084,
+  <120 Hz share 13.9-18.8% (was 18.5-24.1%), max sample jump
+  <=0.0118; worst case low share <=24.7%. New test
+  hardware_low_band_is_bounded. Tests control 117, dsp 113,
+  groovebox 161. Load 109,820/122,880, stack gate OK.
+  New bin 109,824 B SHA-256 f8f6d6ac1264b3b08418f8af6b85cd6d0efcc51a12f92b5213eb3589a2e14e4f.
+  Hardware retest pending: if beep persists, ask for a new
+  recording; cannot verify CPU headroom without hardware.

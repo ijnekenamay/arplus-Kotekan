@@ -6,6 +6,23 @@ backwards compatibility.
 
 ## Unreleased
 
+* Kotekan: hardware round 7 — owner recording analysis: ~750 Hz
+  periodicity dominating (72% of energy in 500-1000 Hz, autocorr
+  lag 64 at 48 kHz) = whole 128-frame DMA buffer repeating from
+  audio ISR overrun at 95,586 Hz (kit engine ~4.8x legacy DSP
+  cost on host bench), heard as beepy/cheap distortion; lows in
+  the recording were only ~8.5% of energy (host renders ~55%),
+  so the beep, not low level, was the defect. Fix: kit engine
+  runs at half rate (47,793 Hz) with linear interpolation to the
+  hardware rate; deeper low-register trim (reference 110->160 Hz,
+  55 Hz trim 0.71->0.45, fundamental/body scaling, 30 Hz output
+  high-pass, 110 Hz sympathy-bus mode weight 1.0->0.65);
+  overall mix slightly up (0.675->0.78, owner volume was about
+  right/slightly small) and limiter knee/ceiling raised
+  (0.15/0.25 -> 0.16/0.28) to reduce waveshaping; mechanical
+  noise and direct excitation softened. New
+  `kotekan-groovebox.bin` (109,824 bytes).
+
 * Kotekan: hardware round 6 — first real sound on hardware
   (trigger reacts, groove plays) but loud and distorted.
   Gain staging fix: kit mix gain halved 1.35 -> 0.675 (-6 dB),

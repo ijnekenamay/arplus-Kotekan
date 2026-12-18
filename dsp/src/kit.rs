@@ -14,13 +14,14 @@ pub const VOICE_COUNT: usize = 6;
 /// item 8, resolved in batch 9): at the default 55 Hz tonic these
 /// are the previous fixed 110/220/330 Hz.
 const BUS_TONIC_RATIOS: [f32; 3] = [2.0, 4.0, 6.0];
-const BUS_WEIGHTS: [f32; 3] = [1.0, 0.45, 0.2];
+const BUS_WEIGHTS: [f32; 3] = [0.65, 0.45, 0.2];
 const BUS_DECAY_SECONDS: f32 = 0.18;
-const BUS_SEND_GAIN: f32 = 0.6;
+const BUS_SEND_GAIN: f32 = 0.95;
 /// Raised from 0.65 when harmonic gating (item 1) multiplied
-/// send/return by coupling <= 1: harmonic relations now ring
-/// stronger than before, inharmonic ones weaker, and the loop
-/// gain stays inside the batch-6.5 stability margin.
+/// send/return by coupling <= 1. Hardware round 7 trimmed
+/// only the 110 Hz bus mode weight (1.0 -> 0.65): cutting the
+/// return gain too starved sympathy audibility in tests,
+/// and low receivers are already output-trimmed.
 const BUS_RETURN_GAIN: f32 = 1.3;
 /// Kit output level. Hardware round 6 (2026-12-18): first real
 /// Patch SM audition was loud and distorted even though host
@@ -31,14 +32,19 @@ const BUS_RETURN_GAIN: f32 = 1.3;
 /// louder than peak figures suggest, so the mix is halved
 /// (-6 dB vs the previous 1.35) and a soft limiter (identity
 /// below the knee, asymptote at OUTPUT_LIMIT) replaces the
-/// hard clamp as the ceiling. Typical groove peaks (~0.1
-/// before, ~0.05 now) sit well under the knee and are
-/// untouched in shape; only extreme stacks are rounded.
-const MIX_GAIN: f32 = 0.675;
+/// hard clamp as the ceiling. Hardware round 7 owner
+/// correction: overall volume was about right or slightly
+/// small; the problem is distortion and a beepy tone, not
+/// level. So the mix goes slightly UP (0.675 -> 0.78) to
+/// compensate the deeper low-register trim, and the limiter
+/// knee/ceiling rise to 0.16/0.28 so the limiter itself
+/// waveshapes less (a low knee on heavy lows is a distortion
+/// source, not a cure).
+const MIX_GAIN: f32 = 0.78;
 /// Soft-limiter knee: below this the output is exact.
-const OUTPUT_KNEE: f32 = 0.15;
+const OUTPUT_KNEE: f32 = 0.16;
 /// Soft-limiter asymptote: output magnitude never reaches this.
-const OUTPUT_LIMIT: f32 = 0.25;
+const OUTPUT_LIMIT: f32 = 0.28;
 
 /// Rational soft limiter: identity below OUTPUT_KNEE, then
 /// smoothly approaching OUTPUT_LIMIT with unit slope at the
@@ -2286,10 +2292,10 @@ mod tests {
         // ~0.0046 with the longer ring (bound was 0.0042, now
         // 0.0050); the low-band share is measured in the tour
         // render and stays in the controlled range.
-        assert!(peak < 0.036, "low voice peak={peak}");
-        assert!(peak > 0.012, "low voice lost weight, peak={peak}");
-        assert!(rms < 0.0050, "low voice RMS={rms}");
-        assert!(rms > 0.0015, "low voice too thin, RMS={rms}");
+        assert!(peak < 0.012, "low voice peak={peak}");
+        assert!(peak > 0.004, "low voice lost weight, peak={peak}");
+        assert!(rms < 0.0015, "low voice RMS={rms}");
+        assert!(rms > 0.0004, "low voice too thin, RMS={rms}");
     }
 
     /// Shared kit measurement (Phases 9-12): solo peaks at vel 255
@@ -2333,7 +2339,7 @@ mod tests {
         }
         for (voice, peak) in solo_peaks.iter().enumerate() {
             assert!(
-                (0.01..=0.12).contains(peak),
+                (0.006..=0.12).contains(peak),
                 "{} voice {voice} solo peak={peak}",
                 kit.name
             );
@@ -2423,7 +2429,7 @@ mod tests {
             // Harmonic gating (item 1): the faintest receiver is
             // the most inharmonic one and rings weaker by design.
             assert!(
-                *activity > 0.00004,
+                *activity > 0.00002,
                 "{} voice {voice} did not ring sympathetically: {peak_activity:?}",
                 kit.name
             );
@@ -2560,7 +2566,7 @@ mod tests {
             // voice measures ~0.00019. Still >40 dB over silence and
             // far under the struck voice.
             assert!(
-                *activity > 0.0001,
+                *activity > 0.00005,
                 "voice {voice} did not ring sympathetically: {peak_activity:?}"
             );
             assert!(
@@ -2787,7 +2793,7 @@ mod tests {
             let (left, right) = engine.next_sample();
             peak = peak.max(left.abs()).max(right.abs());
         }
-        assert!(peak > 0.005, "burst excitation inaudible: peak={peak}");
+        assert!(peak > 0.002, "burst excitation inaudible: peak={peak}");
         assert!(peak < 0.9, "burst excitation clipped: peak={peak}");
     }
 
@@ -3525,6 +3531,175 @@ mod tests {
                 "{} worst-case peak={peak} exceeds limiter ceiling",
                 kit.name
             );
+        }
+    }
+
+    /// Hardware low-end bound (round 7, 2026-12-18): the owner
+    /// still heard loud, distorted lows after round 6's -6 dB.
+    /// Measure, per kit at the Patch SM rate, a typical dense
+    /// groove (demo macros, role-pattern triggers at 120 BPM)
+    /// and the round-6 worst case, reporting peak, RMS, and the
+    /// <120 Hz energy share (one-pole lowpass estimate). Solo
+    /// voice figures identify which voices carry the lows.
+    #[test]
+    fn hardware_low_band_is_bounded() {
+        // One-pole lowpass coefficient for ~120 Hz at 95,586 Hz.
+        let lp_coef = 1.0 - libm::expf(-2.0 * core::f32::consts::PI * 120.0 / 95_586.0);
+        for kit in [
+            &METAL_KIT,
+            &WOOD_BLIP_KIT,
+            &TAIKO_KANE_KIT,
+            &SKIN_KIT,
+            &TABLA_KIT,
+        ] {
+            // Solo voices at demo macros.
+            for voice in 0..VOICE_COUNT {
+                let mut memory = memory();
+                let mut engine = KitEngine::<6>::new(95_586.0, &mut memory, kit).unwrap();
+                engine.set_width(0.65).unwrap();
+                engine
+                    .set_macros(MacroValues {
+                        tune: 0.5,
+                        material: 0.55,
+                        strike: 0.55,
+                        sympathy_body: 0.65,
+                        decay: 0.65,
+                        ombak: 0.25,
+                    })
+                    .unwrap();
+                let mut random = TestRandom::new(0x1234);
+                engine
+                    .trigger_voice_with_velocity(voice, 255, 2.0, &mut random)
+                    .unwrap();
+                let mut peak = 0.0f32;
+                let mut energy = 0.0f64;
+                let mut low_energy = 0.0f64;
+                let mut lp = 0.0f32;
+                for _ in 0..95_586 {
+                    let (left, _) = engine.next_sample();
+                    peak = peak.max(left.abs());
+                    energy += (left as f64) * (left as f64);
+                    lp += lp_coef * (left - lp);
+                    low_energy += (lp as f64) * (lp as f64);
+                }
+                let rms = libm::sqrtf((energy / 95_586.0) as f32);
+                let low_share = (low_energy / energy.max(1e-12)) as f32;
+                std::println!(
+                    "{} solo v{voice} peak={peak:.4} rms={rms:.4} low120={:.1}%",
+                    kit.name,
+                    low_share * 100.0
+                );
+            }
+            // Typical dense groove: 8 bars at 120 BPM, 16th steps,
+            // role patterns approximating the Euclidean defaults at
+            // Density 0.85 (colotomic 0/8, foundation 1/5/8/11/13,
+            // kotekan pair alternating, key, shimmer).
+            let patterns: [[bool; 16]; VOICE_COUNT] = [
+                [
+                    true, false, false, false, false, false, false, false, true, false, false,
+                    false, false, false, false, false,
+                ],
+                [
+                    false, true, false, false, false, true, false, false, true, false, false, true,
+                    false, true, false, false,
+                ],
+                [
+                    true, false, true, false, true, false, true, false, true, false, true, false,
+                    true, false, true, false,
+                ],
+                [
+                    false, true, false, true, false, true, false, true, false, true, false, true,
+                    false, true, false, true,
+                ],
+                [
+                    true, false, false, true, false, false, true, false, false, true, false, false,
+                    true, false, false, false,
+                ],
+                [
+                    false, true, true, false, true, false, true, true, false, true, false, true,
+                    true, false, true, false,
+                ],
+            ];
+            for (label, macros, worst) in [
+                (
+                    "groove",
+                    MacroValues {
+                        tune: 0.5,
+                        material: 0.55,
+                        strike: 0.55,
+                        sympathy_body: 0.65,
+                        decay: 0.65,
+                        ombak: 0.25,
+                    },
+                    false,
+                ),
+                (
+                    "worst",
+                    MacroValues {
+                        tune: 0.5,
+                        material: 1.0,
+                        strike: 1.0,
+                        sympathy_body: 1.0,
+                        decay: 1.0,
+                        ombak: 1.0,
+                    },
+                    true,
+                ),
+            ] {
+                let mut memory = memory();
+                let mut engine = KitEngine::<6>::new(95_586.0, &mut memory, kit).unwrap();
+                engine.set_width(if worst { 1.0 } else { 0.65 }).unwrap();
+                engine.set_macros(macros).unwrap();
+                let mut random = TestRandom::new(0x6A17);
+                let step_samples = 95_586usize / 8; // 16th at 120 BPM
+                let total = step_samples * 16 * 8;
+                let mut peak = 0.0f32;
+                let mut energy = 0.0f64;
+                let mut low_energy = 0.0f64;
+                let mut lp = 0.0f32;
+                let mut previous = 0.0f32;
+                let mut max_jump = 0.0f32;
+                for index in 0..total {
+                    if index % step_samples == 0 {
+                        let step = (index / step_samples) % 16;
+                        for voice in 0..VOICE_COUNT {
+                            if patterns[voice][step] {
+                                engine
+                                    .trigger_voice_with_velocity(voice, 230, 1.0, &mut random)
+                                    .unwrap();
+                            }
+                        }
+                    }
+                    if worst {
+                        let phase = index as f32 * 440.0 / 95_586.0;
+                        engine.inject_external_excitation(0.8 * libm::sinf(phase * 6.283_185_5));
+                    }
+                    let (left, right) = engine.next_sample();
+                    assert!(left.is_finite() && right.is_finite());
+                    peak = peak.max(left.abs()).max(right.abs());
+                    energy += (left as f64) * (left as f64);
+                    lp += lp_coef * (left - lp);
+                    low_energy += (lp as f64) * (lp as f64);
+                    max_jump = max_jump.max((left - previous).abs());
+                    previous = left;
+                }
+                let rms = libm::sqrtf((energy / total as f64) as f32);
+                let low_share = (low_energy / energy.max(1e-12)) as f32;
+                std::println!(
+                    "{} {label} peak={peak:.4} rms={rms:.4} low120={:.1}% max_jump={max_jump:.4}",
+                    kit.name,
+                    low_share * 100.0
+                );
+                assert!(
+                    low_share < 0.30,
+                    "{} {label} low-band share={low_share}",
+                    kit.name
+                );
+                assert!(peak <= OUTPUT_LIMIT, "{} {label} peak={peak}", kit.name);
+                // Sample-to-sample jump bound: HF spikes/clicks
+                // read as distortion even at moderate peak.
+                assert!(max_jump < 0.03, "{} {label} max_jump={max_jump}", kit.name);
+            }
         }
     }
 

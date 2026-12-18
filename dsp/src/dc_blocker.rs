@@ -5,9 +5,11 @@
 
 /// Legacy pole, tuned by ear at 48 kHz (cutoff about 38 Hz).
 const POLE: f32 = 0.995;
-/// Cutoff for the kit output blocker. Low enough to leave the colotomic
-/// fundamental (~69 Hz) alone, high enough to remove body/bus DC drift.
-const KIT_CUTOFF_HZ: f32 = 12.0;
+/// Cutoff for the kit output blocker. Raised 12 -> 30 Hz in
+/// hardware round 7 as a gentle high-pass against sub/low boom
+/// (about -1.5 dB at 55 Hz, more below), still leaving the
+/// colotomic fundamental audible.
+const KIT_CUTOFF_HZ: f32 = 30.0;
 
 #[derive(Debug, defmt::Format)]
 pub struct DCBlocker {
