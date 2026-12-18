@@ -75,6 +75,12 @@ impl RingBuffer {
         a + (b - a) * fraction
     }
 
+    /// Zero the buffer with a plain fill (no volatile writes), for
+    /// bringing a muted voice to rest in the audio callback.
+    pub fn clear(&mut self) {
+        self.buffer.fill(0.0);
+    }
+
     pub fn reset(&mut self) {
         for x in self.buffer.iter_mut() {
             unsafe {

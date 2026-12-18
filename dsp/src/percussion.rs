@@ -23,6 +23,12 @@ const MODAL_PEAK: f32 = 0.4;
 /// and the voice's body amount. Peak-normalized, so the body balance no
 /// longer depends on pitch (previously ~32x at 95 Hz, ~3x at 960 Hz).
 const BODY_PEAK_GAIN: f32 = 3.0;
+/// Gate-off hand mute (spec 4.3.3): output fades over this many seconds
+/// while the internal resonance is damped to rest over
+/// `MUTE_DAMP_SECONDS`, instead of the previous one-sample zeroing that
+/// clicked and left the resonance running inaudibly.
+const MUTE_FADE_SECONDS: f32 = 0.003;
+const MUTE_DAMP_SECONDS: f32 = 0.04;
 const LN_1000: f32 = 6.907_755;
 const LN_2: f32 = core::f32::consts::LN_2;
 const TWO_PI: f32 = 2.0 * core::f32::consts::PI;
@@ -154,6 +160,19 @@ impl ModalMode {
         self.y1 = output;
         output
     }
+
+    /// Scale the state toward rest (hand mute). Multiplying y1/y2 by a
+    /// factor below 1 each sample is equivalent to shrinking the pole
+    /// radius by that factor.
+    pub(crate) fn damp(&mut self, factor: f32) {
+        self.y1 *= factor;
+        self.y2 *= factor;
+    }
+
+    pub(crate) fn rest(&mut self) {
+        self.y1 = 0.0;
+        self.y2 = 0.0;
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -177,6 +196,16 @@ impl Allpass {
         self.x1 = input;
         self.y1 = output;
         output
+    }
+
+    fn damp(&mut self, factor: f32) {
+        self.x1 *= factor;
+        self.y1 *= factor;
+    }
+
+    fn rest(&mut self) {
+        self.x1 = 0.0;
+        self.y1 = 0.0;
     }
 }
 
@@ -204,6 +233,15 @@ pub struct Percussion<const MODES: usize = 6> {
     sympathy_scale: f32,
     gate_remaining: usize,
     triggered: bool,
+    /// 0 = muted, 1 = gate open; output gain is sin^2(pi/2 * phase) so
+    /// both ends of the fade have zero slope.
+    gain_phase: f32,
+    gain_step: f32,
+    damp_factor: f32,
+    damp_scale: f32,
+    damp_scale_step: f32,
+    mute_samples: usize,
+    rested: bool,
     detune_sign: f32,
 }
 
@@ -241,6 +279,13 @@ impl<const MODES: usize> Percussion<MODES> {
             sympathy_scale: 0.0,
             gate_remaining: 0,
             triggered: false,
+            gain_phase: 0.0,
+            gain_step: 1.0 / (MUTE_FADE_SECONDS * sample_rate),
+            damp_factor: libm::expf(-LN_1000 / (MUTE_DAMP_SECONDS * sample_rate)),
+            damp_scale: 1.0,
+            damp_scale_step: libm::expf(-1.0 / (0.01 * sample_rate)),
+            mute_samples: 0,
+            rested: true,
             detune_sign: 1.0,
         })
     }
@@ -325,6 +370,14 @@ impl<const MODES: usize> Percussion<MODES> {
         }
         self.gate_remaining = libm::roundf(gate_seconds * self.sample_rate) as usize;
         self.triggered = true;
+        if self.rested && gate_seconds > 0.0 {
+            // State is at rest, so opening the gate instantly cannot
+            // click; this keeps the attack of a hit after a mute intact.
+            self.gain_phase = 1.0;
+        }
+        self.damp_scale = 1.0;
+        self.mute_samples = 0;
+        self.rested = false;
         Ok(())
     }
 
@@ -346,6 +399,9 @@ impl<const MODES: usize> Percussion<MODES> {
         self.glide_remaining = 0;
         self.write_delay = self.target_delay;
         self.gate_remaining = usize::MAX;
+        self.gain_phase = 1.0;
+        self.damp_scale = 1.0;
+        self.rested = false;
     }
 
     fn configure(
@@ -406,8 +462,10 @@ impl<const MODES: usize> Percussion<MODES> {
             320.0 * (1.0 - libm::expf(-LN_1000 / (self.sample_rate * decay_seconds)));
     }
 
-    /// Advance the resonators by one sample, returning silence after the gate
-    /// expires while allowing the internal resonance to continue.
+    /// Advance the resonators by one sample. After the gate expires the
+    /// voice is hand-muted (spec 4.3.3): the output fades over
+    /// `MUTE_FADE_SECONDS` and the internal resonance is damped to rest,
+    /// so re-triggering does not resurrect the old ring.
     pub fn next_sample(&mut self) -> f32 {
         if self.glide_remaining > 0 {
             if self.glide_remaining < self.glide_samples {
@@ -418,11 +476,21 @@ impl<const MODES: usize> Percussion<MODES> {
             self.write_delay = self.target_delay;
         }
 
+        let gate_open = self.gate_remaining > 0;
+        if self.gate_remaining != usize::MAX {
+            self.gate_remaining = self.gate_remaining.saturating_sub(1);
+        }
+        if gate_open {
+            self.gain_phase = (self.gain_phase + self.gain_step).min(1.0);
+        } else {
+            self.gain_phase = (self.gain_phase - self.gain_step).max(0.0);
+        }
+
         let excitation = self.excitation[self.excitation_index];
         self.excitation[self.excitation_index] = 0.0;
         self.excitation_index = (self.excitation_index + 1) % EXCITER_QUEUE;
         let delayed = self.string.peek_interpolated(self.write_delay);
-        let loop_sample = 0.5 * (delayed + self.previous_delayed) * self.feedback;
+        let loop_sample = 0.5 * (delayed + self.previous_delayed) * self.feedback * self.damp_scale;
         self.string.write(loop_sample + excitation);
         self.previous_delayed = delayed;
 
@@ -444,12 +512,45 @@ impl<const MODES: usize> Percussion<MODES> {
             .sum::<f32>();
         let output = dispersed_resonator + body * self.body_amount;
 
-        if self.gate_remaining == 0 {
-            0.0
-        } else {
-            self.gate_remaining -= 1;
-            output
+        if !gate_open {
+            // Hand mute: damp every resonator toward rest. The string
+            // feedback scale decays with a 10 ms time constant; modal,
+            // body, and dispersion states shrink by `damp_factor` per
+            // sample (-60 dB in MUTE_DAMP_SECONDS). Once fully damped,
+            // zero the state exactly so nothing denormal or resurrectable
+            // remains.
+            self.damp_scale *= self.damp_scale_step;
+            for mode in self.modes.iter_mut() {
+                mode.damp(self.damp_factor);
+            }
+            for mode in self.body_modes.iter_mut() {
+                mode.damp(self.damp_factor);
+            }
+            for allpass in self.allpass.iter_mut() {
+                allpass.damp(self.damp_factor);
+            }
+            self.mute_samples += 1;
+            if !self.rested
+                && self.mute_samples as f32 >= (MUTE_DAMP_SECONDS * 1.5) * self.sample_rate
+            {
+                for mode in self.modes.iter_mut() {
+                    mode.rest();
+                }
+                for mode in self.body_modes.iter_mut() {
+                    mode.rest();
+                }
+                for allpass in self.allpass.iter_mut() {
+                    allpass.rest();
+                }
+                self.previous_delayed = 0.0;
+                self.excitation = [0.0; EXCITER_QUEUE];
+                self.string.clear();
+                self.rested = true;
+            }
         }
+
+        let gain = libm::sinf(core::f32::consts::FRAC_PI_2 * self.gain_phase);
+        output * gain * gain
     }
 
     pub fn process(&mut self, output: &mut [f32]) {
@@ -756,33 +857,115 @@ mod tests {
     }
 
     #[test]
-    fn a_closed_gate_mutes_output_but_keeps_resonator_running() {
-        let mut short_gate_voice = voice::<4>();
+    fn gate_off_hand_mutes_without_click_and_reaches_rest() {
+        // Batch 4 (review D-1): gate expiry used to zero the output in one
+        // sample (click) while resonance kept running inaudibly. Now the
+        // output fades over 3 ms and the resonance is damped to rest.
+        let parameters = Parameters {
+            size: 0.48,
+            material: 0.32,
+            strike: 0.72,
+            decay: 1.0,
+            body: 0.5,
+            glide: 0.0,
+            ombak: 0.0,
+        };
+        for gate_seconds in [0.005, 0.015, 0.03, 0.05] {
+            let mut voice = voice::<6>();
+            let mut random = TestRandom::new(11);
+            voice
+                .trigger(parameters, gate_seconds, &mut random)
+                .unwrap();
+            let mut output = std::vec![0.0; 48_000];
+            voice.process(&mut output);
+            let gate_end = (gate_seconds * 48_000.0) as usize;
+            let max_delta = |window: &[f32]| {
+                window
+                    .windows(2)
+                    .map(|pair| (pair[1] - pair[0]).abs())
+                    .fold(0.0f32, f32::max)
+            };
+            let before = max_delta(&output[gate_end.saturating_sub(240)..gate_end]);
+            let during = max_delta(&output[gate_end..gate_end + 480]);
+            assert!(
+                during <= before,
+                "gate={gate_seconds}: fade slope {during} exceeds signal slope {before}"
+            );
+            let tail_peak = output[gate_end + 480..gate_end + 4_800]
+                .iter()
+                .fold(0.0f32, |peak, sample| peak.max(sample.abs()));
+            assert!(
+                tail_peak < 1e-5,
+                "gate={gate_seconds}: tail peak after mute {tail_peak}"
+            );
+            assert!(
+                output[gate_end + 4_800..]
+                    .iter()
+                    .all(|sample| *sample == 0.0),
+                "gate={gate_seconds}: muted voice not exactly at rest"
+            );
+        }
+    }
+
+    #[test]
+    fn retrigger_after_mute_does_not_resurrect_old_resonance() {
+        // After a hand mute completes, the voice is at exact rest: a new
+        // hit with the same seed renders bit-identically to a fresh voice.
+        let parameters = Parameters {
+            decay: 1.0,
+            body: 1.0,
+            ..Parameters::default()
+        };
+        let mut muted = voice::<6>();
+        let mut random = TestRandom::new(5);
+        muted.trigger(parameters, 0.02, &mut random).unwrap();
+        let mut sink = std::vec![0.0; 24_000];
+        muted.process(&mut sink);
+        let mut random = TestRandom::new(5);
+        muted.trigger(parameters, 1.0, &mut random).unwrap();
+        let mut after_mute = std::vec![0.0; 24_000];
+        muted.process(&mut after_mute);
+
+        let mut fresh = voice::<6>();
+        let mut random = TestRandom::new(5);
+        fresh.trigger(parameters, 1.0, &mut random).unwrap();
+        let mut fresh_output = std::vec![0.0; 24_000];
+        fresh.process(&mut fresh_output);
+
+        assert_eq!(after_mute, fresh_output);
+    }
+
+    #[test]
+    fn retrigger_during_mute_fade_is_click_free() {
+        let parameters = Parameters::default();
+        let mut muted_voice = voice::<6>();
         let mut random = TestRandom::new(11);
-        short_gate_voice
-            .trigger(Parameters::default(), 0.01, &mut random)
-            .unwrap();
-        for _ in 0..480 {
-            assert_ne!(short_gate_voice.next_sample(), 0.0);
-        }
-        for _ in 0..480 {
-            assert_eq!(short_gate_voice.next_sample(), 0.0);
-        }
-
-        let mut long_gate_voice = voice::<4>();
-        let mut long_gate_random = TestRandom::new(11);
-        long_gate_voice
-            .trigger(Parameters::default(), 0.1, &mut long_gate_random)
-            .unwrap();
-        for _ in 0..480 {
-            long_gate_voice.next_sample();
-        }
-        assert_ne!(long_gate_voice.next_sample(), 0.0);
-
-        short_gate_voice
-            .trigger(Parameters::default(), 0.01, &mut random)
-            .unwrap();
-        assert_ne!(short_gate_voice.next_sample(), 0.0);
+        muted_voice.trigger(parameters, 0.015, &mut random).unwrap();
+        let mut output = std::vec![0.0; 720 + 48];
+        muted_voice.process(&mut output);
+        muted_voice.trigger(parameters, 1.0, &mut random).unwrap();
+        let mut after = std::vec![0.0; 4_800];
+        muted_voice.process(&mut after);
+        let max_delta = |samples: &[f32]| {
+            samples
+                .windows(2)
+                .map(|pair| (pair[1] - pair[0]).abs())
+                .fold(0.0f32, f32::max)
+        };
+        // The burst transient itself has steep slopes; the fade must not
+        // add slope beyond what a fresh hit produces.
+        let mut fresh = voice::<6>();
+        let mut fresh_random = TestRandom::new(11);
+        fresh.trigger(parameters, 1.0, &mut fresh_random).unwrap();
+        let mut fresh_output = std::vec![0.0; 4_800];
+        fresh.process(&mut fresh_output);
+        assert!(
+            max_delta(&after) <= max_delta(&fresh_output) * 1.5,
+            "retrigger slope {} vs fresh {}",
+            max_delta(&after),
+            max_delta(&fresh_output)
+        );
+        assert!(after.iter().any(|sample| sample.abs() > 0.001));
     }
 
     #[test]
