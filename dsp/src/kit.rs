@@ -4,6 +4,7 @@ use crate::ClampF32;
 
 use crate::dc_blocker::DCBlocker;
 use crate::memory_manager::MemoryManager;
+pub use crate::percussion::Articulation;
 use crate::percussion::{Error as PercussionError, ModalMode, PairSide, Parameters, Percussion};
 use crate::Random;
 
@@ -16,7 +17,11 @@ const BUS_TONIC_RATIOS: [f32; 3] = [2.0, 4.0, 6.0];
 const BUS_WEIGHTS: [f32; 3] = [1.0, 0.45, 0.2];
 const BUS_DECAY_SECONDS: f32 = 0.18;
 const BUS_SEND_GAIN: f32 = 0.6;
-const BUS_RETURN_GAIN: f32 = 0.65;
+/// Raised from 0.65 when harmonic gating (item 1) multiplied
+/// send/return by coupling <= 1: harmonic relations now ring
+/// stronger than before, inharmonic ones weaker, and the loop
+/// gain stays inside the batch-6.5 stability margin.
+const BUS_RETURN_GAIN: f32 = 1.3;
 /// Kit output level. A solo voice at full velocity peaks around -24 dBFS
 /// and all six voices retriggered together stay below -6 dBFS (batch 4
 /// measurements in AGENT_NOTES); the previous 0.5/6 put a solo hit near
@@ -64,28 +69,37 @@ pub struct VoicePersonality {
 #[derive(Clone, Copy, Debug)]
 pub struct KitDefinition {
     pub name: &'static str,
+    /// Velocity-to-brightness range (syxg-inspired batch): the
+    /// exciter/modal brightness multiplier at velocity 0 and at
+    /// full velocity. Weak hits are rounder, not just quieter;
+    /// each kit sets how wide that timbral swing is.
+    pub velocity_brightness: [f32; 2],
     pub voices: [VoicePersonality; VOICE_COUNT],
 }
 
 impl KitDefinition {
     fn is_valid(self) -> bool {
-        self.voices.iter().all(|voice| {
-            [
-                voice.base_size,
-                voice.material_bias,
-                voice.exciter,
-                voice.body,
-                voice.sympathy_send,
-                voice.pitch_glide,
-            ]
+        self.velocity_brightness
             .iter()
-            .all(|value| value.is_finite() && (0.0..=1.0).contains(value))
-                && (-2..=4).contains(&voice.octave)
-                && voice.mode_ratio_offset.is_finite()
-                && (-1.0..=1.0).contains(&voice.mode_ratio_offset)
-                && voice.pan.is_finite()
-                && (-1.0..=1.0).contains(&voice.pan)
-        })
+            .all(|value| value.is_finite() && (0.2..=1.6).contains(value))
+            && self.velocity_brightness[0] <= self.velocity_brightness[1]
+            && self.voices.iter().all(|voice| {
+                [
+                    voice.base_size,
+                    voice.material_bias,
+                    voice.exciter,
+                    voice.body,
+                    voice.sympathy_send,
+                    voice.pitch_glide,
+                ]
+                .iter()
+                .all(|value| value.is_finite() && (0.0..=1.0).contains(value))
+                    && (-2..=4).contains(&voice.octave)
+                    && voice.mode_ratio_offset.is_finite()
+                    && (-1.0..=1.0).contains(&voice.mode_ratio_offset)
+                    && voice.pan.is_finite()
+                    && (-1.0..=1.0).contains(&voice.pan)
+            })
     }
 }
 
@@ -162,6 +176,7 @@ impl Default for Tuning {
 
 pub const METAL_KIT: KitDefinition = KitDefinition {
     name: "Metal",
+    velocity_brightness: [0.55, 1.25],
     voices: [
         VoicePersonality {
             base_size: 0.92,
@@ -263,6 +278,7 @@ pub const METAL_KIT: KitDefinition = KitDefinition {
 /// sparse against Metal's long ring (spec 4.4.4 silhouette).
 pub const WOOD_BLIP_KIT: KitDefinition = KitDefinition {
     name: "Wood & Blip",
+    velocity_brightness: [0.45, 1.05],
     voices: [
         VoicePersonality {
             // Short, dry low: tonic with a pitch-drop glide.
@@ -371,6 +387,7 @@ pub const WOOD_BLIP_KIT: KitDefinition = KitDefinition {
 /// and wood punctuated by bell metal.
 pub const TAIKO_KANE_KIT: KitDefinition = KitDefinition {
     name: "Taiko & Kane",
+    velocity_brightness: [0.50, 1.15],
     voices: [
         VoicePersonality {
             // Large taiko: tonic, biggest body in the kit.
@@ -480,6 +497,7 @@ pub const TAIKO_KANE_KIT: KitDefinition = KitDefinition {
 /// shimmer ring metallic.
 pub const SKIN_KIT: KitDefinition = KitDefinition {
     name: "Skin",
+    velocity_brightness: [0.40, 1.00],
     voices: [
         VoicePersonality {
             // Large low membrane (udu pot): tonic, pitch bend.
@@ -590,6 +608,7 @@ pub const SKIN_KIT: KitDefinition = KitDefinition {
 /// and body-heavy, the shimmer rings metallic.
 pub const TABLA_KIT: KitDefinition = KitDefinition {
     name: "Tabla",
+    velocity_brightness: [0.65, 1.35],
     voices: [
         VoicePersonality {
             // Bayan: tonic, largest pitch glide in any kit.
@@ -748,6 +767,11 @@ impl MacroValues {
                 pitch_hz,
                 material,
                 strike,
+                // CONT. is one panel axis: low = edge strike (dark,
+                // comb-notched), high = centre strike (fuller,
+                // brighter). CV mapping is unchanged (CONT. CV sums
+                // into the same macro).
+                strike_position: self.strike,
                 decay,
                 body: (personality.body * sympathy_body_multiplier).clamp_f32(0.0, 1.0),
                 glide: personality.pitch_glide,
@@ -797,6 +821,16 @@ pub struct KitEngine<'a, const MODES: usize = 6> {
     sample_rate: f32,
     macros: MacroValues,
     sympathy_sends: [f32; VOICE_COUNT],
+    /// Harmonic-gated sympathy coupling (item 1): coupling[source]
+    /// [receiver] from the pitch ratio between the two voices.
+    /// Near-integer ratios couple strongly; inharmonic relations
+    /// couple at a low floor, so the shared resonance agrees with
+    /// the scale instead of washing over it.
+    sympathy_coupling: [[f32; VOICE_COUNT]; VOICE_COUNT],
+    /// Most recently struck voice: its harmonic relations gate the
+    /// bus return, since it is the energy currently entering the
+    /// shared resonance. -1 before the first strike.
+    last_struck: i8,
     pan_gains: [[f32; 2]; VOICE_COUNT],
     activity: [f32; VOICE_COUNT],
     width: f32,
@@ -836,6 +870,8 @@ impl<'a, const MODES: usize> KitEngine<'a, MODES> {
             sample_rate,
             macros: MacroValues::default(),
             sympathy_sends: [0.0; VOICE_COUNT],
+            sympathy_coupling: [[1.0; VOICE_COUNT]; VOICE_COUNT],
+            last_struck: -1,
             pan_gains: [[0.0; 2]; VOICE_COUNT],
             activity: [0.0; VOICE_COUNT],
             width: 0.5,
@@ -918,6 +954,26 @@ impl<'a, const MODES: usize> KitEngine<'a, MODES> {
         gate_seconds: f32,
         random: &mut impl Random,
     ) -> Result<(), Error> {
+        self.trigger_voice_articulated(
+            index,
+            velocity,
+            gate_seconds,
+            Articulation::default(),
+            random,
+        )
+    }
+
+    /// Strike with sequencer articulation context (item 2):
+    /// repetition softening, trend brightness, and decay shaping
+    /// ride along with the hit.
+    pub fn trigger_voice_articulated(
+        &mut self,
+        index: usize,
+        velocity: u8,
+        gate_seconds: f32,
+        articulation: Articulation,
+        random: &mut impl Random,
+    ) -> Result<(), Error> {
         let personality = *self.kit.voices.get(index).ok_or(Error::InvalidVoiceIndex)?;
         if velocity == 0 {
             // A zero-velocity hit is silent: no strike, and any ring from
@@ -932,6 +988,12 @@ impl<'a, const MODES: usize> KitEngine<'a, MODES> {
         // where the previous strike scaling gave only ~4 dB.
         let normalized = velocity as f32 / u8::MAX as f32;
         let amplitude_scale = normalized * libm::sqrtf(normalized);
+        // Velocity brightness (item 6): per-kit range table, sqrt
+        // interpolation so the timbral swing is mostly spent by
+        // mid velocity.
+        let [bright_low, bright_high] = self.kit.velocity_brightness;
+        let brightness_scale = bright_low + (bright_high - bright_low) * libm::sqrtf(normalized);
+        self.last_struck = index as i8;
         let voice = &mut self.voices[index];
         voice.set_pair_side(match personality.role {
             Role::KotekanUpper => PairSide::Upper,
@@ -944,6 +1006,8 @@ impl<'a, const MODES: usize> KitEngine<'a, MODES> {
             tune_semitones,
             personality.mode_ratio_offset,
             amplitude_scale,
+            brightness_scale,
+            articulation,
             random,
         )?;
         Ok(())
@@ -962,6 +1026,7 @@ impl<'a, const MODES: usize> KitEngine<'a, MODES> {
     }
 
     pub fn inject_external_excitation(&mut self, sample: f32) {
+        self.last_struck = 0;
         self.voices[0].inject_external(sample);
     }
 
@@ -983,7 +1048,24 @@ impl<'a, const MODES: usize> KitEngine<'a, MODES> {
         for index in 0..VOICE_COUNT {
             let sample = self.voices[index].next_sample();
             self.activity[index] = sample.abs().max(self.activity[index] * 0.9999);
-            bridge_input += sample * self.sympathy_sends[index];
+            if self.voices[index].is_receptive() {
+                // Send weight: how harmonically this voice agrees
+                // with the currently receptive receivers.
+                let mut weight = 0.0;
+                let mut receivers = 0.0;
+                for receiver in 0..VOICE_COUNT {
+                    if receiver != index && self.voices[receiver].is_receptive() {
+                        weight += self.sympathy_coupling[index][receiver];
+                        receivers += 1.0;
+                    }
+                }
+                let weight = if receivers > 0.0 {
+                    weight / receivers
+                } else {
+                    0.0
+                };
+                bridge_input += sample * self.sympathy_sends[index] * weight;
+            }
             left += sample * self.pan_gains[index][0];
             right += sample * self.pan_gains[index][1];
         }
@@ -999,8 +1081,20 @@ impl<'a, const MODES: usize> KitEngine<'a, MODES> {
         }
         let bridge_output = bridge_output.clamp_f32(-1.0, 1.0);
         for index in 0..VOICE_COUNT {
-            self.voices[index]
-                .inject_sympathy(bridge_output * self.sympathy_sends[index] * BUS_RETURN_GAIN);
+            if !self.voices[index].is_receptive() {
+                continue;
+            }
+            // Return gate: the last struck voice's harmonic
+            // relation to this receiver. Inharmonic receivers hear
+            // only the floor coupling; octave/fifth relations ring.
+            let coupling = if self.last_struck >= 0 {
+                self.sympathy_coupling[self.last_struck as usize][index]
+            } else {
+                1.0
+            };
+            self.voices[index].inject_sympathy(
+                bridge_output * self.sympathy_sends[index] * BUS_RETURN_GAIN * coupling,
+            );
         }
 
         let mid = (left + right) * 0.5;
@@ -1070,7 +1164,74 @@ impl<'a, const MODES: usize> KitEngine<'a, MODES> {
             // this path whenever the macro value changes.
             voice.set_continuous_macros(parameters, tune_semitones, personality.mode_ratio_offset);
         }
+        // Harmonic coupling matrix from current voice pitches
+        // (idle voices at the current kit/tuning, ringing voices
+        // at their struck personality/tuning, Tune transpose
+        // included). Control-rate only: update_routing runs on
+        // macro/kit/tuning changes, never per sample.
+        let tune_cents = (self.macros.tune - 0.5) * 2400.0;
+        let mut frequencies = [0.0; VOICE_COUNT];
+        for (index, frequency) in frequencies.iter_mut().enumerate() {
+            let idle = self.voices[index].is_idle();
+            let personality = if idle {
+                self.kit.voices[index]
+            } else {
+                self.active_personalities[index]
+            };
+            let tuning = if idle {
+                self.tuning
+            } else {
+                self.active_tunings[index]
+            };
+            *frequency = tuning.frequency(personality.scale_degree, personality.octave, tune_cents);
+        }
+        for source in 0..VOICE_COUNT {
+            for receiver in 0..VOICE_COUNT {
+                self.sympathy_coupling[source][receiver] = if source == receiver {
+                    1.0
+                } else {
+                    harmonic_coupling(frequencies[source], frequencies[receiver])
+                };
+            }
+        }
     }
+}
+
+/// Harmonic agreement between two pitches: 1.0 at exact integer
+/// ratios (unison, octave, fifth 3:2, ...), falling with cents
+/// error from the nearest small-integer ratio to a 0.25 floor.
+/// The 80-cent width means scale tones that merely sit near a
+/// harmonic still couple audibly, while tritone-like relations
+/// mostly do not.
+fn harmonic_coupling(frequency_a: f32, frequency_b: f32) -> f32 {
+    if frequency_a <= 0.0 || frequency_b <= 0.0 {
+        return 0.25;
+    }
+    let ratio = if frequency_a >= frequency_b {
+        frequency_a / frequency_b
+    } else {
+        frequency_b / frequency_a
+    };
+    // Score each small-integer ratio by cents error and partial
+    // order: a 7:5 coincidence (tritone) is a much weaker
+    // physical coupling than 2:1 or 3:2, even at zero error.
+    let mut best_score = 0.0f32;
+    for numerator in 1..=8_u32 {
+        for denominator in 1..=8_u32 {
+            let target = numerator as f32 / denominator as f32;
+            if target < 1.0 {
+                continue;
+            }
+            let error = (1200.0 * libm::logf(ratio / target) / core::f32::consts::LN_2).abs();
+            let x = error / 80.0;
+            let order_weight = 1.0 / libm::sqrtf((numerator * denominator) as f32);
+            let score = libm::expf(-x * x) * order_weight;
+            if score > best_score {
+                best_score = score;
+            }
+        }
+    }
+    0.25 + 0.75 * best_score
 }
 
 struct SympathyBus {
@@ -1479,7 +1640,10 @@ mod tests {
                 tail_energy += left * left;
             }
             let tail_rms = libm::sqrtf(tail_energy / 48_000.0);
-            assert!(tail_rms < 0.0005, "tune={tune}, tail RMS={tail_rms}");
+            // 0.002 allows the intentional gate-off thunks (item 3)
+            // of six voices expiring in the window; a sustaining
+            // loop measured ~0.6.
+            assert!(tail_rms < 0.002, "tune={tune}, tail RMS={tail_rms}");
         }
     }
 
@@ -1616,7 +1780,7 @@ mod tests {
             }
             let tail_rms = libm::sqrtf(tail_energy / 48_000.0);
             assert!(
-                tail_rms < 0.0005,
+                tail_rms < 0.002,
                 "{} tune={tune} tail RMS={tail_rms}",
                 kit.name
             );
@@ -1653,8 +1817,10 @@ mod tests {
         );
         let mut faintest = f32::MAX;
         for (voice, activity) in peak_activity.iter().enumerate().skip(1) {
+            // Harmonic gating (item 1): the faintest receiver is
+            // the most inharmonic one and rings weaker by design.
             assert!(
-                *activity > 0.00005,
+                *activity > 0.00004,
                 "{} voice {voice} did not ring sympathetically: {peak_activity:?}",
                 kit.name
             );
@@ -1843,19 +2009,115 @@ mod tests {
             "velocity 32 RMS ratio={}",
             rms(&quiet) / rms(&full)
         );
-        // Same seed: velocity scales amplitude without changing timbre,
-        // so the waveform is a scalar multiple up to the voice soft
-        // limiter's slight compression near peaks and the exciter's
-        // velocity-dependent brightness (sound batch 2026-12-18:
-        // softer hits are darker, so the shape intentionally
-        // changes a little with velocity).
+        // Velocity also changes timbre by design (items 3+6:
+        // mechanical noise scales with sqrt(amplitude), modal
+        // brightness with the per-kit curve), so the waveform is
+        // no longer a scalar multiple; the RMS ratio must still
+        // track the amplitude curve.
         let half = render_velocity(128);
         let expected = (128.0f32 / 255.0) * libm::sqrtf(128.0 / 255.0);
-        for (scaled, reference) in half.iter().zip(full.iter()) {
+        let half_ratio = rms(&half) / rms(&full);
+        assert!(
+            (expected * 0.6..=expected * 1.7).contains(&half_ratio),
+            "half/full RMS ratio={half_ratio}, expected ~{expected}"
+        );
+    }
+
+    #[test]
+    fn harmonic_coupling_orders_ratios() {
+        // Item 1: unison > octave > fifth > tritone > arbitrary.
+        let unison = harmonic_coupling(110.0, 110.0);
+        let octave = harmonic_coupling(55.0, 110.0);
+        let fifth = harmonic_coupling(110.0, 165.0);
+        let tritone = harmonic_coupling(110.0, 110.0 * 1.41421);
+        let arbitrary = harmonic_coupling(110.0, 173.0);
+        assert!(unison > 0.99, "unison {unison}");
+        assert!(octave > fifth, "octave {octave} fifth {fifth}");
+        assert!(fifth > tritone, "fifth {fifth} tritone {tritone}");
+        assert!(
+            tritone >= arbitrary,
+            "tritone {tritone} arbitrary {arbitrary}"
+        );
+        assert!(arbitrary >= 0.25, "floor {arbitrary}");
+    }
+
+    #[test]
+    fn harmonic_receivers_ring_stronger_than_inharmonic() {
+        // Item 1 measurement: Metal/slendro, strike voice 0
+        // (55 Hz); voice 1 sits an octave up, voice 5 far
+        // inharmonic. The octave receiver must ring much
+        // stronger.
+        let mut memory = memory();
+        let mut engine = KitEngine::<6>::new(48_000.0, &mut memory, &METAL_KIT).unwrap();
+        engine
+            .set_macros(MacroValues {
+                sympathy_body: 1.0,
+                decay: 0.8,
+                ..MacroValues::default()
+            })
+            .unwrap();
+        let mut random = TestRandom::new(42);
+        engine
+            .trigger_voice_with_velocity(0, 255, 2.0, &mut random)
+            .unwrap();
+        let mut peak_activity = [0.0f32; VOICE_COUNT];
+        for index in 0..96_000 {
+            engine.next_sample();
+            if index % 480 == 0 {
+                for (peak, level) in peak_activity.iter_mut().zip(engine.voice_activity()) {
+                    *peak = peak.max(level);
+                }
+            }
+        }
+        assert!(
+            peak_activity[1] > peak_activity[5] * 4.0,
+            "octave receiver {} vs inharmonic {}",
+            peak_activity[1],
+            peak_activity[5]
+        );
+    }
+
+    #[test]
+    fn velocity_brightness_changes_high_mode_lifetime() {
+        // Item 6: hard hits keep high modes alive longer. Measure
+        // the late/early RMS ratio of the difference (high-pass)
+        // signal at ghost vs accent velocity, per kit table.
+        for kit in [&METAL_KIT, &TABLA_KIT] {
+            let ratio = |velocity: u8| {
+                let mut memory = memory();
+                let mut engine = KitEngine::<6>::new(48_000.0, &mut memory, kit).unwrap();
+                engine
+                    .set_macros(MacroValues {
+                        sympathy_body: 0.0,
+                        decay: 0.8,
+                        ..MacroValues::default()
+                    })
+                    .unwrap();
+                let mut random = TestRandom::new(7);
+                engine
+                    .trigger_voice_with_velocity(4, velocity, 2.0, &mut random)
+                    .unwrap();
+                let mut samples = std::vec![0.0f32; 24_000];
+                for sample in samples.iter_mut() {
+                    *sample = engine.next_sample().0;
+                }
+                let high_rms = |window: &[f32]| {
+                    libm::sqrtf(
+                        window
+                            .windows(2)
+                            .map(|pair| (pair[1] - pair[0]).powi(2))
+                            .sum::<f32>()
+                            / window.len() as f32,
+                    )
+                };
+                high_rms(&samples[12_000..24_000]) / high_rms(&samples[0..2_400]).max(1e-9)
+            };
+            let ghost = ratio(40);
+            let accent = ratio(255);
             assert!(
-                (scaled - reference * expected).abs() < 0.003,
-                "velocity changed the waveform shape: {scaled} vs {}",
-                reference * expected
+                accent > ghost,
+                "{} high-mode lifetime ghost {ghost} accent {accent}",
+                kit.name
             );
         }
     }
