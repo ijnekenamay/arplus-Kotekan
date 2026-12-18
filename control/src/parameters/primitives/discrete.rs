@@ -1,3 +1,4 @@
+use arplus_dsp::ClampF32;
 pub struct Discrete {
     block_width: f32,
     margin: f32,
@@ -41,7 +42,7 @@ impl Discrete {
     }
 
     pub fn reconcile(&mut self, input_level: f32) -> bool {
-        let input_level = (input_level / self.max_input).clamp(0.0, 0.999999);
+        let input_level = (input_level / self.max_input).clamp_f32(0.0, 0.999999);
 
         let current_output_value_f32 = self.selected_value as f32;
 

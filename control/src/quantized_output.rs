@@ -1,4 +1,5 @@
 use crate::calibration::Calibration;
+use arplus_dsp::ClampF32;
 
 pub struct QuantizedOutput {
     value: f32,
@@ -27,7 +28,7 @@ impl QuantizedOutput {
 
     pub fn reconcile(&mut self, input_value: f32) {
         let calibrated_value = self.calibration.apply(input_value);
-        self.value = (calibrated_value - 2.0).clamp(0.0, 5.0);
+        self.value = (calibrated_value - 2.0).clamp_f32(0.0, 5.0);
     }
 
     pub fn value(&self) -> f32 {

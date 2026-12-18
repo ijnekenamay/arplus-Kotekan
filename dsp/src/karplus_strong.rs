@@ -5,6 +5,7 @@ use crate::phase_delay;
 use crate::ring_buffer::RingBuffer;
 use crate::state_variable_filter::{Bandform, StateVariableFilter};
 use crate::taper;
+use crate::ClampF32;
 use crate::Random;
 
 // With the sample rate of 96 kHz, this buffer size should allow frequencies
@@ -130,7 +131,7 @@ impl KarplusStrong {
                 if self.q_update_counter == 0 {
                     let q = MIN_Q + self.resonance * (MAX_Q - MIN_Q);
                     let target_q = (q - self.envelope_follower.level().min(ENV_MAX) * ENV_COEF)
-                        .clamp(0.2, MAX_Q);
+                        .clamp_f32(0.2, MAX_Q);
                     self.smoothed_q_factor += (target_q - self.smoothed_q_factor) * Q_SMOOTHING;
                     self.filter.set_q_factor(self.smoothed_q_factor);
                 }
@@ -224,7 +225,7 @@ impl KarplusStrong {
         let cutoff = MIN_CUTOFF + (MAX_CUTOFF_FREQUENCY / self.frequency) * taper::log(cutoff);
 
         self.filter
-            .set_frequency((cutoff * self.frequency).clamp(20.0, 10_500.0));
+            .set_frequency((cutoff * self.frequency).clamp_f32(20.0, 10_500.0));
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -297,7 +298,7 @@ impl KarplusStrong {
             const LOG_VALUE_END: f32 = 5.0;
 
             // NOTE: Make sure both extremes are reachable.
-            self.contour = ((contour - 0.05) / 0.96).clamp(0.0, 1.0);
+            self.contour = ((contour - 0.05) / 0.96).clamp_f32(0.0, 1.0);
 
             if self.contour == INSTANT_INPUT {
                 (0.0, 0.001)

@@ -1,3 +1,4 @@
+use crate::ClampF32;
 use core::f32::consts::PI;
 
 #[derive(Debug, defmt::Format)]
@@ -54,7 +55,7 @@ impl StateVariableFilter {
     pub fn set_q_factor(&mut self, q_factor: f32) -> &mut Self {
         // NOTE: Use the bilinear transform for stability. Don't trust the
         // caller (myself).
-        self.q_factor = q_factor.clamp(0.1, 5.0);
+        self.q_factor = q_factor.clamp_f32(0.1, 5.0);
         self.q = 1.0 / self.q_factor;
         self
     }
@@ -96,11 +97,11 @@ impl StateVariableFilter {
 
         // NOTE: Normalize state variables to prevent runaway growth. Without
         // this, noisy input and high cutoff runs away.
-        self.delay_1 = sum_2.clamp(-1.0, 1.0);
-        self.delay_2 = sum_3.clamp(-1.0, 1.0);
+        self.delay_1 = sum_2.clamp_f32(-1.0, 1.0);
+        self.delay_2 = sum_3.clamp_f32(-1.0, 1.0);
 
         // NOTE: Clamp this too, for good measure.
-        value.clamp(-1.0, 1.0)
+        value.clamp_f32(-1.0, 1.0)
     }
 }
 

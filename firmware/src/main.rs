@@ -18,6 +18,8 @@ mod app {
     #[cfg(feature = "groovebox")]
     use arplus_dsp::kit::{KitEngine, MacroValues, METAL_KIT};
     use arplus_dsp::Attributes as DspAttributes;
+    #[cfg(feature = "groovebox")]
+    use arplus_dsp::ClampF32;
     #[cfg(not(feature = "groovebox"))]
     use arplus_dsp::Dsp;
     use arplus_dsp::MemoryManager;
@@ -173,7 +175,7 @@ mod app {
             Some(
                 self.engine
                     .voice_activity()
-                    .map(|level| (level * 250.0).clamp(0.0, 15.0) as u8),
+                    .map(|level| (level * 250.0).clamp_f32(0.0, 15.0) as u8),
             )
         }
     }

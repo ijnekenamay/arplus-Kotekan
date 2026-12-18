@@ -1,3 +1,4 @@
+use arplus_dsp::ClampF32;
 use nb::block;
 
 use crate::system::hal::adc::{Adc, Enabled};
@@ -127,7 +128,7 @@ impl Pot {
     fn set(&mut self, sample: u32, slope: u32) {
         let phased = (slope as f32 - sample as f32) / slope as f32;
         let scaled = (phased + self.offset) * self.multiplier;
-        let clamped = scaled.clamp(0.0, 1.0);
+        let clamped = scaled.clamp_f32(0.0, 1.0);
         self.value = self.filter.tick(clamped);
     }
 }

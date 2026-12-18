@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use arplus_dsp::kit::{MacroValues, Role};
+use arplus_dsp::ClampF32;
 
 use crate::clock::{ClockEngine, ClockEvent, PPQN_OPTIONS};
 use crate::groovebox_settings::{GrooveboxSettings, RsnxJackMode};
@@ -120,7 +121,7 @@ fn gate_steps(role: Role) -> f32 {
 /// reached by the colotomic voice at 30 BPM).
 fn gate_seconds(role: Role, step_length_samples: u32) -> f32 {
     let step_seconds = step_length_samples as f32 / SAMPLE_RATE as f32;
-    (gate_steps(role) * step_seconds).clamp(0.03, 4.0)
+    (gate_steps(role) * step_seconds).clamp_f32(0.03, 4.0)
 }
 
 #[derive(Clone, Copy)]
@@ -406,9 +407,9 @@ impl GrooveboxController {
                 .min(1);
 
         if let Some(value) = inputs.cvs.tone.value() {
-            self.macros.tune = (tone + value * 0.5).clamp(0.0, 1.0);
+            self.macros.tune = (tone + value * 0.5).clamp_f32(0.0, 1.0);
         } else {
-            self.macros.tune = tone.clamp(0.0, 1.0);
+            self.macros.tune = tone.clamp_f32(0.0, 1.0);
         }
         match cv_assignment {
             CvAssignment::Tonic => density = sum_cv(density, inputs.cvs.assignable.value()),
@@ -438,10 +439,10 @@ impl GrooveboxController {
         self.macros.material = material;
         self.macros.strike = strike;
         self.macros.sympathy_body = sympathy_body;
-        self.macros.decay = decay.clamp(0.0, 1.0);
-        self.width = width.clamp(0.0, 1.0);
-        self.density = (density.clamp(0.0, 1.0) * u8::MAX as f32) as u8;
-        self.scene = ((scene.clamp(0.0, 1.0) * 4.0) as u8).min(3);
+        self.macros.decay = decay.clamp_f32(0.0, 1.0);
+        self.width = width.clamp_f32(0.0, 1.0);
+        self.density = (density.clamp_f32(0.0, 1.0) * u8::MAX as f32) as u8;
+        self.scene = ((scene.clamp_f32(0.0, 1.0) * 4.0) as u8).min(3);
 
         if pattern != self.pattern_index {
             if let Some(sequencer) = self.sequencer.as_mut() {
@@ -692,7 +693,7 @@ fn append_sequence_events(
 }
 
 fn sum_cv(pot: f32, cv: Option<f32>) -> f32 {
-    (pot + cv.unwrap_or(0.0) / 5.0).clamp(0.0, 1.0)
+    (pot + cv.unwrap_or(0.0) / 5.0).clamp_f32(0.0, 1.0)
 }
 
 #[cfg(test)]

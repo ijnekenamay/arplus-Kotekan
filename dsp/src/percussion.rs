@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! A single, unallocated metal percussion voice for host and firmware use.
+use crate::ClampF32;
 
 use crate::memory_manager::MemoryManager;
 use crate::ring_buffer::RingBuffer;
@@ -467,7 +468,7 @@ impl<const MODES: usize> Percussion<MODES> {
         let pitch_cents = pitch_jitter_cents + self.detune_sign * parameters.ombak * 20.0;
         let frequency =
             size_frequency * libm::expf(pitch_cents * LN_2 / 1200.0 + tune_semitones * LN_2 / 12.0);
-        self.target_frequency = frequency.clamp(MIN_FREQUENCY, self.sample_rate * 0.4);
+        self.target_frequency = frequency.clamp_f32(MIN_FREQUENCY, self.sample_rate * 0.4);
         self.target_delay = delay_for_frequency(self.sample_rate, self.target_frequency);
 
         let base_decay = 0.06 + parameters.size * 0.29;
@@ -618,19 +619,20 @@ impl<const MODES: usize> Percussion<MODES> {
     pub(crate) fn inject_sympathy(&mut self, sample: f32) {
         // Clamp is a safety net against loop-gain surprises, not the
         // level-setting mechanism (that is `sympathy_scale`).
-        self.excitation[self.excitation_index] += (sample * self.sympathy_scale).clamp(-0.05, 0.05);
+        self.excitation[self.excitation_index] +=
+            (sample * self.sympathy_scale).clamp_f32(-0.05, 0.05);
     }
 
     pub(crate) fn inject_external(&mut self, sample: f32) {
         if sample.is_finite() {
-            self.excitation[self.excitation_index] += sample.clamp(-1.0, 1.0) * 0.1;
+            self.excitation[self.excitation_index] += sample.clamp_f32(-1.0, 1.0) * 0.1;
         }
     }
 
     fn feedback_for_decay(&self, decay: f32) -> f32 {
         let decay_seconds = self.decay_base_seconds * (0.25 + decay * 1.75);
         libm::expf(-LN_1000 / (decay_seconds * self.target_frequency).max(0.001))
-            .clamp(0.0, 0.999_99)
+            .clamp_f32(0.0, 0.999_99)
     }
 
     /// Continuous Decay macro (review D-4): retargets the string feedback
@@ -642,7 +644,7 @@ impl<const MODES: usize> Percussion<MODES> {
         if !decay.is_finite() {
             return;
         }
-        let decay = decay.clamp(0.0, 1.0);
+        let decay = decay.clamp_f32(0.0, 1.0);
         if (decay - self.last_decay).abs() < 0.001 {
             return;
         }
@@ -659,7 +661,7 @@ impl<const MODES: usize> Percussion<MODES> {
                 );
             }
         }
-        let body_decay = (0.055 + decay_seconds * 0.08).clamp(0.04, 0.16);
+        let body_decay = (0.055 + decay_seconds * 0.08).clamp_f32(0.04, 0.16);
         for (mode, frequency) in self.body_modes.iter_mut().zip(self.body_frequencies.iter()) {
             if *frequency > 0.0 {
                 mode.configure_peak_normalized(
@@ -676,7 +678,7 @@ impl<const MODES: usize> Percussion<MODES> {
     /// a ringing voice, smoothed per sample in `next_sample`.
     pub(crate) fn set_body_amount(&mut self, body: f32) {
         if body.is_finite() {
-            self.body_amount_target = body.clamp(0.0, 1.0);
+            self.body_amount_target = body.clamp_f32(0.0, 1.0);
         }
     }
 
@@ -687,7 +689,8 @@ impl<const MODES: usize> Percussion<MODES> {
         position_jitter: f32,
         mode_ratio_offset: f32,
     ) {
-        let strike_position = (0.14 + parameters.strike * 0.28 + position_jitter).clamp(0.05, 0.48);
+        let strike_position =
+            (0.14 + parameters.strike * 0.28 + position_jitter).clamp_f32(0.05, 0.48);
         for index in 0..MODES {
             let metal_ratio = METAL_MODE_RATIOS
                 .get(index)
@@ -719,7 +722,7 @@ impl<const MODES: usize> Percussion<MODES> {
     }
 
     fn configure_body_modes(&mut self, decay_seconds: f32) {
-        let body_decay = (0.055 + decay_seconds * 0.08).clamp(0.04, 0.16);
+        let body_decay = (0.055 + decay_seconds * 0.08).clamp_f32(0.04, 0.16);
         for ((mode, stored), ratio) in self
             .body_modes
             .iter_mut()
@@ -735,7 +738,7 @@ impl<const MODES: usize> Percussion<MODES> {
 fn bounded_normal(random: &mut impl Random) -> Result<f32, Error> {
     let value = random.normal();
     if value.is_finite() {
-        Ok(value.clamp(-3.0, 3.0))
+        Ok(value.clamp_f32(-3.0, 3.0))
     } else {
         Err(Error::InvalidRandomValue)
     }
@@ -754,7 +757,7 @@ fn delay_for_frequency(sample_rate: f32, frequency: f32) -> f32 {
         );
         delay = period - 1.6 - phase / angular_frequency;
     }
-    delay.clamp(2.0, (MAX_DELAY_SAMPLES - 2) as f32)
+    delay.clamp_f32(2.0, (MAX_DELAY_SAMPLES - 2) as f32)
 }
 
 #[cfg(test)]

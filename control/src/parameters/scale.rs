@@ -1,6 +1,7 @@
 use crate::scales::{
     GroupId, ProjectedScale, QuarterTone, ScaleNote, Scales, SelectedScalePerGroup, Tonic,
 };
+use arplus_dsp::ClampF32;
 
 use super::primitives::continuous::Continuous;
 use super::primitives::discrete::{Discrete, PersistentConfig as DiscretePersistentConfig};
@@ -224,8 +225,8 @@ impl Scale {
             // that this causes is that either the top-most or bottom-most
             // octave is inaccessible through CV.
             let offset = self.pot_octave.selected_value() as f32;
-            let cv = self.cv_note.value().clamp(0.0, 5.0);
-            let sum = (cv + offset).clamp(0.0, OCTAVES as f32) + BOTTOM_OCTAVE_OFFSET as f32;
+            let cv = self.cv_note.value().clamp_f32(0.0, 5.0);
+            let sum = (cv + offset).clamp_f32(0.0, OCTAVES as f32) + BOTTOM_OCTAVE_OFFSET as f32;
             // PANIC: This may fail if the closest tonic is the last note of
             // the quarter note range. Or if there is a bug somewhere in the
             // note calculation. This has failed once in the past and I don't

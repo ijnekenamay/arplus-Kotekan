@@ -3,6 +3,7 @@
 //! When a signal passes through SVF, it is delayed. How much it is delayed
 //! depends on the cutoff frequency and the Q factor. This module assists
 //! in calculating that delay.
+use crate::ClampF32;
 
 use super::phase_delay_lookup::*;
 
@@ -44,8 +45,8 @@ pub fn phase_delay(cutoff: f32, q: f32) -> f32 {
 /// Two dimensional linear interpolation.
 fn interpolate<const X: usize, const Y: usize>(data: [[f32; X]; Y], x: f32, y: f32) -> f32 {
     // Clamp x and y to [0, 1] range
-    let x = x.clamp(0.0, 1.0);
-    let y = y.clamp(0.0, 1.0);
+    let x = x.clamp_f32(0.0, 1.0);
+    let y = y.clamp_f32(0.0, 1.0);
 
     let x_scaled = x * (X - 1) as f32;
     let x_left_i = libm::floorf(x_scaled) as usize;

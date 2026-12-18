@@ -28,6 +28,7 @@ mod sigmoid_lookup;
 mod state_variable_filter;
 mod taper;
 
+pub use crate::math::ClampF32;
 pub use crate::memory_manager::MemoryManager;
 pub use crate::random::Random;
 

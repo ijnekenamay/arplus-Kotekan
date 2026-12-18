@@ -1,3 +1,4 @@
+use crate::ClampF32;
 // Thanks to Nigel Redmon for his series about ADSR
 // http://www.earlevel.com/main/category/envelope-generators/
 
@@ -76,12 +77,12 @@ impl Ad {
     }
 
     pub fn trigger(&mut self, mut config: Config) {
-        config.attack_ratio = config.attack_ratio.clamp(0.000000001, 100000.0);
+        config.attack_ratio = config.attack_ratio.clamp_f32(0.000000001, 100000.0);
         let attack_rate = (config.attack_time * self.sample_rate) as u32;
         let attack_coefficient = Self::calculate_coefficient(attack_rate, config.attack_ratio);
         let attack_base = (1.0 + config.attack_ratio) * (1.0 - attack_coefficient);
 
-        config.decay_ratio = config.decay_ratio.clamp(0.000000001, 100000.0);
+        config.decay_ratio = config.decay_ratio.clamp_f32(0.000000001, 100000.0);
         let decay_rate = (config.decay_time * self.sample_rate) as u32;
         let decay_coefficient = Self::calculate_coefficient(decay_rate, config.decay_ratio);
         let decay_base = -config.decay_ratio * (1.0 - decay_coefficient);

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Six-voice kit personalities, relative macros, and a shared sympathy bridge.
+use crate::ClampF32;
 
 use crate::dc_blocker::DCBlocker;
 use crate::memory_manager::MemoryManager;
@@ -192,11 +193,12 @@ impl MacroValues {
 
     fn resolve(self, personality: VoicePersonality) -> (Parameters, f32) {
         let tune_semitones = (self.tune - 0.5) * 24.0;
-        let material = (personality.material_bias + (self.material - 0.5) * 0.8).clamp(0.0, 1.0);
-        let strike = (personality.exciter + self.strike - 0.5).clamp(0.0, 1.0);
+        let material =
+            (personality.material_bias + (self.material - 0.5) * 0.8).clamp_f32(0.0, 1.0);
+        let strike = (personality.exciter + self.strike - 0.5).clamp_f32(0.0, 1.0);
         let sympathy_body_multiplier = 0.25 + 1.5 * self.sympathy_body;
         let decay_multiplier = 0.25 + 1.5 * self.decay;
-        let decay = ((decay_multiplier - 0.25) / 1.75).clamp(0.0, 1.0);
+        let decay = ((decay_multiplier - 0.25) / 1.75).clamp_f32(0.0, 1.0);
         let is_pair = matches!(personality.role, Role::KotekanUpper | Role::KotekanLower);
         let ombak = resolve_ombak(self.material, self.ombak, is_pair, OMBAK_FROM_MATERIAL);
         (
@@ -205,7 +207,7 @@ impl MacroValues {
                 material,
                 strike,
                 decay,
-                body: (personality.body * sympathy_body_multiplier).clamp(0.0, 1.0),
+                body: (personality.body * sympathy_body_multiplier).clamp_f32(0.0, 1.0),
                 glide: personality.pitch_glide,
                 ombak,
             },
@@ -218,7 +220,7 @@ fn resolve_ombak(material: f32, independent: f32, is_pair: bool, from_material: 
     if !is_pair {
         return 0.0;
     }
-    if from_material { material } else { independent }.clamp(0.0, 1.0)
+    if from_material { material } else { independent }.clamp_f32(0.0, 1.0)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -395,7 +397,7 @@ impl<'a, const MODES: usize> KitEngine<'a, MODES> {
         let bridge_output = self
             .bridge
             .tick(bridge_input * BUS_SEND_GAIN)
-            .clamp(-1.0, 1.0);
+            .clamp_f32(-1.0, 1.0);
         for index in 0..VOICE_COUNT {
             self.voices[index]
                 .inject_sympathy(bridge_output * self.sympathy_sends[index] * BUS_RETURN_GAIN);
@@ -408,10 +410,10 @@ impl<'a, const MODES: usize> KitEngine<'a, MODES> {
         (
             self.dc_blockers[0]
                 .tick((mid + side) * MIX_GAIN)
-                .clamp(-1.0, 1.0),
+                .clamp_f32(-1.0, 1.0),
             self.dc_blockers[1]
                 .tick((mid - side) * MIX_GAIN)
-                .clamp(-1.0, 1.0),
+                .clamp_f32(-1.0, 1.0),
         )
     }
 
@@ -420,7 +422,7 @@ impl<'a, const MODES: usize> KitEngine<'a, MODES> {
             let personality = self.kit.voices[index];
             let sympathy_body_multiplier = 0.25 + 1.5 * self.macros.sympathy_body;
             self.sympathy_sends[index] =
-                (personality.sympathy_send * sympathy_body_multiplier).clamp(0.0, 1.0);
+                (personality.sympathy_send * sympathy_body_multiplier).clamp_f32(0.0, 1.0);
             let pan = personality.pan;
             self.pan_gains[index] = [
                 libm::sqrtf((1.0 - pan) * 0.5),

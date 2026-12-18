@@ -1,4 +1,5 @@
 use crate::system::hal::gpio;
+use arplus_dsp::ClampF32;
 
 use arplus_control::ControlOutputState;
 use stm32h7xx_hal::dac::{Enabled, C1};
@@ -70,11 +71,11 @@ fn f32_cv_to_u16(value: f32) -> u16 {
     const OUT_MAX: f32 = 5.0;
     // NOTE: The value should be already trimmed and scale. But clamp it again
     // just to be sure.
-    let trimmed = value.clamp(OUT_MIN, OUT_MAX);
+    let trimmed = value.clamp_f32(OUT_MIN, OUT_MAX);
     let desired = (trimmed - OUT_MIN) / (OUT_MAX - OUT_MIN);
     // NOTE: Measuring of DAC showed that it actually starts above 0.0 V,
     // and does not get all the way to 5.0. This compensates for that.
     let compensated = desired * (4.0 / (3.94 - 0.009)) - (0.009 / 5.0);
-    let scaled = (compensated * 4096.0).clamp(0.0, 4095.999);
+    let scaled = (compensated * 4096.0).clamp_f32(0.0, 4095.999);
     scaled as u16
 }

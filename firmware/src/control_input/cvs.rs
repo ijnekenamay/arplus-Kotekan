@@ -1,3 +1,4 @@
+use arplus_dsp::ClampF32;
 use nb::block;
 
 use crate::system::hal::adc::{Adc, Enabled};
@@ -112,5 +113,5 @@ fn transpose_adc(sample: u32, slope: u32) -> f32 {
 
     let phase = (slope as f32 - sample as f32) / slope as f32;
     let scaled = min + phase * span;
-    ((scaled + offset_compensation) * scale_compensation).clamp(min, min + span)
+    ((scaled + offset_compensation) * scale_compensation).clamp_f32(min, min + span)
 }
