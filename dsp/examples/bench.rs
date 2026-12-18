@@ -65,6 +65,7 @@ fn benchmark_percussion() -> f64 {
                     body: 1.0,
                     glide: 1.0,
                     ombak: 0.0,
+                    ..PercussionParameters::default()
                 },
                 10.0,
                 &mut random,

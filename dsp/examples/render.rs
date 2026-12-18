@@ -290,6 +290,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Config, String> {
             body: config.body,
             glide: config.glide,
             ombak: config.ombak,
+            ..PercussionParameters::default()
         };
         if ![
             percussion_parameters.size,
@@ -425,6 +426,7 @@ fn render_percussion(config: &Config) -> Result<(Vec<f32>, Vec<f32>), String> {
         body: config.body,
         glide: config.glide,
         ombak: config.ombak,
+        ..PercussionParameters::default()
     };
 
     let total_frames = (config.seconds * config.sample_rate).round() as usize;

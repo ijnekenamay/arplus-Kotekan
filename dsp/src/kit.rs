@@ -9,7 +9,10 @@ use crate::Random;
 
 pub const VOICE_COUNT: usize = 6;
 
-const BUS_FREQUENCIES: [f32; 3] = [110.0, 220.0, 330.0];
+/// Sympathy bus mode ratios over the tuning tonic (spec undecided
+/// item 8, resolved in batch 9): at the default 55 Hz tonic these
+/// are the previous fixed 110/220/330 Hz.
+const BUS_TONIC_RATIOS: [f32; 3] = [2.0, 4.0, 6.0];
 const BUS_WEIGHTS: [f32; 3] = [1.0, 0.45, 0.2];
 const BUS_DECAY_SECONDS: f32 = 0.18;
 const BUS_SEND_GAIN: f32 = 0.5;
@@ -38,6 +41,15 @@ pub enum Role {
 #[derive(Clone, Copy, Debug)]
 pub struct VoicePersonality {
     pub base_size: f32,
+    /// Scale degree within the octave (Phase 7, spec undecided item
+    /// 5): 0 is the tonic, values wrap by the current scale's length,
+    /// so the same personality retunes musically in every scale.
+    pub scale_degree: i8,
+    /// Octave register above the tuning tonic. Kept separate from
+    /// the degree so switching between 5-, 7-, and 24-note scales
+    /// preserves each voice's register instead of collapsing the
+    /// pitch toward the tonic.
+    pub octave: i8,
     pub material_bias: f32,
     pub mode_ratio_offset: f32,
     pub exciter: f32,
@@ -68,6 +80,7 @@ impl KitDefinition {
             ]
             .iter()
             .all(|value| value.is_finite() && (0.0..=1.0).contains(value))
+                && (-2..=4).contains(&voice.octave)
                 && voice.mode_ratio_offset.is_finite()
                 && (-1.0..=1.0).contains(&voice.mode_ratio_offset)
                 && voice.pan.is_finite()
@@ -76,11 +89,84 @@ impl KitDefinition {
     }
 }
 
+/// Kit tuning (Phase 7): a tonic plus the scale's cumulative cents
+/// within one octave (`cents[0] == 0`, strictly increasing, all
+/// below 1200). Microtonal scales are represented exactly at cent
+/// resolution; the control crate builds these from the 31-scale
+/// library (quarter-tone steps) plus the slendro/pelog
+/// approximations of spec 6.6.2.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Tuning {
+    pub tonic_hz: f32,
+    pub cents: [i16; 24],
+    pub len: u8,
+}
+
+impl Tuning {
+    pub fn new(tonic_hz: f32, cents: &[i16]) -> Option<Self> {
+        if !tonic_hz.is_finite() || !(20.0..=1_000.0).contains(&tonic_hz) {
+            return None;
+        }
+        if cents.is_empty() || cents.len() > 24 || cents[0] != 0 {
+            return None;
+        }
+        if cents.windows(2).any(|pair| pair[1] <= pair[0]) || cents[cents.len() - 1] >= 1200 {
+            return None;
+        }
+        let mut table = [0_i16; 24];
+        table[..cents.len()].copy_from_slice(cents);
+        Some(Self {
+            tonic_hz,
+            cents: table,
+            len: cents.len() as u8,
+        })
+    }
+
+    /// 12-tone equal temperament at the given tonic; the engine
+    /// default before the controller publishes a culture tuning.
+    pub fn chromatic(tonic_hz: f32) -> Self {
+        let mut cents = [0_i16; 24];
+        for (index, cent) in cents.iter_mut().take(12).enumerate() {
+            *cent = index as i16 * 100;
+        }
+        Self {
+            tonic_hz,
+            cents,
+            len: 12,
+        }
+    }
+
+    fn is_valid(self) -> bool {
+        Self::new(self.tonic_hz, &self.cents[..self.len as usize]).is_some()
+    }
+
+    /// Cents above the tonic for a personality's degree/octave.
+    pub fn degree_cents(self, scale_degree: i8, octave: i8) -> f32 {
+        let index = (scale_degree as i32).rem_euclid(self.len as i32) as usize;
+        octave as f32 * 1200.0 + self.cents[index] as f32
+    }
+
+    /// Fundamental frequency for a degree/octave plus a continuous
+    /// transpose (the Tune macro, in cents).
+    pub fn frequency(self, scale_degree: i8, octave: i8, transpose_cents: f32) -> f32 {
+        let cents = self.degree_cents(scale_degree, octave) + transpose_cents;
+        self.tonic_hz * libm::expf(cents * core::f32::consts::LN_2 / 1200.0)
+    }
+}
+
+impl Default for Tuning {
+    fn default() -> Self {
+        Self::chromatic(55.0)
+    }
+}
+
 pub const METAL_KIT: KitDefinition = KitDefinition {
     name: "Metal",
     voices: [
         VoicePersonality {
             base_size: 0.92,
+            scale_degree: 0,
+            octave: 0,
             material_bias: 0.12,
             mode_ratio_offset: 0.0,
             exciter: 0.35,
@@ -93,6 +179,8 @@ pub const METAL_KIT: KitDefinition = KitDefinition {
         },
         VoicePersonality {
             base_size: 0.72,
+            scale_degree: 0,
+            octave: 1,
             material_bias: 0.22,
             mode_ratio_offset: 0.0,
             exciter: 0.45,
@@ -105,6 +193,8 @@ pub const METAL_KIT: KitDefinition = KitDefinition {
         },
         VoicePersonality {
             base_size: 0.48,
+            scale_degree: 1,
+            octave: 2,
             material_bias: 0.32,
             mode_ratio_offset: 0.04,
             exciter: 0.72,
@@ -117,6 +207,8 @@ pub const METAL_KIT: KitDefinition = KitDefinition {
         },
         VoicePersonality {
             base_size: 0.48,
+            scale_degree: 1,
+            octave: 2,
             material_bias: 0.32,
             mode_ratio_offset: 0.04,
             exciter: 0.72,
@@ -129,6 +221,8 @@ pub const METAL_KIT: KitDefinition = KitDefinition {
         },
         VoicePersonality {
             base_size: 0.25,
+            scale_degree: 0,
+            octave: 3,
             material_bias: 0.42,
             mode_ratio_offset: 0.08,
             exciter: 0.82,
@@ -141,6 +235,8 @@ pub const METAL_KIT: KitDefinition = KitDefinition {
         },
         VoicePersonality {
             base_size: 0.08,
+            scale_degree: 3,
+            octave: 3,
             material_bias: 0.65,
             mode_ratio_offset: 0.15,
             exciter: 0.62,
@@ -191,8 +287,17 @@ impl MacroValues {
         .all(|value| value.is_finite() && (0.0..=1.0).contains(value))
     }
 
-    fn resolve(self, personality: VoicePersonality) -> (Parameters, f32) {
+    /// Resolve macros against a personality and the current tuning.
+    /// The Tune macro is the kit reference pitch (spec 5: TONE is
+    /// the tonic transpose, +-12 semitones, continuous so it bends
+    /// ringing voices); the scale degree itself never moves.
+    fn resolve(self, personality: VoicePersonality, tuning: Tuning) -> (Parameters, f32) {
         let tune_semitones = (self.tune - 0.5) * 24.0;
+        let pitch_hz = tuning.frequency(
+            personality.scale_degree,
+            personality.octave,
+            tune_semitones * 100.0,
+        );
         let material =
             (personality.material_bias + (self.material - 0.5) * 0.8).clamp_f32(0.0, 1.0);
         let strike = (personality.exciter + self.strike - 0.5).clamp_f32(0.0, 1.0);
@@ -204,6 +309,7 @@ impl MacroValues {
         (
             Parameters {
                 size: personality.base_size,
+                pitch_hz,
                 material,
                 strike,
                 decay,
@@ -211,7 +317,9 @@ impl MacroValues {
                 glide: personality.pitch_glide,
                 ombak,
             },
-            tune_semitones,
+            // Transpose is already inside pitch_hz; the percussion
+            // transpose input stays 0 so it is not applied twice.
+            0.0,
         )
     }
 }
@@ -226,6 +334,7 @@ fn resolve_ombak(material: f32, independent: f32, is_pair: bool, from_material: 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
     InvalidKit,
+    InvalidTuning,
     InvalidMacros,
     InvalidWidth,
     InvalidVoiceIndex,
@@ -242,6 +351,14 @@ impl From<PercussionError> for Error {
 pub struct KitEngine<'a, const MODES: usize = 6> {
     voices: [Percussion<MODES>; VOICE_COUNT],
     kit: &'a KitDefinition,
+    tuning: Tuning,
+    /// Personality/tuning each voice was struck with. A kit or scale
+    /// switch applies to idle voices and future strikes immediately,
+    /// while ringing voices ring out with their struck personality
+    /// (spec 4.4.5: the previous kit's resonance is not cut).
+    active_personalities: [VoicePersonality; VOICE_COUNT],
+    active_tunings: [Tuning; VOICE_COUNT],
+    sample_rate: f32,
     macros: MacroValues,
     sympathy_sends: [f32; VOICE_COUNT],
     pan_gains: [[f32; 2]; VOICE_COUNT],
@@ -271,6 +388,10 @@ impl<'a, const MODES: usize> KitEngine<'a, MODES> {
                 Percussion::new(sample_rate, memory)?,
             ],
             kit,
+            tuning: Tuning::default(),
+            active_personalities: kit.voices,
+            active_tunings: [Tuning::default(); VOICE_COUNT],
+            sample_rate,
             macros: MacroValues::default(),
             sympathy_sends: [0.0; VOICE_COUNT],
             pan_gains: [[0.0; 2]; VOICE_COUNT],
@@ -290,11 +411,39 @@ impl<'a, const MODES: usize> KitEngine<'a, MODES> {
         self.kit.name
     }
 
+    /// Switch kit (culture sphere, spec 4.4.5). Idle voices adopt
+    /// the new personalities at once; ringing voices keep the
+    /// personality they were struck with until their hand mute
+    /// completes, so the previous kit rings out over the new one.
+    /// All coefficient changes slew per sample (review D-7), so the
+    /// switch itself does not click.
     pub fn set_kit(&mut self, kit: &'a KitDefinition) -> Result<(), Error> {
         if !kit.is_valid() {
             return Err(Error::InvalidKit);
         }
         self.kit = kit;
+        self.update_routing();
+        Ok(())
+    }
+
+    pub fn tuning(&self) -> Tuning {
+        self.tuning
+    }
+
+    /// Switch scale tuning (GROUP/SCALE, spec 4.4.5/5). Same
+    /// ring-out rule as `set_kit`. The sympathy bus follows the
+    /// tonic (spec undecided item 8): its modes sit at 2x/4x/6x the
+    /// tonic, which at the default 55 Hz tonic is the previous
+    /// fixed 110/220/330 Hz.
+    pub fn set_tuning(&mut self, tuning: Tuning) -> Result<(), Error> {
+        if !tuning.is_valid() {
+            return Err(Error::InvalidTuning);
+        }
+        if tuning == self.tuning {
+            return Ok(());
+        }
+        self.tuning = tuning;
+        self.bridge.set_tonic(tuning.tonic_hz, self.sample_rate);
         self.update_routing();
         Ok(())
     }
@@ -330,7 +479,9 @@ impl<'a, const MODES: usize> KitEngine<'a, MODES> {
             // a previous hit is left alone (it is not a mute).
             return Ok(());
         }
-        let (parameters, tune_semitones) = self.macros.resolve(personality);
+        let (parameters, tune_semitones) = self.macros.resolve(personality, self.tuning);
+        self.active_personalities[index] = personality;
+        self.active_tunings[index] = self.tuning;
         // Velocity is amplitude, with a 1.5-power curve for dynamics:
         // sequencer ghosts (~104) sit about 11 dB under accents (~240),
         // where the previous strike scaling gave only ~4 dB.
@@ -419,7 +570,21 @@ impl<'a, const MODES: usize> KitEngine<'a, MODES> {
 
     fn update_routing(&mut self) {
         for index in 0..VOICE_COUNT {
-            let personality = self.kit.voices[index];
+            // Idle voices follow the current kit/tuning; ringing
+            // voices keep their struck personality/tuning so a
+            // culture switch rings out instead of morphing mid-hit
+            // (spec 4.4.5). Macros still act on both, continuously.
+            let idle = self.voices[index].is_idle();
+            let personality = if idle {
+                self.kit.voices[index]
+            } else {
+                self.active_personalities[index]
+            };
+            let tuning = if idle {
+                self.tuning
+            } else {
+                self.active_tunings[index]
+            };
             let sympathy_body_multiplier = 0.25 + 1.5 * self.macros.sympathy_body;
             self.sympathy_sends[index] =
                 (personality.sympathy_send * sympathy_body_multiplier).clamp_f32(0.0, 1.0);
@@ -431,7 +596,7 @@ impl<'a, const MODES: usize> KitEngine<'a, MODES> {
             // Idle voices (never triggered, or hand mute completed) are
             // configured so they ring sympathetically (spec 4.3.4);
             // unchanged parameters skip the reconfiguration.
-            let (parameters, tune_semitones) = self.macros.resolve(personality);
+            let (parameters, tune_semitones) = self.macros.resolve(personality, tuning);
             let voice = &mut self.voices[index];
             voice.set_pair_side(match personality.role {
                 Role::KotekanUpper => PairSide::Upper,
@@ -451,19 +616,27 @@ impl<'a, const MODES: usize> KitEngine<'a, MODES> {
 }
 
 struct SympathyBus {
-    modes: [ModalMode; BUS_FREQUENCIES.len()],
+    modes: [ModalMode; BUS_TONIC_RATIOS.len()],
 }
 
 impl SympathyBus {
     fn new(sample_rate: f32) -> Self {
-        let mut modes = [ModalMode::new(); BUS_FREQUENCIES.len()];
-        for (mode, frequency) in modes.iter_mut().zip(BUS_FREQUENCIES.iter()) {
+        let mut bus = Self {
+            modes: [ModalMode::new(); BUS_TONIC_RATIOS.len()],
+        };
+        bus.set_tonic(Tuning::default().tonic_hz, sample_rate);
+        bus
+    }
+
+    fn set_tonic(&mut self, tonic_hz: f32, sample_rate: f32) {
+        for (mode, ratio) in self.modes.iter_mut().zip(BUS_TONIC_RATIOS.iter()) {
             // Peak-normalized: resonance gain 1.0 per mode. The previous
             // (1-r)^2 scaling made the bus ~33 dB down at 110 Hz, so
-            // sympathy was inaudible at any macro setting.
-            mode.configure_peak_normalized(*frequency, BUS_DECAY_SECONDS, sample_rate, 1.0);
+            // sympathy was inaudible at any macro setting. Coefficient
+            // changes slew per sample, so retuning the bus mid-ring
+            // glides instead of clicking.
+            mode.configure_peak_normalized(tonic_hz * ratio, BUS_DECAY_SECONDS, sample_rate, 1.0);
         }
-        Self { modes }
     }
 
     fn tick(&mut self, input: f32) -> f32 {
@@ -544,22 +717,120 @@ mod tests {
 
     #[test]
     fn tune_macro_maps_to_twelve_semitone_offsets() {
+        // Phase 7: Tune is the tonic transpose. Voice 0 is degree 0 /
+        // octave 0, so at the default 55 Hz tonic the pitch is
+        // 27.5 / 55 / 110 Hz across the macro range, carried in
+        // pitch_hz (the percussion transpose input stays 0).
         let personality = METAL_KIT.voices[0];
         let (low_parameters, low_tune) = MacroValues {
             tune: 0.0,
             ..MacroValues::default()
         }
-        .resolve(personality);
+        .resolve(personality, Tuning::default());
+        let (mid_parameters, _) = MacroValues::default().resolve(personality, Tuning::default());
         let (high_parameters, high_tune) = MacroValues {
             tune: 1.0,
             ..MacroValues::default()
         }
-        .resolve(personality);
+        .resolve(personality, Tuning::default());
 
         assert_eq!(low_parameters.size, personality.base_size);
         assert_eq!(high_parameters.size, personality.base_size);
-        assert_eq!(low_tune, -12.0);
-        assert_eq!(high_tune, 12.0);
+        assert_eq!(low_tune, 0.0);
+        assert_eq!(high_tune, 0.0);
+        assert!((low_parameters.pitch_hz - 27.5).abs() < 0.01);
+        assert!((mid_parameters.pitch_hz - 55.0).abs() < 0.01);
+        assert!((high_parameters.pitch_hz - 110.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn tuning_degree_cents_wrap_by_scale_length_and_keep_register() {
+        // Slendro approximation (spec 6.6.2): 250/250/250/250/200.
+        let slendro = Tuning::new(55.0, &[0, 250, 500, 750, 1000]).unwrap();
+        assert_eq!(slendro.degree_cents(0, 0), 0.0);
+        assert_eq!(slendro.degree_cents(1, 2), 2650.0);
+        // Degree wraps by scale length; octave register is separate,
+        // so degree 5 in a 5-note scale is the tonic pitch class.
+        assert_eq!(slendro.degree_cents(5, 0), 0.0);
+        assert_eq!(slendro.degree_cents(-1, 1), 2200.0);
+        // Metal voice pitches in its home tuning.
+        let expected = [55.0, 110.0, 253.9, 253.9, 440.0, 678.6];
+        for (voice, want) in METAL_KIT.voices.iter().zip(expected) {
+            let got = slendro.frequency(voice.scale_degree, voice.octave, 0.0);
+            assert!((got - want).abs() < 0.5, "got {got}, want {want}");
+        }
+        // Same personalities in a 7-note scale keep their registers
+        // (no collapse toward the tonic as degree-span semantics
+        // would cause in a 24-note scale).
+        let quarter = Tuning::new(
+            55.0,
+            &[
+                0, 50, 100, 150, 200, 250, 300, 350, 400, 450, 500, 550, 600, 650, 700, 750, 800,
+                850, 900, 950, 1000, 1050, 1100, 1150,
+            ],
+        )
+        .unwrap();
+        let shimmer = METAL_KIT.voices[5];
+        let hz = quarter.frequency(shimmer.scale_degree, shimmer.octave, 0.0);
+        assert!(hz > 400.0, "shimmer collapsed to {hz} Hz"); // 479.8 Hz: octave 3 + 150 cents
+                                                             // Invalid tunings are rejected.
+        assert!(Tuning::new(55.0, &[]).is_none());
+        assert!(Tuning::new(55.0, &[100]).is_none());
+        assert!(Tuning::new(55.0, &[0, 0]).is_none());
+        assert!(Tuning::new(55.0, &[0, 1200]).is_none());
+        assert!(Tuning::new(f32::NAN, &[0]).is_none());
+    }
+
+    #[test]
+    fn kit_switch_rings_out_and_does_not_click() {
+        // Spec 4.4.5: the previous kit's resonance is not cut. A
+        // ringing voice keeps its struck personality/tuning across
+        // set_kit/set_tuning; the next strike uses the new ones.
+        let mut memory = memory();
+        let mut engine = KitEngine::<6>::new(48_000.0, &mut memory, &METAL_KIT).unwrap();
+        let mut random = TestRandom::new(7);
+        engine
+            .trigger_voice_with_velocity(0, 255, 2.0, &mut random)
+            .unwrap();
+        let mut alternate = METAL_KIT;
+        alternate.name = "Alternate";
+        alternate.voices[0].base_size = 0.1;
+        alternate.voices[0].octave = 3;
+        let mut previous = 0.0f32;
+        let mut max_delta = 0.0f32;
+        for index in 0..48_000 {
+            if index == 4_800 {
+                engine.set_kit(&alternate).unwrap();
+                engine
+                    .set_tuning(Tuning::new(55.0, &[0, 200, 300, 700, 800]).unwrap())
+                    .unwrap();
+            }
+            let (left, _) = engine.next_sample();
+            if index > 0 {
+                max_delta = max_delta.max((left - previous).abs());
+            }
+            previous = left;
+        }
+        // The switch happens mid-ring; coefficient slewing keeps the
+        // sample-to-sample delta at ordinary ring levels.
+        assert!(max_delta < 0.05, "kit switch clicked: delta={max_delta}");
+        // Ringing voice kept its struck personality; idle voices
+        // adopted the new kit.
+        assert_eq!(engine.active_personalities[0].octave, 0);
+        // Next strike captures the new personality/tuning.
+        engine
+            .trigger_voice_with_velocity(0, 255, 2.0, &mut random)
+            .unwrap();
+        assert_eq!(engine.active_personalities[0].octave, 3);
+        assert_eq!(engine.tuning().len, 5);
+        assert_eq!(
+            engine.set_tuning(Tuning {
+                tonic_hz: f32::NAN,
+                cents: [0; 24],
+                len: 1,
+            }),
+            Err(Error::InvalidTuning)
+        );
     }
 
     #[test]
@@ -777,8 +1048,13 @@ mod tests {
         }
         assert!(peak_activity[0] > 0.01, "struck activity={peak_activity:?}");
         for (voice, activity) in peak_activity.iter().enumerate().skip(1) {
+            // Threshold lowered in batch 9: voice 0 now sits on the
+            // 55 Hz tonic (was 68.7 Hz size-derived), so less of its
+            // energy lands on the 110 Hz bus mode and the faintest
+            // voice measures ~0.00019. Still >40 dB over silence and
+            // far under the struck voice.
             assert!(
-                *activity > 0.0002,
+                *activity > 0.0001,
                 "voice {voice} did not ring sympathetically: {peak_activity:?}"
             );
             assert!(

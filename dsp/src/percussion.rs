@@ -83,6 +83,12 @@ pub enum PairSide {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Parameters {
     pub size: f32,
+    /// Explicit fundamental pitch in Hz from the kit tuning (Phase 7:
+    /// tonic + scale degree). Zero derives the pitch from `size`
+    /// instead, which is the pre-Phase-7 behavior direct users and
+    /// tests rely on. `size` still drives decay/register character
+    /// either way.
+    pub pitch_hz: f32,
     pub material: f32,
     pub strike: f32,
     pub decay: f32,
@@ -95,6 +101,7 @@ impl Default for Parameters {
     fn default() -> Self {
         Self {
             size: 0.5,
+            pitch_hz: 0.0,
             material: 0.25,
             strike: 0.5,
             decay: 0.5,
@@ -107,17 +114,19 @@ impl Default for Parameters {
 
 impl Parameters {
     fn is_valid(self) -> bool {
-        [
-            self.size,
-            self.material,
-            self.strike,
-            self.decay,
-            self.body,
-            self.glide,
-            self.ombak,
-        ]
-        .iter()
-        .all(|value| value.is_finite() && (0.0..=1.0).contains(value))
+        (self.pitch_hz == 0.0
+            || (self.pitch_hz.is_finite() && (20.0..=4_000.0).contains(&self.pitch_hz)))
+            && [
+                self.size,
+                self.material,
+                self.strike,
+                self.decay,
+                self.body,
+                self.glide,
+                self.ombak,
+            ]
+            .iter()
+            .all(|value| value.is_finite() && (0.0..=1.0).contains(value))
     }
 }
 
@@ -538,6 +547,7 @@ impl<const MODES: usize> Percussion<MODES> {
             // right after this, so a decay/body-only macro move does
             // not need the full reconfiguration either.
             let unchanged = cached.size == parameters.size
+                && cached.pitch_hz == parameters.pitch_hz
                 && cached.material == parameters.material
                 && cached.strike == parameters.strike
                 && cached.glide == parameters.glide
@@ -570,6 +580,14 @@ impl<const MODES: usize> Percussion<MODES> {
         self.rested = false;
     }
 
+    /// True while the voice is receptive (never struck, or hand mute
+    /// completed): the kit engine applies kit/tuning changes to idle
+    /// voices immediately and lets ringing voices ring out with the
+    /// personality they were struck with (spec 4.4.5).
+    pub(crate) fn is_idle(&self) -> bool {
+        self.idle
+    }
+
     #[cfg(test)]
     pub(crate) fn idle_configure_count(&self) -> usize {
         self.idle_configure_count
@@ -598,8 +616,16 @@ impl<const MODES: usize> Percussion<MODES> {
         // +-2 cents maxed out at a 0.5 Hz beat, below perception for
         // this purpose; spec 6.6.2 leaves the final range to listening.
         let pitch_cents = pitch_jitter_cents + self.detune_sign * parameters.ombak * 20.0;
+        // Phase 7: an explicit tuning pitch (tonic + scale degree,
+        // computed by the kit engine) replaces the size-derived
+        // fundamental; jitter/ombak/transpose still apply on top.
+        let base_frequency = if parameters.pitch_hz > 0.0 {
+            parameters.pitch_hz
+        } else {
+            size_frequency
+        };
         let frequency =
-            size_frequency * libm::expf(pitch_cents * LN_2 / 1200.0 + tune_semitones * LN_2 / 12.0);
+            base_frequency * libm::expf(pitch_cents * LN_2 / 1200.0 + tune_semitones * LN_2 / 12.0);
         self.target_frequency = frequency.clamp_f32(MIN_FREQUENCY, self.sample_rate * 0.4);
         self.target_delay = delay_for_frequency(self.sample_rate, self.target_frequency);
 
@@ -921,7 +947,16 @@ impl<const MODES: usize> Percussion<MODES> {
         let Some((applied, applied_tune, applied_offset)) = self.applied else {
             return;
         };
-        let changed = (parameters.size - applied.size).abs() >= 0.01
+        // Pitch deadband is relative (~5 cents, matching the Tune
+        // deadband below) so continuous Tune bends glide instead of
+        // reconfiguring on every control tick.
+        let pitch_changed = match (parameters.pitch_hz, applied.pitch_hz) {
+            (0.0, 0.0) => false,
+            (new, old) if new > 0.0 && old > 0.0 => (new / old - 1.0).abs() >= 0.003,
+            _ => true,
+        };
+        let changed = pitch_changed
+            || (parameters.size - applied.size).abs() >= 0.01
             || (parameters.material - applied.material).abs() >= 0.01
             || (parameters.strike - applied.strike).abs() >= 0.01
             || (parameters.glide - applied.glide).abs() >= 0.01
@@ -1108,6 +1143,7 @@ mod tests {
             body: 1.0,
             glide: 1.0,
             ombak: 1.0,
+            ..Parameters::default()
         };
         let output = render::<6>(extremes, 1.0, 2, 48_000);
         assert_eq!(analyze(&output, 48_000.0).non_finite_samples, 0);
@@ -1256,6 +1292,7 @@ mod tests {
             body: 0.5,
             glide: 0.0,
             ombak: 0.0,
+            ..Parameters::default()
         };
         for gate_seconds in [0.005, 0.015, 0.03, 0.05] {
             let mut voice = voice::<6>();
@@ -1563,6 +1600,7 @@ mod tests {
                     body: 0.24,
                     glide: 0.08,
                     ombak: 0.5,
+                    ..Parameters::default()
                 },
             ),
             (
@@ -1575,6 +1613,7 @@ mod tests {
                     body: 0.5,
                     glide: 0.18,
                     ombak: 0.0,
+                    ..Parameters::default()
                 },
             ),
             (
@@ -1587,6 +1626,7 @@ mod tests {
                     body: 0.35,
                     glide: 0.12,
                     ombak: 0.0,
+                    ..Parameters::default()
                 },
             ),
         ] {
@@ -1655,6 +1695,7 @@ mod tests {
             body: 0.0,
             glide: 0.0,
             ombak: 0.0,
+            ..Parameters::default()
         };
         let tail_rms = |adjust: fn(&mut Percussion<6>)| {
             let mut ringing = voice::<6>();
