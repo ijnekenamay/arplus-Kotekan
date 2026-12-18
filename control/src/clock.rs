@@ -11,6 +11,14 @@ const BEATS_PER_BAR: u8 = 4;
 const STEPS_PER_BEAT: u64 = 4;
 const MAX_INTERVAL_SAMPLES: u64 = u32::MAX as u64 / 4;
 const SMOOTHING_SHIFT: u32 = 2;
+/// A tap arriving more than this long after the previous one starts a new
+/// tap series instead of averaging with stale taps. The effective expiry
+/// is the larger of this and 1.5 current periods, so slow tempos can
+/// still be tapped.
+const TAP_EXPIRY_SECONDS: u64 = 2;
+/// Taps closer together than this are button bounce, not tempo (100 ms is
+/// 600 BPM, above any musical tap tempo).
+const TAP_MIN_INTERVAL_MS: u64 = 100;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ClockSource {
@@ -228,7 +236,14 @@ impl ClockEngine {
         Ok(())
     }
 
-    /// RESET-button taps establish or adjust the internal quarter-note tempo.
+    /// RESET-button taps establish or adjust the internal quarter-note
+    /// tempo. Callers timestamp the press edge, not the release, so hold
+    /// duration does not jitter the measurement.
+    ///
+    /// A tap after a long pause starts a new series: it is only recorded,
+    /// leaving a running internal clock's tempo and phase untouched, and
+    /// the next tap sets the tempo and restarts the bar. This also makes
+    /// the press that begins a settings long-press harmless while playing.
     pub fn on_tap(&mut self, sample: u64) -> Result<(), ClockError> {
         self.check_time(sample)?;
         self.last_observed_sample = Some(sample);
@@ -238,14 +253,41 @@ impl ClockEngine {
         }
 
         if let Some(last) = self.last_tap_sample {
-            self.observe_interval(sample - last)?;
-            self.source = ClockSource::Internal;
-            self.reset_bar(sample);
-            self.event_pending = true;
+            let gap = sample - last;
+            if gap < self.sample_rate as u64 * TAP_MIN_INTERVAL_MS / 1_000 {
+                // Bounce: keep the series timing from the real tap.
+                return Ok(());
+            }
+            let period_samples = self.quarter_period_q32 >> 32;
+            let expiry = (self.sample_rate as u64 * TAP_EXPIRY_SECONDS)
+                .max(period_samples + period_samples / 2);
+            if gap <= expiry {
+                self.observe_interval(gap)?;
+                self.source = ClockSource::Internal;
+                self.reset_bar(sample);
+                self.event_pending = true;
+                self.last_advanced_sample = Some(sample);
+            }
+            // A stale tap falls through and only re-arms the series; a
+            // running internal clock keeps playing undisturbed.
         }
         self.last_tap_sample = Some(sample);
-        self.last_advanced_sample = Some(sample);
         Ok(())
+    }
+
+    /// Stop the internal clock. The tempo estimate is retained so a later
+    /// tap series restarts near the previous tempo. External clock is not
+    /// affected: its presence is run/stop, so the next edge would restart
+    /// it anyway.
+    pub fn stop_internal(&mut self) {
+        if self.source != ClockSource::Internal {
+            return;
+        }
+        self.source = ClockSource::Stopped;
+        self.last_tap_sample = None;
+        self.event_pending = false;
+        self.next_event = 0;
+        self.phase_q32 = 0;
     }
 
     /// Reset to a bar head without changing the selected clock source or tempo.
@@ -665,6 +707,80 @@ mod tests {
             .unwrap()
             .expect("reset returns to bar head");
         assert_eq!(event.sample, 120_109);
+    }
+
+    #[test]
+    fn tap_after_long_pause_starts_a_new_series() {
+        let mut clock = started_internal_clock(1);
+        assert_eq!(clock.tempo_milli_bpm(), Some(120_000));
+        let _ = clock.poll(24_000).unwrap();
+
+        // One press minutes later (here 200,000 samples): it must not
+        // average with the stale taps or reset the bar.
+        clock.on_tap(224_000).unwrap();
+        assert_eq!(clock.source(), ClockSource::Internal);
+        assert_eq!(clock.tempo_milli_bpm(), Some(120_000));
+        let mut last = None;
+        while let Some(event) = clock.poll(224_000).unwrap() {
+            last = Some(event);
+        }
+        let last = last.expect("internal clock kept playing");
+        assert_eq!((last.bar, last.step), (2, 1));
+
+        // The second tap of the new series sets the tempo and restarts
+        // the bar.
+        clock.on_tap(254_000).unwrap();
+        let tempo = clock.tempo_milli_bpm().unwrap();
+        assert!((110_000..120_000).contains(&tempo), "tempo={tempo}");
+        let event = clock.poll(254_000).unwrap().expect("bar restarts");
+        assert_eq!((event.bar, event.step, event.sample), (0, 0, 254_000));
+    }
+
+    #[test]
+    fn tap_bounce_does_not_disturb_the_series() {
+        let mut clock = started_internal_clock(1);
+        clock.on_tap(25_000).unwrap();
+        clock.on_tap(48_000).unwrap();
+        assert_eq!(clock.tempo_milli_bpm(), Some(120_000));
+    }
+
+    #[test]
+    fn slow_tap_tempo_expiry_scales_with_period() {
+        // 30 BPM: period 96,000 samples (2 s). A 130,000-sample gap is
+        // over the fixed 2 s expiry but within 1.5 periods, so it still
+        // counts as a tap in the same series.
+        let mut clock = ClockEngine::new(48_000).unwrap();
+        clock.on_tap(0).unwrap();
+        clock.on_tap(96_000).unwrap();
+        assert_eq!(clock.tempo_milli_bpm(), Some(30_000));
+        clock.on_tap(226_000).unwrap();
+        let tempo = clock.tempo_milli_bpm().unwrap();
+        assert!(tempo < 30_000, "tempo={tempo}");
+        let event = clock.poll(226_000).unwrap().expect("bar restarts");
+        assert_eq!((event.bar, event.step), (0, 0));
+    }
+
+    #[test]
+    fn stop_internal_stops_and_taps_restart() {
+        let mut clock = started_internal_clock(1);
+        let _ = clock.poll(24_000).unwrap();
+        clock.stop_internal();
+        assert_eq!(clock.source(), ClockSource::Stopped);
+        assert!(!clock.is_running());
+        assert!(clock.poll(48_000).unwrap().is_none());
+
+        // A single tap only re-arms the series; the second restarts near
+        // the retained tempo.
+        clock.on_tap(96_000).unwrap();
+        assert_eq!(clock.source(), ClockSource::Stopped);
+        clock.on_tap(120_000).unwrap();
+        assert_eq!(clock.source(), ClockSource::Internal);
+        assert_eq!(clock.tempo_milli_bpm(), Some(120_000));
+
+        // Stop does not fight an external clock.
+        clock.on_external_pulse(144_000).unwrap();
+        clock.stop_internal();
+        assert_eq!(clock.source(), ClockSource::External);
     }
 
     #[test]

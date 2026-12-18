@@ -14,6 +14,11 @@ const SAMPLE_RATE: u32 = 95_586;
 const MAX_TICK_EVENTS: usize = MAX_EVENTS_PER_STEP;
 const DEFAULT_TEMPO_MILLI_BPM: u64 = 120_000;
 const SETTINGS_HOLD_TICKS: usize = 1_000;
+/// Holding RESET this long (past the settings toggle at
+/// `SETTINGS_HOLD_TICKS`) stops the internal clock. There is no dedicated
+/// Run/Stop control: external clock presence is run/stop, tap tempo starts
+/// the internal clock, and this hold stops it.
+const STOP_HOLD_TICKS: usize = 2_000;
 /// Poll horizon margin beyond the grid delay: one control tick plus one
 /// audio block. The audible grid is delayed by exactly the maximum Pocket
 /// offset magnitude (see `max_pocket_offset_samples`); this margin only
@@ -136,6 +141,7 @@ pub struct GrooveboxController {
     confirm_ticks: u8,
     settings_mode: bool,
     reset_long_press_handled: bool,
+    reset_stop_handled: bool,
     reset_pressed_in_settings: bool,
     settings_select_rsnx: bool,
     settings: GrooveboxSettings,
@@ -187,6 +193,7 @@ impl GrooveboxController {
             confirm_ticks: 0,
             settings_mode: false,
             reset_long_press_handled: false,
+            reset_stop_handled: false,
             reset_pressed_in_settings: false,
             settings_select_rsnx: false,
             settings,
@@ -426,6 +433,16 @@ impl GrooveboxController {
         if button.clicked() {
             self.reset_pressed_in_settings = self.settings_mode;
             self.reset_long_press_handled = false;
+            self.reset_stop_handled = false;
+            // Tap tempo measures the press edge, not the release, so hold
+            // duration does not jitter the tempo. If this press turns into
+            // a settings long-press, the tap is a stale-series start and
+            // leaves a running clock undisturbed (see ClockEngine::on_tap).
+            if !self.settings_mode {
+                if let Some(clock) = self.clock.as_mut() {
+                    self.fault |= clock.on_tap(self.sample).is_err();
+                }
+            }
         }
         if button.pressed()
             && button.held_for() >= SETTINGS_HOLD_TICKS
@@ -433,6 +450,12 @@ impl GrooveboxController {
         {
             self.settings_mode = !self.settings_mode;
             self.reset_long_press_handled = true;
+        }
+        if button.pressed() && button.held_for() >= STOP_HOLD_TICKS && !self.reset_stop_handled {
+            self.reset_stop_handled = true;
+            if let Some(clock) = self.clock.as_mut() {
+                clock.stop_internal();
+            }
         }
         if !button.released() {
             return;
@@ -448,10 +471,6 @@ impl GrooveboxController {
         self.reset_pressed_in_settings = false;
         if pressed_in_settings && self.settings_mode {
             self.cycle_selected_setting();
-        } else if !pressed_in_settings && !self.settings_mode {
-            if let Some(clock) = self.clock.as_mut() {
-                self.fault |= clock.on_tap(self.sample).is_err();
-            }
         }
     }
 
@@ -754,6 +773,42 @@ mod tests {
 
         assert_eq!(controller.clock.as_ref().unwrap().ppqn(), 8);
         assert!(controller.settings_mode);
+    }
+
+    #[test]
+    fn reset_tap_measures_press_edge_and_long_hold_stops_internal() {
+        let mut controller = GrooveboxController::with_settings(1, GrooveboxSettings::default());
+        let mut inputs = inputs();
+        let mut buttons = [false; 7];
+        buttons[1] = true;
+
+        // Press at 0, hold 100 ticks, release; press at 48,000, hold 10
+        // ticks, release. Press-to-press is 48,000 samples; release-to-
+        // release would be 39,360 and give a different tempo.
+        inputs.apply_input_snapshot(snapshot([0.5; 10], buttons));
+        controller.update(&inputs, CvAssignment::Tonic, 0);
+        inputs.apply_input_snapshot(snapshot([0.5; 10], [false; 7]));
+        controller.update(&inputs, CvAssignment::Tonic, 9_600);
+        inputs.apply_input_snapshot(snapshot([0.5; 10], buttons));
+        controller.update(&inputs, CvAssignment::Tonic, 48_000);
+        inputs.apply_input_snapshot(snapshot([0.5; 10], [false; 7]));
+        controller.update(&inputs, CvAssignment::Tonic, 48_960);
+
+        let clock = controller.clock.as_ref().unwrap();
+        assert!(clock.is_running());
+        assert_eq!(clock.tempo_milli_bpm(), Some(95_586 * 60_000 / 48_000));
+
+        // Holding RESET past the settings toggle to STOP_HOLD_TICKS stops
+        // the internal clock.
+        let mut sample = 96_000;
+        for _ in 0..STOP_HOLD_TICKS {
+            inputs.apply_input_snapshot(snapshot([0.5; 10], buttons));
+            controller.update(&inputs, CvAssignment::Tonic, sample);
+            sample += 96;
+        }
+        assert!(!controller.clock.as_ref().unwrap().is_running());
+        inputs.apply_input_snapshot(snapshot([0.5; 10], [false; 7]));
+        controller.update(&inputs, CvAssignment::Tonic, sample);
     }
 
     #[test]
