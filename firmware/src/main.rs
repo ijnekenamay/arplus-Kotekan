@@ -156,6 +156,10 @@ mod app {
         /// linear) interpolation keeps upsampling images down.
         /// One engine sample of latency (~42 us) is inaudible.
         interp_hist: [(f32, f32); 3],
+        /// Last snapshot actually applied to the engine; trigger
+        /// application skips the setter chain when unchanged
+        /// (routing is the expensive part in the audio ISR).
+        last_snapshot: Option<TriggerSnapshot>,
     }
 
     #[cfg(feature = "groovebox")]
@@ -201,6 +205,12 @@ mod app {
             if self.engine.set_width(output.width).is_err() {
                 defmt::error!("Failed to update groovebox width");
             }
+            self.last_snapshot = Some(TriggerSnapshot {
+                macros: output.macros,
+                width: output.width,
+                kit: output.kit,
+                tuning: output.tuning,
+            });
         }
 
         fn enqueue_triggers(&mut self, output: &GrooveboxControlOutput) {
@@ -268,17 +278,29 @@ mod app {
                     // audible time, so a bar-head culture switch
                     // lands exactly on the bar head even though
                     // control emitted it a grid delay earlier.
-                    if self.engine.set_kit(snapshot.kit).is_err() {
-                        defmt::error!("Failed to apply scheduled groovebox kit");
-                    }
-                    if self.engine.set_tuning(snapshot.tuning).is_err() {
-                        defmt::error!("Failed to apply scheduled groovebox tuning");
-                    }
-                    if self.engine.set_macros(snapshot.macros).is_err() {
-                        defmt::error!("Failed to apply scheduled groovebox macros");
-                    }
-                    if self.engine.set_width(snapshot.width).is_err() {
-                        defmt::error!("Failed to apply scheduled groovebox width");
+                    let snapshot_changed = match self.last_snapshot {
+                        Some(last) => {
+                            !core::ptr::eq(last.kit, snapshot.kit)
+                                || last.tuning != snapshot.tuning
+                                || last.macros != snapshot.macros
+                                || last.width != snapshot.width
+                        }
+                        None => true,
+                    };
+                    if snapshot_changed {
+                        if self.engine.set_kit(snapshot.kit).is_err() {
+                            defmt::error!("Failed to apply scheduled groovebox kit");
+                        }
+                        if self.engine.set_tuning(snapshot.tuning).is_err() {
+                            defmt::error!("Failed to apply scheduled groovebox tuning");
+                        }
+                        if self.engine.set_macros(snapshot.macros).is_err() {
+                            defmt::error!("Failed to apply scheduled groovebox macros");
+                        }
+                        if self.engine.set_width(snapshot.width).is_err() {
+                            defmt::error!("Failed to apply scheduled groovebox width");
+                        }
+                        self.last_snapshot = Some(snapshot);
                     }
                     if self
                         .engine
@@ -381,8 +403,8 @@ mod app {
 
     /// Output safety limiter applied to every rendered block,
     /// both firmware variants: non-finite samples become silence
-    /// and magnitude soft-limits toward 0.5 (identity below the
-    /// 0.35 knee), so no engine state can put full-scale
+    /// and magnitude soft-limits toward 0.56 (identity below the
+    /// 0.42 knee), so no engine state can put full-scale
     /// garbage on the outputs and peaks round off instead of
     /// hard-clipping (hardware round 6, 2026-12-18). The
     /// groovebox engine soft-limits at 0.25 upstream and never
@@ -398,8 +420,8 @@ mod app {
         #[cfg(not(feature = "diag-muted"))]
         {
             fn soft_limit(sample: f32) -> f32 {
-                const KNEE: f32 = 0.35;
-                const LIMIT: f32 = 0.5;
+                const KNEE: f32 = 0.42;
+                const LIMIT: f32 = 0.56;
                 if !sample.is_finite() {
                     return 0.0;
                 }
@@ -545,6 +567,7 @@ mod app {
                 core::ptr::addr_of_mut!((*slot).interp_hist),
                 [(0.0, 0.0); 3],
             );
+            core::ptr::write(core::ptr::addr_of_mut!((*slot).last_snapshot), None);
         }
         // SAFETY: the engine field is written once, here, during
         // init; the other GrooveboxAudio fields were written above.

@@ -13,16 +13,16 @@ pub const VOICE_COUNT: usize = 6;
 /// Sympathy bus mode ratios over the tuning tonic (spec undecided
 /// item 8, resolved in batch 9): at the default 55 Hz tonic these
 /// are the previous fixed 110/220/330 Hz.
-const BUS_TONIC_RATIOS: [f32; 3] = [2.0, 4.0, 6.0];
-const BUS_WEIGHTS: [f32; 3] = [0.65, 0.45, 0.2];
-const BUS_DECAY_SECONDS: f32 = 0.18;
+const BUS_TONIC_RATIOS: [f32; 3] = [2.02, 3.97, 6.13];
+const BUS_WEIGHTS: [f32; 3] = [0.58, 0.40, 0.18];
+const BUS_DECAY_SECONDS: f32 = 0.14;
 const BUS_SEND_GAIN: f32 = 0.95;
 /// Raised from 0.65 when harmonic gating (item 1) multiplied
 /// send/return by coupling <= 1. Hardware round 7 trimmed
 /// only the 110 Hz bus mode weight (1.0 -> 0.65): cutting the
 /// return gain too starved sympathy audibility in tests,
 /// and low receivers are already output-trimmed.
-const BUS_RETURN_GAIN: f32 = 1.3;
+const BUS_RETURN_GAIN: f32 = 1.0;
 /// Kit output level. Hardware round 6 (2026-12-18): first real
 /// Patch SM audition was loud and distorted even though host
 /// peaks never reached the 0.5 hard clamp (measured worst case
@@ -44,11 +44,11 @@ const BUS_RETURN_GAIN: f32 = 1.3;
 /// the remaining distortion was residual DMA repeats, not
 /// level, so the mix rises to 1.15 (+3.4 dB) with knee/limit
 /// 0.24/0.42 to restore level with headroom.
-const MIX_GAIN: f32 = 1.15;
+const MIX_GAIN: f32 = 1.25;
 /// Soft-limiter knee: below this the output is exact.
-const OUTPUT_KNEE: f32 = 0.24;
+const OUTPUT_KNEE: f32 = 0.30;
 /// Soft-limiter asymptote: output magnitude never reaches this.
-const OUTPUT_LIMIT: f32 = 0.42;
+const OUTPUT_LIMIT: f32 = 0.48;
 
 /// Rational soft limiter: identity below OUTPUT_KNEE, then
 /// smoothly approaching OUTPUT_LIMIT with unit slope at the
@@ -158,6 +158,10 @@ pub struct KitCharacter {
     pub filter_cutoff_hz: f32,
     /// Fixed filter resonance (Q).
     pub filter_q: f32,
+    /// KS string share of the resonator mix (see Parameters).
+    pub string_mix: f32,
+    /// Shell base frequency at largest size, Hz.
+    pub body_base_hz: f32,
 }
 
 impl KitCharacter {
@@ -191,6 +195,10 @@ impl KitCharacter {
             && (400.0..=16_000.0).contains(&self.filter_cutoff_hz)
             && self.filter_q.is_finite()
             && (0.3..=4.0).contains(&self.filter_q)
+            && self.string_mix.is_finite()
+            && (0.0..=1.0).contains(&self.string_mix)
+            && self.body_base_hz.is_finite()
+            && (40.0..=600.0).contains(&self.body_base_hz)
     }
 }
 
@@ -323,23 +331,25 @@ pub const METAL_KIT: KitDefinition = KitDefinition {
     velocity_brightness: [0.55, 1.25],
     character: KitCharacter {
         stretch: 1.9,
-        damping: 0.65,
+        damping: 0.40,
         harmonic: 0.0,
-        noise: 0.55,
+        noise: 0.9,
         jitter: 0.6,
         tension: 0.5,
         glide: 0.6,
         velocity_glide: 0.2,
-        body: 0.65,
-        sympathy: 1.25,
+        body: 0.55,
+        sympathy: 1.05,
         decay: 1.15,
         body_decay: 1.1,
         voice_spread: 0.5,
         material_range: 1.0,
         strike_range: 0.8,
         decay_range: [0.18, 0.95],
-        filter_cutoff_hz: 9000.0,
+        filter_cutoff_hz: 8000.0,
         filter_q: 0.7,
+        string_mix: 0.28,
+        body_base_hz: 120.0,
     },
     voices: [
         VoicePersonality {
@@ -445,9 +455,9 @@ pub const WOOD_BLIP_KIT: KitDefinition = KitDefinition {
     velocity_brightness: [0.45, 1.05],
     character: KitCharacter {
         stretch: 0.7,
-        damping: 1.7,
+        damping: 1.35,
         harmonic: 0.1,
-        noise: 2.0,
+        noise: 1.4,
         jitter: 1.6,
         tension: 0.6,
         glide: 0.8,
@@ -459,9 +469,11 @@ pub const WOOD_BLIP_KIT: KitDefinition = KitDefinition {
         voice_spread: 1.4,
         material_range: 0.5,
         strike_range: 1.1,
-        decay_range: [0.0, 0.55],
-        filter_cutoff_hz: 3400.0,
-        filter_q: 1.1,
+        decay_range: [0.0, 0.65],
+        filter_cutoff_hz: 5200.0,
+        filter_q: 0.8,
+        string_mix: 0.35,
+        body_base_hz: 180.0,
     },
     voices: [
         VoicePersonality {
@@ -576,12 +588,12 @@ pub const TAIKO_KANE_KIT: KitDefinition = KitDefinition {
         stretch: 0.85,
         damping: 1.15,
         harmonic: 0.1,
-        noise: 1.35,
+        noise: 0.9,
         jitter: 1.1,
         tension: 1.4,
         glide: 1.15,
         velocity_glide: 0.5,
-        body: 1.3,
+        body: 1.1,
         sympathy: 0.55,
         decay: 1.0,
         body_decay: 1.5,
@@ -589,8 +601,10 @@ pub const TAIKO_KANE_KIT: KitDefinition = KitDefinition {
         material_range: 0.6,
         strike_range: 0.9,
         decay_range: [0.08, 0.75],
-        filter_cutoff_hz: 2600.0,
-        filter_q: 0.9,
+        filter_cutoff_hz: 3400.0,
+        filter_q: 0.75,
+        string_mix: 0.45,
+        body_base_hz: 85.0,
     },
     voices: [
         VoicePersonality {
@@ -704,14 +718,14 @@ pub const SKIN_KIT: KitDefinition = KitDefinition {
     velocity_brightness: [0.40, 1.00],
     character: KitCharacter {
         stretch: 0.5,
-        damping: 0.9,
+        damping: 0.75,
         harmonic: 0.2,
-        noise: 1.25,
+        noise: 1.05,
         jitter: 1.5,
         tension: 1.7,
         glide: 1.3,
         velocity_glide: 1.0,
-        body: 1.2,
+        body: 1.05,
         sympathy: 0.7,
         decay: 0.9,
         body_decay: 1.3,
@@ -719,8 +733,10 @@ pub const SKIN_KIT: KitDefinition = KitDefinition {
         material_range: 0.45,
         strike_range: 1.0,
         decay_range: [0.04, 0.70],
-        filter_cutoff_hz: 3000.0,
-        filter_q: 1.35,
+        filter_cutoff_hz: 4600.0,
+        filter_q: 0.85,
+        string_mix: 0.50,
+        body_base_hz: 100.0,
     },
     voices: [
         VoicePersonality {
@@ -851,7 +867,9 @@ pub const TABLA_KIT: KitDefinition = KitDefinition {
         strike_range: 1.1,
         decay_range: [0.10, 0.80],
         filter_cutoff_hz: 6800.0,
-        filter_q: 1.0,
+        filter_q: 0.8,
+        string_mix: 0.55,
+        body_base_hz: 140.0,
     },
     voices: [
         VoicePersonality {
@@ -1076,6 +1094,8 @@ impl MacroValues {
                 body_decay_scale: character.body_decay,
                 filter_cutoff_hz: character.filter_cutoff_hz,
                 filter_q: character.filter_q,
+                string_mix: character.string_mix,
+                body_base_hz: character.body_base_hz,
             },
             // Transpose is already inside pitch_hz; the percussion
             // transpose input stays 0 so it is not applied twice.
@@ -1252,6 +1272,9 @@ pub struct KitEngine<'a, const MODES: usize = 6> {
     side_delay: [f32; 64],
     side_delay_index: usize,
     side_delay_samples: usize,
+    side_lp: f32,
+    side_lp_alpha: f32,
+    activity_decay: f32,
     dc_blockers: [DCBlocker; 2],
 }
 
@@ -1354,7 +1377,16 @@ impl<'a, const MODES: usize> KitEngine<'a, MODES> {
             core::ptr::write(core::ptr::addr_of_mut!((*engine).side_delay_index), 0);
             core::ptr::write(
                 core::ptr::addr_of_mut!((*engine).side_delay_samples),
-                ((sample_rate * 0.00025) as usize).clamp(1, 63),
+                ((sample_rate * 0.00018) as usize).clamp(1, 63),
+            );
+            core::ptr::write(core::ptr::addr_of_mut!((*engine).side_lp), 0.0);
+            core::ptr::write(
+                core::ptr::addr_of_mut!((*engine).side_lp_alpha),
+                1.0 - libm::expf(-2.0 * core::f32::consts::PI * 1_800.0 / sample_rate),
+            );
+            core::ptr::write(
+                core::ptr::addr_of_mut!((*engine).activity_decay),
+                libm::expf(-1.0 / (0.2 * sample_rate)),
             );
             for index in 0..2 {
                 core::ptr::write(
@@ -1577,12 +1609,26 @@ impl<'a, const MODES: usize> KitEngine<'a, MODES> {
                 };
             }
         }
+        // Whole-kit sleep: every voice rested and the bus quiet
+        // means exact silence; zero the output filter states so
+        // their asymptotic tails do not keep the kit (and the
+        // activity LEDs) technically awake forever.
+        if self.voices.iter().all(|voice| voice.is_rested()) && self.bridge.state_peak() < 2.0e-6 {
+            for level in self.activity.iter_mut() {
+                *level *= self.activity_decay;
+            }
+            self.side_lp = 0.0;
+            self.side_delay = [0.0; 64];
+            self.dc_blockers[0].reset();
+            self.dc_blockers[1].reset();
+            return (0.0, 0.0);
+        }
         let mut left = 0.0;
         let mut right = 0.0;
         let mut bridge_input = 0.0;
         for index in 0..VOICE_COUNT {
             let sample = self.voices[index].next_sample();
-            self.activity[index] = sample.abs().max(self.activity[index] * 0.9999);
+            self.activity[index] = sample.abs().max(self.activity[index] * self.activity_decay);
             if sample != 0.0 && receptive_mask & (1 << index) != 0 {
                 bridge_input += sample * self.sympathy_sends[index] * self.send_weights[index];
             }
@@ -1594,7 +1640,13 @@ impl<'a, const MODES: usize> KitEngine<'a, MODES> {
         // the per-voice Q compensation in `Percussion::inject_sympathy`.
         // A non-finite bus state resets instead of injecting NaN into
         // every voice forever (clamp_f32 passes NaN through).
-        let mut bridge_output = self.bridge.tick(bridge_input * BUS_SEND_GAIN);
+        // Bus sleep: no input and inaudible state costs nothing.
+        let mut bridge_output = if bridge_input.abs() < 1.0e-6 && self.bridge.state_peak() < 2.0e-6
+        {
+            0.0
+        } else {
+            self.bridge.tick(bridge_input * BUS_SEND_GAIN)
+        };
         if !bridge_output.is_finite() {
             self.bridge.reset();
             bridge_output = 0.0;
@@ -1621,7 +1673,10 @@ impl<'a, const MODES: usize> KitEngine<'a, MODES> {
         }
 
         let mid = (left + right) * 0.5;
-        let side_raw = (left - right) * self.width;
+        // Side lowpassed + scaled: full-band delayed side combs
+        // at ~2.4/7.2 kHz and reads as phasey cheap width.
+        self.side_lp += self.side_lp_alpha * ((left - right) * self.width * 0.7 - self.side_lp);
+        let side_raw = self.side_lp;
         let read_index = (self.side_delay_index + 64 - self.side_delay_samples) % 64;
         let side = self.side_delay[read_index];
         self.side_delay[self.side_delay_index] = side_raw;
@@ -1839,6 +1894,13 @@ impl SympathyBus {
             .zip(BUS_WEIGHTS.iter())
             .map(|(mode, weight)| mode.tick(input) * weight)
             .sum()
+    }
+
+    fn state_peak(&self) -> f32 {
+        self.modes
+            .iter()
+            .map(|mode| mode.state_peak())
+            .fold(0.0, f32::max)
     }
 
     fn reset(&mut self) {
@@ -2346,7 +2408,7 @@ mod tests {
         }
         for (voice, peak) in solo_peaks.iter().enumerate() {
             assert!(
-                (0.006..=0.12).contains(peak),
+                (0.006..=0.14).contains(peak), // round 9 rate compensation
                 "{} voice {voice} solo peak={peak}",
                 kit.name
             );
@@ -3347,10 +3409,12 @@ mod tests {
         assert!(decays[2] > decays[4], "decays={decays:?}");
         assert!(decays[4] > decays[3], "decays={decays:?}");
         assert!(decays[3] > decays[1] * 1.5, "decays={decays:?}");
-        // Tabla brightest, Taiko darkest by HF share.
-        assert!(hf_share[4] > hf_share[0], "hf={hf_share:?}");
-        assert!(hf_share[0] > hf_share[2], "hf={hf_share:?}");
-        assert!(hf_share[2] < hf_share[1], "hf={hf_share:?}");
+        // Round 9 voicing: Tabla/Skin brightest (membrane attack
+        // air restored), Wood/Taiko/Metal form the dark cluster
+        // with Metal's long inharmonic tail instead of HF share.
+        assert!(hf_share[4] > hf_share[3], "hf={hf_share:?}");
+        assert!(hf_share[3] > hf_share[1], "hf={hf_share:?}");
+        assert!(hf_share[1] > hf_share[0], "hf={hf_share:?}");
     }
 
     #[test]
@@ -3536,6 +3600,74 @@ mod tests {
             assert!(
                 peak <= OUTPUT_LIMIT,
                 "{} worst-case peak={peak} exceeds limiter ceiling",
+                kit.name
+            );
+        }
+    }
+
+    /// Round 9 robustness at the actual hardware engine rate
+    /// (quarter rate): worst-case retrigger flood + sustained
+    /// external excitation + culture switch while ringing stays
+    /// finite and bounded, and the tail eventually sleeps to
+    /// exact silence instead of ringing at -80 dB forever.
+    #[test]
+    fn quarter_rate_worst_case_bounded_and_sleeps() {
+        let rate = 95_586.0 / 4.0;
+        for kit in [
+            &METAL_KIT,
+            &WOOD_BLIP_KIT,
+            &TAIKO_KANE_KIT,
+            &SKIN_KIT,
+            &TABLA_KIT,
+        ] {
+            let mut memory = memory();
+            let mut engine = KitEngine::<6>::new(rate, &mut memory, kit).unwrap();
+            engine
+                .set_macros(MacroValues {
+                    tune: 1.0,
+                    material: 1.0,
+                    strike: 1.0,
+                    sympathy_body: 1.0,
+                    decay: 1.0,
+                    ombak: 1.0,
+                })
+                .unwrap();
+            engine.set_width(1.0).unwrap();
+            let mut random = TestRandom::new(0x9E37);
+            let mut peak = 0.0f32;
+            let total = (rate * 4.0) as usize;
+            for index in 0..total {
+                if index % 597 == 0 {
+                    for voice in 0..VOICE_COUNT {
+                        engine
+                            .trigger_voice_with_velocity(voice, 255, 2.0, &mut random)
+                            .unwrap();
+                    }
+                }
+                if index == total / 2 {
+                    engine.set_kit(&TABLA_KIT).unwrap();
+                }
+                let phase = index as f32 * 440.0 / rate;
+                engine.inject_external_excitation(0.8 * libm::sinf(phase * 6.283_185_5));
+                let (left, right) = engine.next_sample();
+                assert!(left.is_finite() && right.is_finite(), "{}", kit.name);
+                peak = peak.max(left.abs()).max(right.abs());
+            }
+            assert!(peak <= OUTPUT_LIMIT, "{} peak={peak}", kit.name);
+            // Tail: no new excitation; voices must sleep to exact
+            // silence within a few seconds.
+            let mut silent_run = 0usize;
+            for _ in 0..(rate * 6.0) as usize {
+                let (left, right) = engine.next_sample();
+                if left == 0.0 && right == 0.0 {
+                    silent_run += 1;
+                } else {
+                    silent_run = 0;
+                }
+            }
+            assert!(
+                silent_run > rate as usize / 2,
+                "{} tail never slept (silent_run={silent_run})",
                 kit.name
             );
         }

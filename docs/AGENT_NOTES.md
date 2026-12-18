@@ -731,3 +731,51 @@ three recommended parameters as a separate batch.
   New bin 110,152 B SHA-256 621848d5733c5bff3c1c53a4f8b58d50deba2efb4f6fd5edc724ae67aecb4d7f.
   Hardware retest + fresh recording requested; CPU headroom
   still only verifiable on hardware.
+
+- Hardware round 9 (2026-12-18, pre-emptive; owner had not yet
+  flashed round-8 bin and asked what else could be fixed first,
+  including character). CPU profile: host bench kit-1 ~= kit-6
+  (fixed overhead = sympathy waking all voices forever at
+  inaudible level). Fixes: inaudible-voice sleep (envelope
+  <1e-4 for 85 ms -> exact rest, idle_config preserved),
+  whole-kit sleep (activity decayed in sleep branch — frozen
+  activity was a real bug caught by sympathy test), zero-gain
+  mode skip, sympathy-bus sleep, thunk recursive oscillator
+  (was 2 sinf/sample), firmware trigger snapshot setter cache.
+  Host sustained bench (retrigger all voices every 0.25 s, new
+  bench case): kit6 748 ns/engine-sample; at quarter rate
+  ~187 ns/hardware-sample vs legacy 225 = ~0.83x legacy.
+  Character audit findings implemented: sr-compensated
+  constants (burst alpha/length as contact seconds 0.12-0.60 ms
+  with sin^2 attack ramp, direct white 0.015->0.006, mech-noise
+  HP/length/tau, excitation_lp alpha, coefficient slews,
+  allpass dispersion, delay slew), jitter up (pitch 5 cents),
+  mode_ratio_offset scaled by (ratio-1) so fundamental is exact
+  (was up to ~253 cents sharp of KS), mode weights
+  [0.82,0.58,0.55,0.46,0.32,0.24], presence floor 0.3+0.7mat,
+  Nyquist fade above ~0.27*sr, per-kit string_mix
+  (Metal .28/Wood .35/Taiko .45/Skin .50/Tabla .55) + loop
+  damping by material, shell body from size (ratios
+  1/1.83/3.10, weights 1/.4/.18, peak 1.8, per-kit base Hz),
+  sympathy bus ratios 2.02/3.97/6.13 weights .58/.40/.18 decay
+  0.14 return 1.0, thunk uses thunk_level*1.7 tau 7 ms harm
+  0.2 clamp 120-380, filters Metal 8000/.7 Wood 5200/.8 Taiko
+  3400/.75 Skin 4600/.85 Tabla 6800/.8 + pitch tracking cap
+  7800, kit damping/noise/body/sympathy retune, side LP 1.8kHz
+  x0.7 delay 0.18ms, mix 1.25 knee/limit 0.30/0.48, firmware
+  clamp 0.42/0.56, voice limiter identity below 0.25, burst
+  rate compensation sqrt(ref/sr) cap 2 (solo quarter-rate peak
+  Metal 0.043->0.086, Tabla 0.037->0.073 vs full-rate
+  0.091/0.080). Test adaptations: solo peak bound 0.12->0.14,
+  HF ordering assertion updated to new voicing. New test
+  quarter_rate_worst_case_bounded_and_sleeps. Demos rendered
+  with real controller+sequencer, quarter-rate engine + cubic
+  upsample: ~/workspace/kotekan-all-kits-v3-2026-12-18.wav
+  (42.00 s, peak 0.0344 pre-norm) and
+  kotekan-groove-v4-2026-12-18.wav (18.50 s, peak 0.0299).
+  Tests dsp 114+doc2, control 117, groovebox 161, clippy/fmt
+  clean, load 112,500/122,880, stack gate OK (init 11,888,
+  worst nesting 18,864), legacy builds. New bin 112,504 B
+  SHA-256 f0f52acf5513e6c18c0531cbb9433f1b4a3546bd6bf7778c8986b5bba71b0c94. Hardware retest pending: volume down first;
+  listen for beep/distortion gone, level, kit separation;
+  fresh recording if distortion remains.

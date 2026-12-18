@@ -160,6 +160,36 @@ fn main() {
         "dsp-bench sample_rate={} samples={} repeats={} (RNG stub; setup, WAV, and metrics excluded)",
         SAMPLE_RATE as u32, SAMPLE_COUNT, REPEATS
     );
+    // Sustained groove: retrigger all voices every 0.25 s so the
+    // inaudible-voice sleep cannot flatter the numbers; this is
+    // the hardware worst case that repeated the DMA buffer.
+    report_case("kit-6-sustained", || {
+        let mut memory = memory_manager();
+        let mut kit = KitEngine::<6>::new(SAMPLE_RATE, &mut memory, &METAL_KIT).unwrap();
+        kit.set_macros(MacroValues {
+            tune: 1.0,
+            material: 1.0,
+            strike: 1.0,
+            sympathy_body: 1.0,
+            decay: 1.0,
+            ombak: 0.5,
+        })
+        .unwrap();
+        let mut random = FixedRandom;
+        let start = Instant::now();
+        let mut checksum = 0.0;
+        for index in 0..SAMPLE_COUNT {
+            if index % 24_000 == 0 {
+                for voice in 0..6 {
+                    kit.trigger_voice_with_velocity(voice, u8::MAX, 10.0, &mut random)
+                        .unwrap();
+                }
+            }
+            let (left, right) = kit.next_sample();
+            checksum += left + right;
+        }
+        (start.elapsed().as_secs_f64(), checksum)
+    });
     let _percussion_seconds = benchmark_percussion();
     let _kit_one_voice_seconds = benchmark_kit("kit-1-active-voice", 1);
     let kit_six_voice_seconds = benchmark_kit("kit-6-active-voices", 6);

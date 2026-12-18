@@ -6,6 +6,25 @@ backwards compatibility.
 
 ## Unreleased
 
+* Kotekan: hardware round 9 (pre-emptive; round-8 bin not yet
+  flashed) — CPU: inaudible-voice sleep + whole-kit exact
+  silence, zero-gain mode skip, bus sleep, thunk recursive
+  oscillator, trigger snapshot setter cache; host sustained
+  kit6 748 ns/engine-sample (~0.83x legacy per hardware sample
+  at quarter rate, was ~1.4x). Character: sample-rate-
+  compensated burst/noise/string-feed/slew/dispersion constants
+  (quarter rate had retuned corners 4x), contact-time burst with
+  attack ramp, modal fundamental detune fix (was up to ~253
+  cents sharp of the KS string), mode weights/presence/Nyquist
+  fade, per-kit string mix + loop damping, shell body from
+  size not pitch, sympathy bus trim/detune, thunk velocity
+  level, per-kit filter retune + pitch tracking, side-signal
+  lowpass, limiter/mix rebalance, burst rate compensation
+  (quarter rate measured 6-9 dB down solo). Robustness:
+  quarter-rate worst-case test (retrigger flood + external +
+  culture switch, bounded, tail sleeps to exact silence).
+  New `kotekan-groovebox.bin` (112,504 bytes).
+
 * Kotekan: hardware round 8 — round-7 bin still distorted and
   now small. New owner recording vs round 6: DMA repeats mostly
   gone (500-1000 Hz energy 72% -> 27%, lag-64 autocorrelation

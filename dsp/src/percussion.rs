@@ -10,12 +10,21 @@ pub const METAL_MODE_RATIOS: [f32; 4] = [1.0, 2.76, 5.40, 8.93];
 pub const MEMBRANE_MODE_RATIOS: [f32; 6] = [1.0, 1.59, 2.14, 2.30, 2.65, 2.92];
 
 const MAX_MODES: usize = MEMBRANE_MODE_RATIOS.len();
-const EXCITER_QUEUE: usize = 32;
-const MAX_BURST: usize = 16;
+const EXCITER_QUEUE: usize = 64;
+const MAX_BURST: usize = 64;
+/// Reference rate the per-sample shaping constants were tuned at.
+/// The hardware engine runs at a quarter of this; coefficients are
+/// rescaled so corners/time constants stay put instead of the
+/// instrument silently retuning itself (2026-12-18 round 9).
+const REFERENCE_SAMPLE_RATE: f32 = 95_586.0;
+
+fn sr_alpha(alpha_ref: f32, sample_rate: f32) -> f32 {
+    1.0 - libm::powf(1.0 - alpha_ref, REFERENCE_SAMPLE_RATE / sample_rate)
+}
 const BODY_MODE_COUNT: usize = 3;
-const BODY_MODE_RATIOS: [f32; BODY_MODE_COUNT] = [1.37, 2.11, 3.43];
-const BODY_MODE_WEIGHTS: [f32; BODY_MODE_COUNT] = [1.0, 0.48, 0.23];
-const MODE_WEIGHTS: [f32; MAX_MODES] = [1.0, 0.70, 0.50, 0.38, 0.28, 0.20];
+const BODY_MODE_RATIOS: [f32; BODY_MODE_COUNT] = [1.0, 1.83, 3.10];
+const BODY_MODE_WEIGHTS: [f32; BODY_MODE_COUNT] = [1.0, 0.40, 0.18];
+const MODE_WEIGHTS: [f32; MAX_MODES] = [0.82, 0.58, 0.55, 0.46, 0.32, 0.24];
 /// Impulse-response peak of one modal mode before `MODE_WEIGHTS` and strike
 /// coupling. Chosen so the modal bank sits within a few dB of the KS string
 /// instead of ~30 dB below it (batch 4 measurements in AGENT_NOTES).
@@ -23,7 +32,7 @@ const MODAL_PEAK: f32 = 0.4;
 /// Steady-state resonance gain of one body mode before `BODY_MODE_WEIGHTS`
 /// and the voice's body amount. Peak-normalized, so the body balance no
 /// longer depends on pitch (previously ~32x at 95 Hz, ~3x at 960 Hz).
-const BODY_PEAK_GAIN: f32 = 3.0;
+const BODY_PEAK_GAIN: f32 = 1.8;
 /// Gate-off hand mute (spec 4.3.3): output fades over this many seconds
 /// while the internal resonance is damped to rest over
 /// `MUTE_DAMP_SECONDS`, instead of the previous one-sample zeroing that
@@ -170,6 +179,14 @@ pub struct Parameters {
     pub filter_cutoff_hz: f32,
     /// Fixed filter resonance (Q) at the cutoff.
     pub filter_q: f32,
+    /// KS string share of the resonator mix (modal share is the
+    /// complement): membranes keep string pitch, metal/wood are
+    /// modal objects first.
+    pub string_mix: f32,
+    /// Body (shell) base frequency at the largest size, Hz. The
+    /// shell does not retune with every note; size interpolates
+    /// it upward for smaller instruments.
+    pub body_base_hz: f32,
 }
 
 impl Default for Parameters {
@@ -194,6 +211,8 @@ impl Default for Parameters {
             body_decay_scale: 1.0,
             filter_cutoff_hz: 0.0,
             filter_q: 0.707,
+            string_mix: 0.52,
+            body_base_hz: 120.0,
         }
     }
 }
@@ -233,6 +252,10 @@ impl Parameters {
                     && (400.0..=16_000.0).contains(&self.filter_cutoff_hz)))
             && self.filter_q.is_finite()
             && (0.3..=4.0).contains(&self.filter_q)
+            && self.string_mix.is_finite()
+            && (0.0..=1.0).contains(&self.string_mix)
+            && self.body_base_hz.is_finite()
+            && (40.0..=600.0).contains(&self.body_base_hz)
     }
 }
 
@@ -294,6 +317,7 @@ pub(crate) struct ModalMode {
     target_coefficient: f32,
     target_radius_squared: f32,
     target_input_gain: f32,
+    slew: f32,
     y1: f32,
     y2: f32,
 }
@@ -307,12 +331,14 @@ impl ModalMode {
             target_coefficient: 0.0,
             target_radius_squared: 0.0,
             target_input_gain: 0.0,
+            slew: 0.002,
             y1: 0.0,
             y2: 0.0,
         }
     }
 
     fn configure_poles(&mut self, frequency: f32, decay_seconds: f32, sample_rate: f32) -> f32 {
+        self.slew = sr_alpha(0.002, sample_rate);
         let radius = libm::expf(-LN_1000 / (sample_rate * decay_seconds));
         let frequency = frequency.min(sample_rate * 0.45);
         let theta = TWO_PI * frequency / sample_rate;
@@ -379,7 +405,7 @@ impl ModalMode {
         // exceeds the stall distance (ulp / (2 * SLEW) ~ 6e-5 at
         // coefficient 2), and snapping both in the same sample
         // keeps the stability margin of the target pair.
-        const SLEW: f32 = 0.002;
+        let slew = self.slew;
         const SNAP: f32 = 0.000_06;
         // Settled fast path (the steady state while ringing):
         // coefficients already at targets, which satisfy the
@@ -400,8 +426,8 @@ impl ModalMode {
             self.coefficient = self.target_coefficient;
             self.radius_squared = self.target_radius_squared;
         } else {
-            self.coefficient += (self.target_coefficient - self.coefficient) * SLEW;
-            self.radius_squared += (self.target_radius_squared - self.radius_squared) * SLEW;
+            self.coefficient += (self.target_coefficient - self.coefficient) * slew;
+            self.radius_squared += (self.target_radius_squared - self.radius_squared) * slew;
         }
         // Stability invariant as a guard: whatever the slew path,
         // the pole pair stays inside the unit circle. The target
@@ -413,7 +439,7 @@ impl ModalMode {
         if (self.target_input_gain - self.input_gain).abs() <= 0.000_000_1 {
             self.input_gain = self.target_input_gain;
         } else {
-            self.input_gain += (self.target_input_gain - self.input_gain) * SLEW;
+            self.input_gain += (self.target_input_gain - self.input_gain) * slew;
         }
         let output =
             self.coefficient * self.y1 - self.radius_squared * self.y2 + self.input_gain * input;
@@ -443,12 +469,17 @@ impl ModalMode {
         self.y1 = 0.0;
         self.y2 = 0.0;
     }
+
+    pub(crate) fn state_peak(&self) -> f32 {
+        self.y1.abs().max(self.y2.abs())
+    }
 }
 
 #[derive(Clone, Copy)]
 struct Allpass {
     coefficient: f32,
     target_coefficient: f32,
+    slew: f32,
     x1: f32,
     y1: f32,
 }
@@ -458,6 +489,7 @@ impl Allpass {
         Self {
             coefficient: 0.0,
             target_coefficient: 0.0,
+            slew: 0.002,
             x1: 0.0,
             y1: 0.0,
         }
@@ -465,7 +497,7 @@ impl Allpass {
 
     fn tick(&mut self, input: f32) -> f32 {
         if self.coefficient != self.target_coefficient {
-            self.coefficient += (self.target_coefficient - self.coefficient) * 0.002;
+            self.coefficient += (self.target_coefficient - self.coefficient) * self.slew;
         }
         let output = self.coefficient * input + self.x1 - self.coefficient * self.y1;
         self.x1 = input;
@@ -617,6 +649,20 @@ pub struct Percussion<const MODES: usize = 6> {
     filter_coeffs: [f32; 5],
     filter_coeff_targets: [f32; 5],
     filter_state: [f32; 4],
+    /// Sample-rate-compensated coefficient slew (see
+    /// REFERENCE_SAMPLE_RATE).
+    slew: f32,
+    /// Excitation lowpass coefficient, sr-compensated.
+    excitation_lp_alpha: f32,
+    string_mix: f32,
+    loop_damp: f32,
+    /// Output envelope + quiet counter for inaudible-voice sleep:
+    /// sympathy can keep all six voices technically ringing at
+    /// -80 dB forever, costing full CPU (kit-1 bench ~= kit-6).
+    sleep_envelope: f32,
+    quiet_samples: usize,
+    thunk_osc: [f32; 2],
+    thunk_rotator: [f32; 2],
 }
 
 impl<const MODES: usize> Percussion<MODES> {
@@ -689,7 +735,7 @@ impl<const MODES: usize> Percussion<MODES> {
             thunk_pending: false,
             thunk_remaining: 0,
             thunk_envelope: 0.0,
-            thunk_envelope_decay: libm::expf(-1.0 / (0.012 * sample_rate)),
+            thunk_envelope_decay: libm::expf(-1.0 / (0.007 * sample_rate)),
             thunk_phase: 0.0,
             thunk_frequency: 120.0,
             thunk_level: 0.0,
@@ -705,6 +751,14 @@ impl<const MODES: usize> Percussion<MODES> {
             filter_coeffs: [1.0, 0.0, 0.0, 0.0, 0.0],
             filter_coeff_targets: [1.0, 0.0, 0.0, 0.0, 0.0],
             filter_state: [0.0; 4],
+            slew: sr_alpha(0.002, sample_rate),
+            excitation_lp_alpha: sr_alpha(0.25, sample_rate),
+            string_mix: 0.45,
+            loop_damp: 0.5,
+            sleep_envelope: 0.0,
+            quiet_samples: 0,
+            thunk_osc: [0.0, 1.0],
+            thunk_rotator: [0.0, 1.0],
         })
     }
 
@@ -794,18 +848,30 @@ impl<const MODES: usize> Percussion<MODES> {
 
         // Per-hit irregularity is a kit trait: tuned metal is
         // precise, hand-played skin/wood varies hit to hit.
-        let position_jitter = bounded_normal(random)? * 0.003 * parameters.jitter;
-        let pitch_jitter = bounded_normal(random)? * 2.5 * parameters.jitter;
-        let strength_jitter = bounded_normal(random)? * 0.04 * parameters.jitter;
+        let position_jitter = bounded_normal(random)? * 0.005 * parameters.jitter;
+        let pitch_jitter = bounded_normal(random)? * 5.0 * parameters.jitter;
+        let strength_jitter = bounded_normal(random)? * 0.06 * parameters.jitter;
 
-        let burst_length = 2 + libm::roundf((1.0 - parameters.strike) * 14.0) as usize;
+        // Contact time in seconds, not samples: at the quarter-rate
+        // hardware engine a fixed sample count made the mallet four
+        // times softer than tuned. Hard hits contact briefly, soft
+        // hits (strike and velocity) stay longer and darker.
+        let contact_seconds = (0.000_12 + (1.0 - parameters.strike) * 0.000_48)
+            * (1.15 - 0.30 * libm::sqrtf(amplitude_scale));
+        let burst_length = libm::roundf(contact_seconds * self.sample_rate)
+            .clamp_f32(2.0, MAX_BURST as f32) as usize;
         // Strike sets exciter hardness (burst length/color, some level);
         // velocity is a separate amplitude scale, so velocity 0 is silent
         // instead of the previous ~1/3-amplitude floor (review D-3).
+        // Burst energy compensation: fewer, wider-spaced burst
+        // samples at the quarter-rate hardware engine delivered
+        // ~6-9 dB less level than full rate (measured solo peaks).
+        let rate_compensation = libm::sqrtf(REFERENCE_SAMPLE_RATE / self.sample_rate).min(2.0);
         let amplitude = (0.045 + parameters.strike * 0.09)
             * (1.0 + strength_jitter)
             * amplitude_scale
-            * articulation.attack;
+            * articulation.attack
+            * rate_compensation;
         let mut burst = [0.0; MAX_BURST];
         // Exciter shaping (sound batch 2026-12-18): the raw burst
         // used to be high-passed noise fed straight into the modal
@@ -820,15 +886,26 @@ impl<const MODES: usize> Percussion<MODES> {
         // plus a small direct component for attack definition.
         let brightness =
             (0.12 + parameters.strike * 0.42) * (0.55 + 0.45 * libm::sqrtf(amplitude_scale));
-        let alpha = (brightness * (0.7 + 0.3 * self.strike_brightness)).clamp_f32(0.05, 0.85);
-        let compensation = libm::sqrtf((2.0 - alpha) / alpha).min(2.4);
-        let direct = parameters.strike * parameters.strike * 0.015;
+        let alpha_ref = (brightness * (0.7 + 0.3 * self.strike_brightness)).clamp_f32(0.05, 0.85);
+        let alpha = sr_alpha(alpha_ref, self.sample_rate);
+        let compensation = libm::sqrtf((2.0 - alpha_ref) / alpha_ref).min(2.4);
+        let direct = parameters.strike * parameters.strike * 0.006;
         let mut lowpass = 0.0;
+        let attack_samples = (burst_length / 4).max(2) as f32;
         for (index, sample) in burst.iter_mut().take(burst_length).enumerate() {
             let noise = bounded_normal(random)?;
             let envelope = libm::expf(-5.0 * index as f32 / burst_length as f32);
+            // Contact attack ramp: a mallet does not deliver full
+            // force in the first sample.
+            let attack = if (index as f32) < attack_samples {
+                let phase = core::f32::consts::FRAC_PI_2 * index as f32 / attack_samples;
+                let sine = libm::sinf(phase);
+                sine * sine
+            } else {
+                1.0
+            };
             lowpass += alpha * (noise - lowpass);
-            *sample = (lowpass * compensation + noise * direct) * envelope * amplitude;
+            *sample = (lowpass * compensation + noise * direct) * envelope * attack * amplitude;
         }
 
         self.configure(
@@ -849,7 +926,7 @@ impl<const MODES: usize> Percussion<MODES> {
         // physical contact without low-band energy. Level is
         // velocity-proportional and deliberately small (~0.01 peak
         // at full velocity against a ~0.1 solo-voice peak).
-        let noise_length = ((self.sample_rate * 0.0015) as usize).clamp(16, 144);
+        let noise_length = ((self.sample_rate * 0.0025) as usize).clamp(16, 240);
         // Contact noise is a kit trait (Wood driest/loudest, Metal
         // quietest); the clamp scales with it but stays bounded so
         // the attack crest cannot run away.
@@ -861,13 +938,15 @@ impl<const MODES: usize> Percussion<MODES> {
         // fills up to 256 noise samples inside the audio
         // interrupt, and 256 libm expf calls were a measurable
         // slice of the block budget on hardware.
-        let envelope_step = libm::expf(-1.0 / (0.0011 * self.sample_rate));
+        let envelope_step = libm::expf(-1.0 / (0.0007 * self.sample_rate));
         let mut envelope = 1.0;
+        let noise_hp_alpha = sr_alpha(0.18, self.sample_rate);
         for index in 0..noise_length {
             let noise = bounded_normal(random)?;
-            noise_lp += 0.18 * (noise - noise_lp);
+            noise_lp += noise_hp_alpha * (noise - noise_lp);
             self.mechanical_noise[index] =
-                ((noise - noise_lp) * envelope * noise_level).clamp_f32(-noise_clamp, noise_clamp);
+                (((noise - noise_lp) + 0.35 * noise_lp) * envelope * noise_level)
+                    .clamp_f32(-noise_clamp, noise_clamp);
             envelope *= envelope_step;
         }
         self.mechanical_noise_index = 0;
@@ -894,6 +973,8 @@ impl<const MODES: usize> Percussion<MODES> {
         }
         self.damp_scale = 1.0;
         self.mute_samples = 0;
+        self.quiet_samples = 0;
+        self.sleep_envelope = 1.0;
         self.rested = false;
         Ok(())
     }
@@ -948,6 +1029,8 @@ impl<const MODES: usize> Percussion<MODES> {
                 && close(cached.body_decay_scale, parameters.body_decay_scale)
                 && (cached.filter_cutoff_hz - parameters.filter_cutoff_hz).abs() < 1.0
                 && close(cached.filter_q, parameters.filter_q)
+                && close(cached.string_mix, parameters.string_mix)
+                && (cached.body_base_hz - parameters.body_base_hz).abs() < 1.0
                 && (cached_tune - tune_semitones).abs() < 0.05
                 && close(cached_offset, mode_ratio_offset);
             if unchanged {
@@ -1069,23 +1152,48 @@ impl<const MODES: usize> Percussion<MODES> {
             self.write_delay = self.glide_initial_delay;
         }
 
+        self.string_mix = parameters.string_mix;
+        // Loop averaging is the KS brightness control: metal/wood
+        // (low material) keep more HF per circulation instead of
+        // sine-ifying; high pitches damp more to avoid alias ring.
+        self.loop_damp = if self.target_frequency > 500.0 {
+            0.5
+        } else {
+            0.50 - 0.22 * (1.0 - parameters.material)
+        };
         self.configure_modes(
             parameters,
             decay_seconds,
             position_jitter,
             mode_ratio_offset,
         );
-        self.configure_body_modes(decay_seconds);
-        self.filter_coeff_targets = lowpass_coeffs(
-            parameters.filter_cutoff_hz,
-            parameters.filter_q,
-            self.sample_rate,
-        );
+        self.configure_body_modes(parameters, decay_seconds);
+        // Pitch-tracked fixed filter: low voices darker, high
+        // voices keep attack air; capped below the upsampling
+        // image region at quarter rate.
+        let tracked_cutoff = if parameters.filter_cutoff_hz > 0.0 {
+            (parameters.filter_cutoff_hz
+                * libm::powf(self.target_frequency / 220.0, 0.25).clamp_f32(0.75, 1.35))
+            .min(7_800.0)
+        } else {
+            0.0
+        };
+        self.filter_coeff_targets =
+            lowpass_coeffs(tracked_cutoff, parameters.filter_q, self.sample_rate);
         if self.rested {
             self.filter_coeffs = self.filter_coeff_targets;
             self.filter_state = [0.0; 4];
         }
-        let dispersion = 0.03 + parameters.material * 0.35;
+        // Dispersion corner in Hz terms: the allpass coefficient
+        // for a given corner moves toward 1 as sample rate falls.
+        let dispersion_ref = 0.03 + parameters.material * 0.35;
+        let dispersion = 1.0
+            - libm::powf(
+                1.0 - dispersion_ref,
+                REFERENCE_SAMPLE_RATE / self.sample_rate,
+            );
+        self.allpass[0].slew = self.slew;
+        self.allpass[1].slew = self.slew;
         self.allpass[0].target_coefficient = dispersion;
         self.allpass[1].target_coefficient = -dispersion * 0.55;
         if self.rested {
@@ -1210,7 +1318,8 @@ impl<const MODES: usize> Percussion<MODES> {
             let tension_cents = 16.0 * self.tension_scale * self.tension_applied;
             desired_delay *= 1.0 - tension_cents * 0.000_578;
         }
-        let max_delay_step = (self.write_delay * 0.0005).max(0.02);
+        let max_delay_step =
+            (self.write_delay * 0.0005 * (REFERENCE_SAMPLE_RATE / self.sample_rate)).max(0.02);
         self.write_delay +=
             (desired_delay - self.write_delay).clamp_f32(-max_delay_step, max_delay_step);
 
@@ -1228,7 +1337,10 @@ impl<const MODES: usize> Percussion<MODES> {
             self.thunk_remaining = (self.sample_rate * 0.04) as usize;
             self.thunk_envelope = 1.0;
             self.thunk_phase = 0.0;
-            self.thunk_frequency = (self.target_frequency * 1.37).clamp_f32(150.0, 460.0);
+            self.thunk_frequency = (self.target_frequency * 1.37).clamp_f32(120.0, 380.0);
+            let step = TWO_PI * self.thunk_frequency / self.sample_rate;
+            self.thunk_osc = [0.0, 1.0];
+            self.thunk_rotator = [libm::sinf(step), libm::cosf(step)];
         }
         if gate_open {
             self.gain_phase = (self.gain_phase + self.gain_step).min(1.0);
@@ -1260,8 +1372,11 @@ impl<const MODES: usize> Percussion<MODES> {
         self.excitation[self.excitation_index] = 0.0;
         self.excitation_index = (self.excitation_index + 1) % EXCITER_QUEUE;
         let delayed = self.string.peek_interpolated(self.write_delay);
-        let loop_sample = 0.5 * (delayed + self.previous_delayed) * self.feedback * self.damp_scale;
-        self.excitation_lp += 0.25 * (excitation - self.excitation_lp);
+        let loop_sample = ((1.0 - self.loop_damp) * delayed
+            + self.loop_damp * self.previous_delayed)
+            * self.feedback
+            * self.damp_scale;
+        self.excitation_lp += self.excitation_lp_alpha * (excitation - self.excitation_lp);
         self.string
             .write(loop_sample + excitation + self.excitation_lp * 1.9);
         self.previous_delayed = delayed;
@@ -1272,16 +1387,16 @@ impl<const MODES: usize> Percussion<MODES> {
                 .iter_mut()
                 .zip(self.mode_gain_targets.iter())
             {
-                *gain += (*target - *gain) * 0.002;
+                *gain += (*target - *gain) * self.slew;
             }
         }
-        let modal = self
-            .modes
-            .iter_mut()
-            .zip(self.mode_gains.iter())
-            .map(|(mode, gain)| mode.tick(excitation) * gain)
-            .sum::<f32>();
-        let resonator = delayed * 0.45 + modal * 0.55;
+        let mut modal = 0.0;
+        for (mode, gain) in self.modes.iter_mut().zip(self.mode_gains.iter()) {
+            if *gain != 0.0 {
+                modal += mode.tick(excitation) * gain;
+            }
+        }
+        let resonator = delayed * self.string_mix + modal * (1.0 - self.string_mix);
         let first_dispersion = self.allpass[0].tick(resonator);
         let dispersed_resonator = self.allpass[1].tick(first_dispersion);
 
@@ -1311,7 +1426,7 @@ impl<const MODES: usize> Percussion<MODES> {
                 .iter_mut()
                 .zip(self.filter_coeff_targets.iter())
             {
-                *coeff += (*target - *coeff) * 0.002;
+                *coeff += (*target - *coeff) * self.slew;
             }
         }
         let [b0, b1, b2, a1, a2] = self.filter_coeffs;
@@ -1401,10 +1516,36 @@ impl<const MODES: usize> Percussion<MODES> {
         if self.thunk_remaining > 0 {
             let envelope = self.thunk_envelope;
             self.thunk_envelope *= self.thunk_envelope_decay;
-            self.thunk_phase += self.thunk_frequency / self.sample_rate;
-            let phase = self.thunk_phase * TWO_PI;
-            result += (libm::sinf(phase) + 0.35 * libm::sinf(2.0 * phase)) * envelope * 0.006;
+            // Recursive oscillator (was two sinf per sample);
+            // second harmonic from the double-angle identity.
+            let [sine, cosine] = self.thunk_osc;
+            let [step_sine, step_cosine] = self.thunk_rotator;
+            self.thunk_osc = [
+                sine * step_cosine + cosine * step_sine,
+                cosine * step_cosine - sine * step_sine,
+            ];
+            result += (sine + 0.20 * 2.0 * sine * cosine) * envelope * self.thunk_level * 1.7;
             self.thunk_remaining -= 1;
+        }
+        // Inaudible-voice sleep: sympathy injection can keep a
+        // voice ringing below -80 dB indefinitely at full CPU
+        // cost. After ~85 ms under the floor with nothing queued,
+        // rest exactly (state zeroed, sympathy-receptive again).
+        self.sleep_envelope = result.abs().max(self.sleep_envelope * 0.999);
+        if self.sleep_envelope < 1.0e-4
+            && self.thunk_remaining == 0
+            && self.mechanical_noise_remaining == 0
+            && self.tension_env <= 0.001
+        {
+            self.quiet_samples += 1;
+            if self.quiet_samples as f32 > self.sample_rate * 0.085 {
+                let idle_config = self.idle_config;
+                self.reset_state();
+                self.idle_config = idle_config;
+                return 0.0;
+            }
+        } else {
+            self.quiet_samples = 0;
         }
         result
     }
@@ -1444,6 +1585,8 @@ impl<const MODES: usize> Percussion<MODES> {
         self.thunk_level = 0.0;
         self.tension_env = 0.0;
         self.tension_applied = 0.0;
+        self.sleep_envelope = 0.0;
+        self.quiet_samples = 0;
     }
 
     pub fn process(&mut self, output: &mut [f32]) {
@@ -1462,7 +1605,7 @@ impl<const MODES: usize> Percussion<MODES> {
         // Below audibility, do not wake a rested voice: waking all
         // six voices on bus noise defeats the idle fast path and
         // can saturate the audio ISR (2026-12-18 hardware).
-        if injection.abs() < 2.0e-6 {
+        if injection.abs() < 5.0e-7 {
             return;
         }
         self.rested = false;
@@ -1640,9 +1783,14 @@ impl<const MODES: usize> Percussion<MODES> {
                 .copied()
                 .unwrap_or(MEMBRANE_MODE_RATIOS[index]);
             let membrane_ratio = MEMBRANE_MODE_RATIOS[index];
-            let nominal_ratio = (metal_ratio
-                + (membrane_ratio - metal_ratio) * parameters.material
-                + mode_ratio_offset)
+            // Per-voice individuality must not detune the
+            // fundamental against the KS string (additive offset
+            // put it up to ~253 cents sharp: two wrong pitches
+            // beating, heard as cheap synth). Offset scales with
+            // distance from the fundamental instead.
+            let blended_ratio = metal_ratio + (membrane_ratio - metal_ratio) * parameters.material;
+            let nominal_ratio = (blended_ratio
+                + mode_ratio_offset * (blended_ratio - 1.0).max(0.0) * 0.20)
                 .max(0.25);
             // Harmonic blend (kit character): Tabla's partials sit
             // near the integer series and sing a clear pitch;
@@ -1685,8 +1833,13 @@ impl<const MODES: usize> Percussion<MODES> {
             let material_presence = if index < METAL_MODE_RATIOS.len() {
                 1.0
             } else {
-                parameters.material
+                0.30 + 0.70 * parameters.material
             };
+            // Fade modes approaching the engine Nyquist instead of
+            // letting them pile onto the clamp frequency and alias
+            // (quarter-rate hardware: images above ~7.5 kHz).
+            let nyquist_fade = ((self.sample_rate * 0.42 - frequency) / (self.sample_rate * 0.15))
+                .clamp_f32(0.0, 1.0);
             // Comb notch from strike position: mode n is not
             // excited when the strike point sits on its node.
             // Floored at 0.30 so no partial vanishes entirely
@@ -1707,24 +1860,31 @@ impl<const MODES: usize> Percussion<MODES> {
             } else {
                 1.0
             };
-            self.mode_gain_targets[index] =
-                MODE_WEIGHTS[index] * material_presence * strike_coupling * fundamental_trim;
+            self.mode_gain_targets[index] = MODE_WEIGHTS[index]
+                * material_presence
+                * strike_coupling
+                * fundamental_trim
+                * nyquist_fade;
             if self.modes[index].y1 == 0.0 && self.modes[index].y2 == 0.0 {
                 self.mode_gains[index] = self.mode_gain_targets[index];
             }
         }
     }
 
-    fn configure_body_modes(&mut self, decay_seconds: f32) {
+    fn configure_body_modes(&mut self, parameters: Parameters, decay_seconds: f32) {
         let body_decay =
-            ((0.07 + decay_seconds * 0.12) * self.body_decay_scale).clamp_f32(0.03, 0.45);
+            ((0.045 + decay_seconds * 0.08) * self.body_decay_scale).clamp_f32(0.03, 0.45);
+        // Shell resonance from instrument size, not pitch: a shell
+        // does not retune with every scale degree. Largest size
+        // sits at the kit's body base; smaller instruments rise.
+        let shell_base = parameters.body_base_hz * (1.0 + (1.0 - parameters.size) * 1.4);
         for ((mode, stored), ratio) in self
             .body_modes
             .iter_mut()
             .zip(self.body_frequencies.iter_mut())
             .zip(BODY_MODE_RATIOS.iter())
         {
-            *stored = self.target_frequency * ratio;
+            *stored = shell_base * ratio;
             mode.configure_peak_normalized(*stored, body_decay, self.sample_rate, BODY_PEAK_GAIN);
         }
     }
@@ -1753,11 +1913,16 @@ fn lowpass_coeffs(cutoff_hz: f32, q: f32, sample_rate: f32) -> [f32; 5] {
 /// Cubic soft limiter: identity near zero, saturating smoothly at
 /// 2/3 * `VOICE_SOFT_LIMIT` with zero slope at the threshold.
 fn soft_limit(sample: f32) -> f32 {
+    // Identity in the normal operating range: always-on cubic
+    // waveshaping was a small but constant synthetic cue.
+    if sample.abs() <= 0.25 {
+        return sample;
+    }
     let threshold = VOICE_SOFT_LIMIT;
     if sample.abs() >= threshold {
         threshold * (2.0 / 3.0) * sample.signum()
     } else {
-        sample * (1.0 - sample * sample / (3.0 * threshold * threshold))
+        sample * (1.0 - sample * sample * (1.0 / (3.0 * threshold * threshold)))
     }
 }
 

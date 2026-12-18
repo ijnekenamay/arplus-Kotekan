@@ -64,19 +64,26 @@ make flash-dfu-groovebox   # flash groovebox firmware via DFU
 
 A prebuilt groovebox image for the Daisy Patch SM is committed at the
 repository root: [`kotekan-groovebox.bin`](kotekan-groovebox.bin)
-(110,152 bytes, built 2026-12-18 with the `groovebox` feature only;
+(112,504 bytes, built 2026-12-18 with the `groovebox` feature only;
 SHA-256
-`621848d5733c5bff3c1c53a4f8b58d50deba2efb4f6fd5edc724ae67aecb4d7f`).
+`f0f52acf5513e6c18c0531cbb9433f1b4a3546bd6bf7778c8986b5bba71b0c94`).
 Hardware rounds 7-8: owner recordings showed DMA-buffer
 repeats from audio ISR overrun (round 6: 72% of energy in
 500-1000 Hz; round 7 half-rate engine: 27%, repeats mostly
 but not fully gone). The kit engine now runs at quarter rate
 (23,896 Hz) with Catmull-Rom cubic interpolation up to the
 hardware rate, about 1.4x the legacy DSP cost.
-Low-register trim deepened (55 Hz voice about -4 dB more,
-30 Hz output high-pass) while overall mix went slightly up
-(owner: volume was about right/slightly small) and the
-output limiter knee rose so it waveshapes less.
+Round 9 (pre-emptive, before flashing round 8): inaudible-voice
+sleep (sympathy kept all six voices at full CPU cost; host
+sustained kit6 748 ns/engine-sample, ~0.83x legacy per hardware
+sample at quarter rate), sample-rate-compensated excitation/
+noise/slew constants (quarter rate had silently retuned the
+instrument), modal fundamental no longer detuned against the KS
+string, shell body from instrument size not pitch, per-kit
+string mix and filter retune, burst level rate compensation
+(quarter rate measured 6-9 dB down), trigger snapshot setter
+cache in the audio ISR. Demos: kotekan-all-kits-v3 /
+kotekan-groove-v4 (2026-12-18, quarter-rate engine simulation).
 Flash it to internal flash at `0x08000000`, e.g. via DFU:
 `dfu-util -a 0 -s 0x08000000:leave -D kotekan-groovebox.bin -d ,0483:df11`,
 or rebuild and flash in one step with `make flash-groovebox` /
