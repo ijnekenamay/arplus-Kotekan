@@ -15,11 +15,6 @@ const SAMPLE_RATE: u32 = 95_586;
 const MAX_TICK_EVENTS: usize = MAX_EVENTS_PER_STEP;
 const DEFAULT_TEMPO_MILLI_BPM: u64 = 120_000;
 const SETTINGS_HOLD_TICKS: usize = 1_000;
-/// Holding RESET this long (past the settings toggle at
-/// `SETTINGS_HOLD_TICKS`) stops the internal clock. There is no dedicated
-/// Run/Stop control: external clock presence is run/stop, tap tempo starts
-/// the internal clock, and this hold stops it.
-const STOP_HOLD_TICKS: usize = 2_000;
 /// Poll horizon margin beyond the grid delay: one control tick plus one
 /// audio block. The audible grid is delayed by exactly the maximum Pocket
 /// offset magnitude (see `max_pocket_offset_samples`); this margin only
@@ -185,13 +180,7 @@ pub struct GrooveboxController {
     confirm_ticks: u8,
     settings_mode: bool,
     reset_long_press_handled: bool,
-    reset_stop_handled: bool,
     reset_pressed_in_settings: bool,
-    /// Press-edge sample of a RESET press that may still turn out to
-    /// be a tap. Committed on release if it stayed short; discarded
-    /// if it becomes a settings/stop long-press, so a long-press
-    /// never disturbs tap tempo or the bar (batch 6.5 audit).
-    pending_tap_sample: Option<u64>,
     settings_select_rsnx: bool,
     settings: GrooveboxSettings,
     settings_dirty: bool,
@@ -199,7 +188,6 @@ pub struct GrooveboxController {
     metal_gesture: MetalGesture,
     sequence_position: (u64, u8),
     last_clock_step: Option<u8>,
-    step_offset: u8,
     fault: bool,
 }
 
@@ -248,9 +236,7 @@ impl GrooveboxController {
             confirm_ticks: 0,
             settings_mode: false,
             reset_long_press_handled: false,
-            reset_stop_handled: false,
             reset_pressed_in_settings: false,
-            pending_tap_sample: None,
             settings_select_rsnx: false,
             settings,
             settings_dirty: false,
@@ -258,7 +244,6 @@ impl GrooveboxController {
             metal_gesture: MetalGesture::default(),
             sequence_position: (0, 15),
             last_clock_step: None,
-            step_offset: 0,
             fault: clock_failed || sequencer_failed,
         }
     }
@@ -292,14 +277,7 @@ impl GrooveboxController {
 
         if inputs.gates.rsnx.triggered() {
             match self.settings.rsnx_jack_mode {
-                RsnxJackMode::Reset => {
-                    if let Some(clock) = self.clock.as_mut() {
-                        self.fault |= clock.reset(self.sample).is_err();
-                        self.sequence_position = (0, 15);
-                        self.last_clock_step = None;
-                        self.step_offset = 0;
-                    }
-                }
+                RsnxJackMode::Reset => self.reset_bar_position(),
                 RsnxJackMode::Gesture => request_gesture(self.group, &mut self.metal_gesture),
             }
         }
@@ -344,10 +322,8 @@ impl GrooveboxController {
                     }
                 }
                 apply_bar_head_gesture(event, self.group, &mut self.irama, &mut self.metal_gesture);
-                let base_step = event.step;
-                let event = map_clock_step(event, self.step_offset);
                 if event.subdivision == 0 {
-                    self.last_clock_step = Some(base_step);
+                    self.last_clock_step = Some(event.step);
                     self.sequence_position = (event.bar, event.step);
                 }
                 let parameters = SequenceParameters {
@@ -481,6 +457,13 @@ impl GrooveboxController {
         }
     }
 
+    /// RESET button (RS/NX): short press resets to the bar head
+    /// (spec 3.3), 1 s long-press toggles settings mode. The reset is
+    /// committed on release only if the press stayed short, so the
+    /// settings long-press never also resets the bar. There is no tap
+    /// tempo and no internal clock (batch 6.6): without click pulses
+    /// on TRIGGER the sequencer does not run, and settings remain
+    /// reachable before the click starts.
     fn update_settings_input(&mut self, inputs: &Inputs) {
         let button = &inputs.buttons.rsnx;
         if self.settings_mode {
@@ -489,16 +472,6 @@ impl GrooveboxController {
         if button.clicked() {
             self.reset_pressed_in_settings = self.settings_mode;
             self.reset_long_press_handled = false;
-            self.reset_stop_handled = false;
-            // Tap tempo is measured from the press edge but committed
-            // on release: if this press turns into a settings/stop
-            // long-press it must not count as a tap at all, even
-            // inside the tap expiry window.
-            self.pending_tap_sample = if self.settings_mode {
-                None
-            } else {
-                Some(self.sample)
-            };
         }
         if button.pressed()
             && button.held_for() >= SETTINGS_HOLD_TICKS
@@ -506,20 +479,6 @@ impl GrooveboxController {
         {
             self.settings_mode = !self.settings_mode;
             self.reset_long_press_handled = true;
-            self.pending_tap_sample = None;
-        }
-        if button.pressed() && button.held_for() >= STOP_HOLD_TICKS && !self.reset_stop_handled {
-            self.reset_stop_handled = true;
-            self.pending_tap_sample = None;
-            // Only a press that began outside settings stops the
-            // clock (hold past the settings toggle). A press that
-            // began inside settings exits settings at the toggle;
-            // continuing to hold must not also stop the clock.
-            if !self.reset_pressed_in_settings {
-                if let Some(clock) = self.clock.as_mut() {
-                    clock.stop_internal();
-                }
-            }
         }
         if !button.released() {
             return;
@@ -528,18 +487,25 @@ impl GrooveboxController {
         if self.reset_long_press_handled {
             self.reset_long_press_handled = false;
             self.reset_pressed_in_settings = false;
-            self.pending_tap_sample = None;
             return;
         }
 
         let pressed_in_settings = self.reset_pressed_in_settings;
         self.reset_pressed_in_settings = false;
-        if pressed_in_settings && self.settings_mode {
-            self.cycle_selected_setting();
-        } else if let Some(press_sample) = self.pending_tap_sample.take() {
-            if let Some(clock) = self.clock.as_mut() {
-                self.fault |= clock.on_tap_at(press_sample, self.sample).is_err();
+        if pressed_in_settings {
+            if self.settings_mode {
+                self.cycle_selected_setting();
             }
+        } else {
+            self.reset_bar_position();
+        }
+    }
+
+    fn reset_bar_position(&mut self) {
+        if let Some(clock) = self.clock.as_mut() {
+            self.fault |= clock.reset(self.sample).is_err();
+            self.sequence_position = (0, 15);
+            self.last_clock_step = None;
         }
     }
 
@@ -674,13 +640,6 @@ fn apply_bar_head_gesture(
     }
 }
 
-fn map_clock_step(mut event: ClockEvent, offset: u8) -> ClockEvent {
-    let shifted_step = event.step as u16 + offset as u16;
-    event.bar = event.bar.saturating_add((shifted_step / 16) as u64);
-    event.step = (shifted_step % 16) as u8;
-    event
-}
-
 #[allow(clippy::too_many_arguments)]
 fn append_sequence_events(
     sequencer: &Sequencer,
@@ -773,19 +732,18 @@ mod tests {
         assert_eq!(controller.group, 0);
         assert_eq!(controller.pending_group, Some(1));
 
-        let first_tap = controller.sample;
-        let second_tap = first_tap + 24_000;
-        let clock = controller.clock.as_mut().unwrap();
-        clock.on_tap(first_tap).unwrap();
-        clock.on_tap(second_tap).unwrap();
-        inputs.apply_input_snapshot(snapshot([0.5; 10], [false; 7]));
-        let output = controller.update(&inputs, CvAssignment::Tonic, second_tap);
+        // First click pulse anchors the bar head; the pending group
+        // applies there.
+        let mut click = snapshot([0.5; 10], [false; 7]);
+        click.gates[1] = true;
+        inputs.apply_input_snapshot(click);
+        let output = controller.update(&inputs, CvAssignment::Tonic, 6_000);
 
         assert_eq!(controller.group, 1);
         assert_eq!(controller.pending_group, None);
         // The bar-head voice-0 trigger sounds one grid delay after the grid
-        // (480 samples at this tempo); QUANT aligns with the audible time,
-        // not with the emission tick.
+        // (955 samples at the default tempo); QUANT aligns with the audible
+        // time, not with the emission tick.
         assert!(!output.quant_trigger);
         let voice0 = output
             .triggers
@@ -793,13 +751,17 @@ mod tests {
             .take(output.trigger_count as usize)
             .find(|trigger| trigger.voice == 0)
             .expect("voice 0 hits the bar head");
-        assert_eq!(voice0.sample, second_tap + 480);
-        let output = controller.update(&inputs, CvAssignment::Tonic, second_tap + 480);
+        assert_eq!(voice0.sample, 6_000 + TEST_GRID_DELAY);
+        inputs.apply_input_snapshot(snapshot([0.5; 10], [false; 7]));
+        let output = controller.update(&inputs, CvAssignment::Tonic, 6_000 + TEST_GRID_DELAY);
         assert!(output.quant_trigger);
     }
 
     #[test]
-    fn rsnx_button_does_not_reset_an_external_clock() {
+    fn rsnx_button_short_press_resets_running_click_to_bar_head() {
+        // Batch 6.6: RESET's short press is a bar-head reset again
+        // (spec 3.3), committed on release; the next click pulse
+        // becomes the bar head.
         let mut controller = GrooveboxController::with_settings(1, GrooveboxSettings::default());
         let mut inputs = inputs();
 
@@ -827,8 +789,43 @@ mod tests {
         inputs.apply_input_snapshot(next_beat);
         controller.update(&inputs, CvAssignment::Tonic, 12_000);
 
-        assert_eq!(controller.group, 0);
-        assert_eq!(controller.pending_group, Some(1));
+        // The pulse after the reset is a bar head: position restarted
+        // and the pending group applied there.
+        assert_eq!(controller.sequence_position, (0, 0));
+        assert_eq!(controller.group, 1);
+        assert_eq!(controller.pending_group, None);
+    }
+
+    #[test]
+    fn no_click_no_triggers_and_button_presses_do_not_start() {
+        // Batch 6.6: without click pulses nothing runs, and RESET
+        // presses (the old tap tempo) do not start anything. Settings
+        // remain reachable.
+        let mut controller = GrooveboxController::with_settings(1, GrooveboxSettings::default());
+        let mut inputs = inputs();
+        let mut buttons = [false; 7];
+        buttons[1] = true;
+        let mut sample = 0;
+        for _ in 0..4 {
+            inputs.apply_input_snapshot(snapshot([0.5; 10], buttons));
+            let output = controller.update(&inputs, CvAssignment::Tonic, sample);
+            assert_eq!(output.trigger_count, 0);
+            sample += 96;
+            inputs.apply_input_snapshot(snapshot([0.5; 10], [false; 7]));
+            let output = controller.update(&inputs, CvAssignment::Tonic, sample);
+            assert_eq!(output.trigger_count, 0);
+            sample += TEST_QUARTER;
+        }
+        assert!(!controller.clock.as_ref().unwrap().is_running());
+        // Long-press still opens settings with no click running.
+        for _ in 0..SETTINGS_HOLD_TICKS {
+            inputs.apply_input_snapshot(snapshot([0.5; 10], buttons));
+            controller.update(&inputs, CvAssignment::Tonic, sample);
+            sample += 96;
+        }
+        assert!(controller.settings_mode);
+        inputs.apply_input_snapshot(snapshot([0.5; 10], [false; 7]));
+        controller.update(&inputs, CvAssignment::Tonic, sample);
     }
 
     #[test]
@@ -878,127 +875,93 @@ mod tests {
         assert_eq!(controller.take_settings_update(), None);
     }
 
-    #[test]
-    fn reset_tap_measures_press_edge_and_long_hold_stops_internal() {
-        let mut controller = GrooveboxController::with_settings(1, GrooveboxSettings::default());
-        let mut inputs = inputs();
-        let mut buttons = [false; 7];
-        buttons[1] = true;
-
-        // Press at 0, hold 100 ticks, release; press at 48,000, hold 10
-        // ticks, release. Press-to-press is 48,000 samples; release-to-
-        // release would be 39,360 and give a different tempo.
-        inputs.apply_input_snapshot(snapshot([0.5; 10], buttons));
-        controller.update(&inputs, CvAssignment::Tonic, 0);
-        inputs.apply_input_snapshot(snapshot([0.5; 10], [false; 7]));
-        controller.update(&inputs, CvAssignment::Tonic, 9_600);
-        inputs.apply_input_snapshot(snapshot([0.5; 10], buttons));
-        controller.update(&inputs, CvAssignment::Tonic, 48_000);
-        inputs.apply_input_snapshot(snapshot([0.5; 10], [false; 7]));
-        controller.update(&inputs, CvAssignment::Tonic, 48_960);
-
-        let clock = controller.clock.as_ref().unwrap();
-        assert!(clock.is_running());
-        assert_eq!(clock.tempo_milli_bpm(), Some(95_586 * 60_000 / 48_000));
-
-        // Holding RESET past the settings toggle to STOP_HOLD_TICKS stops
-        // the internal clock.
-        let mut sample = 96_000;
-        for _ in 0..STOP_HOLD_TICKS {
-            inputs.apply_input_snapshot(snapshot([0.5; 10], buttons));
-            controller.update(&inputs, CvAssignment::Tonic, sample);
-            sample += 96;
-        }
-        assert!(!controller.clock.as_ref().unwrap().is_running());
-        inputs.apply_input_snapshot(snapshot([0.5; 10], [false; 7]));
-        controller.update(&inputs, CvAssignment::Tonic, sample);
-    }
-
-    /// Tap the internal clock running at 120 BPM (press at 0 and at
-    /// TEST_QUARTER, short holds), returning the next sample.
-    fn tap_start_120_bpm(controller: &mut GrooveboxController, inputs: &mut Inputs) -> u64 {
-        let mut buttons = [false; 7];
-        buttons[1] = true;
-        inputs.apply_input_snapshot(snapshot([0.5; 10], buttons));
+    /// Start the click at 120 BPM / 1 PPQN (pulses at 0 and
+    /// TEST_QUARTER), drain the first beat, return the next sample.
+    /// The next pulse is due at 2 * TEST_QUARTER.
+    fn click_start_120_bpm(controller: &mut GrooveboxController, inputs: &mut Inputs) -> u64 {
+        controller.clock.as_mut().unwrap().set_ppqn(1).unwrap();
+        let mut click = snapshot([0.5; 10], [false; 7]);
+        click.gates[1] = true;
+        inputs.apply_input_snapshot(click);
         controller.update(inputs, CvAssignment::Tonic, 0);
         inputs.apply_input_snapshot(snapshot([0.5; 10], [false; 7]));
         controller.update(inputs, CvAssignment::Tonic, 96);
-        inputs.apply_input_snapshot(snapshot([0.5; 10], buttons));
+        let mut click = snapshot([0.5; 10], [false; 7]);
+        click.gates[1] = true;
+        inputs.apply_input_snapshot(click);
         controller.update(inputs, CvAssignment::Tonic, TEST_QUARTER);
         inputs.apply_input_snapshot(snapshot([0.5; 10], [false; 7]));
         controller.update(inputs, CvAssignment::Tonic, TEST_QUARTER + 96);
         TEST_QUARTER + 192
     }
 
-    #[test]
-    fn settings_long_press_within_tap_expiry_does_not_disturb_tempo() {
-        // Batch 6.5 audit: the press beginning a settings long-press
-        // was measured as a tap immediately, so entering settings
-        // within the tap expiry window jumped the tempo and reset
-        // the bar. The tap commit is now deferred to release and
-        // discarded when the press becomes a long-press.
-        let mut controller = GrooveboxController::with_settings(1, GrooveboxSettings::default());
-        let mut inputs = inputs();
-        let mut sample = tap_start_120_bpm(&mut controller, &mut inputs);
-        assert_eq!(
-            controller.clock.as_ref().unwrap().tempo_milli_bpm(),
-            Some(120_000)
-        );
-        // Advance half a period (well within tap expiry), then press
-        // and hold into settings.
-        let press_sample = TEST_QUARTER + TEST_QUARTER / 2;
-        while sample < press_sample {
-            inputs.apply_input_snapshot(snapshot([0.5; 10], [false; 7]));
-            controller.update(&inputs, CvAssignment::Tonic, sample);
-            sample += 96;
-        }
+    /// Hold RESET for `ticks` control ticks starting at `sample`,
+    /// feeding click pulses every TEST_QUARTER so the clock keeps
+    /// running through the hold. Returns the next sample.
+    fn hold_reset_with_click(
+        controller: &mut GrooveboxController,
+        inputs: &mut Inputs,
+        mut sample: u64,
+        ticks: usize,
+    ) -> u64 {
         let mut buttons = [false; 7];
         buttons[1] = true;
-        let mut output = GrooveboxOutput::default();
-        for _ in 0..SETTINGS_HOLD_TICKS {
-            inputs.apply_input_snapshot(snapshot([0.5; 10], buttons));
-            output = controller.update(&inputs, CvAssignment::Tonic, sample);
+        let mut next_pulse = (sample / TEST_QUARTER + 1) * TEST_QUARTER;
+        for _ in 0..ticks {
+            let mut snap = snapshot([0.5; 10], buttons);
+            if sample >= next_pulse {
+                snap.gates[1] = true;
+                next_pulse += TEST_QUARTER;
+            }
+            inputs.apply_input_snapshot(snap);
+            controller.update(inputs, CvAssignment::Tonic, sample);
             sample += 96;
         }
-        assert!(output.settings_mode);
-        let clock = controller.clock.as_ref().unwrap();
-        assert!(clock.is_running());
-        assert_eq!(clock.tempo_milli_bpm(), Some(120_000));
-        inputs.apply_input_snapshot(snapshot([0.5; 10], [false; 7]));
-        controller.update(&inputs, CvAssignment::Tonic, sample);
-        assert_eq!(
-            controller.clock.as_ref().unwrap().tempo_milli_bpm(),
-            Some(120_000)
-        );
+        sample
     }
 
     #[test]
-    fn stop_hold_inside_settings_does_not_stop_clock() {
-        // Batch 6.5 audit: the 2 s stop hold was not gated by
-        // settings mode, so holding RESET inside settings (past the
-        // exit toggle) stopped the internal clock.
+    fn settings_long_press_does_not_reset_or_disturb_click() {
+        // The press beginning a settings long-press must not reset
+        // the bar: reset commits on release only for short presses.
         let mut controller = GrooveboxController::with_settings(1, GrooveboxSettings::default());
         let mut inputs = inputs();
-        let mut sample = tap_start_120_bpm(&mut controller, &mut inputs);
-        let mut buttons = [false; 7];
-        buttons[1] = true;
-        // Enter settings (press began outside, hold to toggle).
-        for _ in 0..SETTINGS_HOLD_TICKS {
-            inputs.apply_input_snapshot(snapshot([0.5; 10], buttons));
-            controller.update(&inputs, CvAssignment::Tonic, sample);
-            sample += 96;
-        }
+        let sample = click_start_120_bpm(&mut controller, &mut inputs);
+        assert_eq!(
+            controller.clock.as_ref().unwrap().tempo_milli_bpm(),
+            Some(120_000)
+        );
+        let position_before = controller.sequence_position;
+        let sample =
+            hold_reset_with_click(&mut controller, &mut inputs, sample, SETTINGS_HOLD_TICKS);
+        assert!(controller.settings_mode);
+        let clock = controller.clock.as_ref().unwrap();
+        assert!(clock.is_running());
+        let tempo = clock.tempo_milli_bpm().unwrap();
+        assert!((119_000..=121_000).contains(&tempo), "tempo={tempo}");
+        inputs.apply_input_snapshot(snapshot([0.5; 10], [false; 7]));
+        controller.update(&inputs, CvAssignment::Tonic, sample);
+        // Release after the long-press did not reset: position kept
+        // advancing from where it was, never back to a fresh bar 0
+        // step 0 reset state.
+        assert_ne!(controller.sequence_position, (0, 15));
+        assert!(controller.sequence_position.0 >= position_before.0);
+    }
+
+    #[test]
+    fn long_hold_inside_settings_does_not_stop_click() {
+        // Holding RESET inside settings exits settings at the toggle;
+        // continuing to hold (the old 2 s stop hold is gone) neither
+        // stops the click nor resets the bar.
+        let mut controller = GrooveboxController::with_settings(1, GrooveboxSettings::default());
+        let mut inputs = inputs();
+        let sample = click_start_120_bpm(&mut controller, &mut inputs);
+        let sample =
+            hold_reset_with_click(&mut controller, &mut inputs, sample, SETTINGS_HOLD_TICKS);
         assert!(controller.settings_mode);
         inputs.apply_input_snapshot(snapshot([0.5; 10], [false; 7]));
         controller.update(&inputs, CvAssignment::Tonic, sample);
-        sample += 96;
-        // Press inside settings and hold past the stop threshold:
-        // settings exits at the toggle, the clock keeps running.
-        for _ in 0..STOP_HOLD_TICKS {
-            inputs.apply_input_snapshot(snapshot([0.5; 10], buttons));
-            controller.update(&inputs, CvAssignment::Tonic, sample);
-            sample += 96;
-        }
+        let sample = hold_reset_with_click(&mut controller, &mut inputs, sample + 96, 2_000);
         assert!(!controller.settings_mode);
         assert!(controller.clock.as_ref().unwrap().is_running());
         inputs.apply_input_snapshot(snapshot([0.5; 10], [false; 7]));
@@ -1040,6 +1003,13 @@ mod tests {
     const TEST_QUARTER: u64 = 47_793;
     const TEST_GRID_DELAY: u64 = 955;
 
+    // tone, chord (pattern 0), tonic (Pocket max), chord_size (density
+    // max), resonance, cutoff, contour, pluck, strings (scene 0), width
+    const TEST_POTS: [f32; 10] = [0.5, 0.0, 1.0, 1.0, 0.5, 0.5, 0.5, 0.5, 0.0, 0.5];
+
+    /// Controller with the click running at 120 BPM / 1 PPQN: pulses
+    /// at 0 (bar head) and TEST_QUARTER, first beat drained. The next
+    /// pulse is due at 2 * TEST_QUARTER.
     fn started_controller(template: Template) -> (GrooveboxController, Inputs) {
         let mut controller = GrooveboxController::with_settings(1, GrooveboxSettings::default());
         controller.template = template;
@@ -1049,26 +1019,50 @@ mod tests {
             .unwrap()
             .set_template(template);
         let clock = controller.clock.as_mut().unwrap();
-        clock.on_tap(0).unwrap();
-        clock.on_tap(TEST_QUARTER).unwrap();
+        clock.set_ppqn(1).unwrap();
+        clock.on_external_pulse(0).unwrap();
+        clock.on_external_pulse(TEST_QUARTER).unwrap();
         let mut inputs = inputs();
-        // tone, chord (pattern 0), tonic (Pocket max), chord_size (density
-        // max), resonance, cutoff, contour, pluck, strings (scene 0), width
-        inputs.apply_input_snapshot(snapshot(
-            [0.5, 0.0, 1.0, 1.0, 0.5, 0.5, 0.5, 0.5, 0.0, 0.5],
-            [false; 7],
-        ));
+        inputs.apply_input_snapshot(snapshot(TEST_POTS, [false; 7]));
+        // Drain steps 0-4 so tests start from a clean grid.
+        controller.update(&inputs, CvAssignment::Tonic, TEST_QUARTER);
         (controller, inputs)
     }
 
+    /// Run control ticks from `start` to `end`, feeding a click pulse
+    /// exactly on each TEST_QUARTER boundary (next due at
+    /// 2 * TEST_QUARTER), and pass every output to `inspect` with the
+    /// sample it was emitted at.
+    fn run_with_click(
+        controller: &mut GrooveboxController,
+        inputs: &mut Inputs,
+        start: u64,
+        end: u64,
+        inspect: &mut dyn FnMut(&GrooveboxOutput, u64),
+    ) {
+        let mut sample = start;
+        let mut next_pulse = 2 * TEST_QUARTER;
+        while sample < end {
+            let mut snap = snapshot(TEST_POTS, [false; 7]);
+            if sample == next_pulse {
+                snap.gates[1] = true;
+                next_pulse += TEST_QUARTER;
+            }
+            inputs.apply_input_snapshot(snap);
+            let output = controller.update(inputs, CvAssignment::Tonic, sample);
+            inspect(&output, sample);
+            sample = (sample + 96).min(next_pulse);
+        }
+    }
+
     fn step_boundary(step: u64) -> u64 {
-        TEST_QUARTER + (step / 4) * TEST_QUARTER + (TEST_QUARTER * (step % 4)) / 4
+        (step / 4) * TEST_QUARTER + (TEST_QUARTER * (step % 4)) / 4
     }
 
     /// Pocket offset of an audible trigger sample relative to its step grid.
     fn grid_offset(audible: u64) -> i64 {
         let rel = audible - TEST_GRID_DELAY;
-        let approx = (rel.saturating_sub(TEST_QUARTER) * 4) / TEST_QUARTER;
+        let approx = (rel * 4) / TEST_QUARTER;
         for step in approx.saturating_sub(2)..=approx + 2 {
             let boundary = step_boundary(step);
             if rel == boundary {
@@ -1216,30 +1210,37 @@ mod tests {
 
     #[test]
     fn controller_emits_role_gates_at_current_tempo() {
-        // started_controller taps 120 BPM; every emitted trigger must carry
-        // the gate for its voice's role at that step length.
-        let (mut controller, inputs) = started_controller(Template::Straight);
+        // started_controller clicks at 120 BPM; every emitted trigger
+        // must carry the gate for its voice's role at that step length.
+        let (mut controller, mut inputs) = started_controller(Template::Straight);
         let mut seen = [false; 6];
-        let mut sample = TEST_QUARTER;
-        for _ in 0..4_000 {
-            let output = controller.update(&inputs, CvAssignment::Tonic, sample);
-            for trigger in output.triggers.iter().take(output.trigger_count as usize) {
-                let role = controller
-                    .sequencer
-                    .as_ref()
-                    .unwrap()
-                    .voice_role(trigger.voice)
-                    .unwrap();
-                let expected = gate_seconds(role, STEP_120_BPM);
-                assert!(
-                    (trigger.gate_seconds - expected).abs() < 0.01,
-                    "voice {} gate {} != {expected}",
-                    trigger.voice,
-                    trigger.gate_seconds
-                );
-                seen[trigger.voice as usize] = true;
-            }
-            sample += 96;
+        let mut gates = [(0_u8, 0.0_f32); 256];
+        let mut gate_count = 0;
+        run_with_click(
+            &mut controller,
+            &mut inputs,
+            TEST_QUARTER,
+            TEST_QUARTER + 4_000 * 96,
+            &mut |output, _sample| {
+                for trigger in output.triggers.iter().take(output.trigger_count as usize) {
+                    gates[gate_count] = (trigger.voice, trigger.gate_seconds);
+                    gate_count += 1;
+                }
+            },
+        );
+        for (voice, gate) in gates[..gate_count].iter() {
+            let role = controller
+                .sequencer
+                .as_ref()
+                .unwrap()
+                .voice_role(*voice)
+                .unwrap();
+            let expected = gate_seconds(role, STEP_120_BPM);
+            assert!(
+                (gate - expected).abs() < 0.01,
+                "voice {voice} gate {gate} != {expected}"
+            );
+            seen[*voice as usize] = true;
         }
         assert!(
             seen.iter().filter(|hit| **hit).count() >= 3,
@@ -1249,29 +1250,32 @@ mod tests {
 
     #[test]
     fn negative_pocket_offsets_sound_early_relative_to_delayed_grid() {
-        let (mut controller, inputs) = started_controller(Template::RominimalWobble);
+        let (mut controller, mut inputs) = started_controller(Template::RominimalWobble);
         let mut early = 0;
         let mut late = 0;
-        let mut sample = TEST_QUARTER;
         // Two bars of 1 kHz control ticks at full Pocket.
-        for _ in 0..4_000 {
-            let output = controller.update(&inputs, CvAssignment::Tonic, sample);
-            for trigger in output.triggers.iter().take(output.trigger_count as usize) {
-                // The lookahead emitted it before it must sound: a negative
-                // offset is never clamped into the past.
-                assert!(
-                    trigger.sample >= sample,
-                    "trigger at {} emitted at {sample}",
-                    trigger.sample
-                );
-                match grid_offset(trigger.sample) {
-                    offset if offset == -(TEST_GRID_DELAY as i64) => early += 1,
-                    offset if offset == TEST_GRID_DELAY as i64 => late += 1,
-                    offset => panic!("unexpected wobble offset {offset}"),
+        run_with_click(
+            &mut controller,
+            &mut inputs,
+            TEST_QUARTER,
+            TEST_QUARTER + 4_000 * 96,
+            &mut |output, sample| {
+                for trigger in output.triggers.iter().take(output.trigger_count as usize) {
+                    // The lookahead emitted it before it must sound: a
+                    // negative offset is never clamped into the past.
+                    assert!(
+                        trigger.sample >= sample,
+                        "trigger at {} emitted at {sample}",
+                        trigger.sample
+                    );
+                    match grid_offset(trigger.sample) {
+                        offset if offset == -(TEST_GRID_DELAY as i64) => early += 1,
+                        offset if offset == TEST_GRID_DELAY as i64 => late += 1,
+                        offset => panic!("unexpected wobble offset {offset}"),
+                    }
                 }
-            }
-            sample += 96;
-        }
+            },
+        );
         // Half the wobble voices sound a full grid delay early, half late.
         assert!(early > 0, "no early triggers");
         assert!(late > 0, "no late triggers");
@@ -1279,33 +1283,50 @@ mod tests {
 
     #[test]
     fn zero_offset_triggers_stay_on_the_delayed_grid() {
-        let (mut controller, inputs) = started_controller(Template::Straight);
+        let (mut controller, mut inputs) = started_controller(Template::Straight);
         let mut triggers = 0;
-        let mut sample = TEST_QUARTER;
-        for _ in 0..4_000 {
-            let output = controller.update(&inputs, CvAssignment::Tonic, sample);
-            for trigger in output.triggers.iter().take(output.trigger_count as usize) {
-                // Exactly grid + grid delay: relative timing unchanged.
-                assert_eq!(grid_offset(trigger.sample), 0);
-                triggers += 1;
-            }
-            sample += 96;
-        }
+        run_with_click(
+            &mut controller,
+            &mut inputs,
+            TEST_QUARTER,
+            TEST_QUARTER + 4_000 * 96,
+            &mut |output, _sample| {
+                for trigger in output.triggers.iter().take(output.trigger_count as usize) {
+                    // Exactly grid + grid delay: relative timing unchanged.
+                    assert_eq!(grid_offset(trigger.sample), 0);
+                    triggers += 1;
+                }
+            },
+        );
         assert!(triggers > 0);
     }
 
     #[test]
     fn control_timing_tracks_audio_sample_count_without_drift() {
-        let (mut controller, inputs) = started_controller(Template::Straight);
+        let (mut controller, mut inputs) = started_controller(Template::Straight);
         // Control ticks jitter and average 96 samples instead of the exact
         // 95.586: a synthetic 1 kHz sample clock would drift ~26,000
         // samples (~270 ms) over this run. Deriving time from the audio
-        // sample count keeps every trigger exactly on the grid.
+        // sample count keeps every trigger exactly on the grid. Click
+        // pulses are fed exactly on their grid boundaries.
         let increments = [80_u64, 112, 96, 96];
         let mut sample = TEST_QUARTER;
+        let mut next_pulse = 2 * TEST_QUARTER;
         let mut last_injected = sample;
         let mut triggers = 0;
         for tick in 0..60_000 {
+            while next_pulse <= sample {
+                let mut snap = snapshot(TEST_POTS, [false; 7]);
+                snap.gates[1] = true;
+                inputs.apply_input_snapshot(snap);
+                let output = controller.update(&inputs, CvAssignment::Tonic, next_pulse);
+                for trigger in output.triggers.iter().take(output.trigger_count as usize) {
+                    assert_eq!(grid_offset(trigger.sample), 0);
+                    triggers += 1;
+                }
+                next_pulse += TEST_QUARTER;
+            }
+            inputs.apply_input_snapshot(snapshot(TEST_POTS, [false; 7]));
             let output = controller.update(&inputs, CvAssignment::Tonic, sample);
             last_injected = sample;
             for trigger in output.triggers.iter().take(output.trigger_count as usize) {

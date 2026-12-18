@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Sample-accurate phase and tempo logic for the groovebox clock.
 //! Input edges are observed by the 1 kHz control loop and timestamped in samples.
+//!
+//! The sequencer is click-driven only (owner decision 2026-12-18): there
+//! is no tap tempo and no internal clock. Without external pulses on the
+//! TRIGGER input nothing runs; clock presence is run/stop (spec 3.3).
 
 pub const CONTROL_TICK_HZ: u32 = 1_000;
 pub const STEPS_PER_BAR: u32 = 16;
@@ -11,21 +15,6 @@ const BEATS_PER_BAR: u8 = 4;
 const STEPS_PER_BEAT: u64 = 4;
 const MAX_INTERVAL_SAMPLES: u64 = u32::MAX as u64 / 4;
 const SMOOTHING_SHIFT: u32 = 2;
-/// A tap arriving more than this long after the previous one starts a new
-/// tap series instead of averaging with stale taps. The effective expiry
-/// is the larger of this and 1.5 current periods, so slow tempos can
-/// still be tapped.
-const TAP_EXPIRY_SECONDS: u64 = 2;
-/// Taps closer together than this are button bounce, not tempo (100 ms is
-/// 600 BPM, above any musical tap tempo).
-const TAP_MIN_INTERVAL_MS: u64 = 100;
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ClockSource {
-    Stopped,
-    External,
-    Internal,
-}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ClockError {
@@ -49,10 +38,11 @@ pub struct ClockEvent {
 /// Pure clock logic. Timestamps are monotonically increasing audio sample counts.
 pub struct ClockEngine {
     sample_rate: u32,
-    source: ClockSource,
+    /// A click pulse has been seen and the stop timeout has not expired.
+    /// This is the only run state: no click, no sequencer.
+    click_present: bool,
     quarter_period_q32: u64,
     last_external_sample: Option<u64>,
-    last_tap_sample: Option<u64>,
     /// Latest timestamp at which an input edge or poll was observed. Observed
     /// timestamps must be monotonic; phase may additionally be advanced
     /// ahead of them by `poll_ahead` lookahead.
@@ -86,10 +76,6 @@ pub struct ClockEngine {
     microtiming_offset_samples: i32,
     event_pending: bool,
     wait_for_external_beat: bool,
-    /// Events with grid sample before this are consumed silently.
-    /// Set by a deferred tap commit so steps between the press edge
-    /// and the commit (release) do not burst-emit in the past.
-    event_floor_sample: u64,
 }
 
 impl ClockEngine {
@@ -100,10 +86,9 @@ impl ClockEngine {
 
         Ok(Self {
             sample_rate,
-            source: ClockSource::Stopped,
+            click_present: false,
             quarter_period_q32: 0,
             last_external_sample: None,
-            last_tap_sample: None,
             last_observed_sample: None,
             last_advanced_sample: None,
             phase_q32: 0,
@@ -124,16 +109,11 @@ impl ClockEngine {
             microtiming_offset_samples: 0,
             event_pending: false,
             wait_for_external_beat: false,
-            event_floor_sample: 0,
         })
     }
 
-    pub fn source(&self) -> ClockSource {
-        self.source
-    }
-
     pub fn is_running(&self) -> bool {
-        self.source != ClockSource::Stopped && self.quarter_period_q32 != 0
+        self.click_present && self.quarter_period_q32 != 0
     }
 
     pub fn tempo_milli_bpm(&self) -> Option<u64> {
@@ -217,7 +197,7 @@ impl ClockEngine {
         self.last_observed_sample = Some(sample);
         self.expire_external(sample);
 
-        if self.source == ClockSource::External {
+        if self.click_present {
             if let Some(last) = self.last_external_sample {
                 let spacing = sample - self.last_edge_sample.unwrap_or(last);
                 if !self.wait_for_external_beat
@@ -278,16 +258,14 @@ impl ClockEngine {
                 self.last_spacing = Some(spacing);
             }
         } else {
-            self.source = ClockSource::External;
             self.quarter_period_q32 = 0;
-            self.last_tap_sample = None;
             self.external_pulse_count = 0;
             self.clear_ratio_trackers();
             self.reset_bar(sample);
             self.last_edge_sample = Some(sample);
         }
 
-        self.source = ClockSource::External;
+        self.click_present = true;
         self.last_external_sample = Some(sample);
         self.last_advanced_sample = Some(sample);
         if self.quarter_period_q32 == 0 {
@@ -330,82 +308,19 @@ impl ClockEngine {
         self.suspect_overcredit = 0;
     }
 
-    /// RESET-button taps establish or adjust the internal quarter-note
-    /// tempo. Callers timestamp the press edge, not the release, so hold
-    /// duration does not jitter the measurement.
-    ///
-    /// A tap after a long pause starts a new series: it is only recorded,
-    /// leaving a running internal clock's tempo and phase untouched, and
-    /// the next tap sets the tempo and restarts the bar.
-    pub fn on_tap(&mut self, sample: u64) -> Result<(), ClockError> {
-        self.on_tap_at(sample, sample)
-    }
-
-    /// Deferred tap commit: the press edge was at `press_sample`, but
-    /// the caller only decided it was a tap (not a long-press) at
-    /// `now`. The interval is measured press-to-press and the bar is
-    /// anchored at the press edge, so grid phase is exact; steps whose
-    /// grid time fell between press and commit are skipped instead of
-    /// burst-emitting in the past. This lets the caller distinguish a
-    /// tap from a settings/stop long-press without the long-press's
-    /// initial press disturbing tempo or bar (batch 6.5 audit).
-    pub fn on_tap_at(&mut self, press_sample: u64, now: u64) -> Result<(), ClockError> {
-        self.check_time(now)?;
-        self.last_observed_sample = Some(now);
-        self.expire_external(now);
-        if self.source == ClockSource::External {
-            return Ok(());
-        }
-        let press_sample = press_sample.min(now);
-
-        if let Some(last) = self.last_tap_sample {
-            let gap = press_sample.saturating_sub(last);
-            if gap < self.sample_rate as u64 * TAP_MIN_INTERVAL_MS / 1_000 {
-                // Bounce: keep the series timing from the real tap.
-                return Ok(());
-            }
-            let period_samples = self.quarter_period_q32 >> 32;
-            let expiry = (self.sample_rate as u64 * TAP_EXPIRY_SECONDS)
-                .max(period_samples + period_samples / 2);
-            if gap <= expiry {
-                self.observe_interval(gap)?;
-                self.source = ClockSource::Internal;
-                self.reset_bar(press_sample);
-                self.event_pending = true;
-                self.event_floor_sample = now;
-                self.last_advanced_sample = Some(press_sample);
-            }
-            // A stale tap falls through and only re-arms the series; a
-            // running internal clock keeps playing undisturbed.
-        }
-        self.last_tap_sample = Some(press_sample);
-        Ok(())
-    }
-
-    /// Stop the internal clock. The tempo estimate is retained so a later
-    /// tap series restarts near the previous tempo. External clock is not
-    /// affected: its presence is run/stop, so the next edge would restart
-    /// it anyway.
-    pub fn stop_internal(&mut self) {
-        if self.source != ClockSource::Internal {
-            return;
-        }
-        self.source = ClockSource::Stopped;
-        self.last_tap_sample = None;
-        self.event_pending = false;
-        self.next_event = 0;
-        self.phase_q32 = 0;
-    }
-
-    /// Reset to a bar head without changing the selected clock source or tempo.
+    /// Reset to a bar head (RESET button / RS/NX jack, spec 3.3). While
+    /// the click is running, the next pulse becomes the bar head, so the
+    /// reset lands exactly on the external grid; steps between the reset
+    /// and that pulse are not emitted. Without a click this only zeroes
+    /// the position, which the first pulse would do anyway.
     pub fn reset(&mut self, sample: u64) -> Result<(), ClockError> {
         self.check_time(sample)?;
         self.last_observed_sample = Some(sample);
         self.clear_ratio_trackers();
         self.reset_bar(sample);
         self.last_advanced_sample = Some(sample);
-        self.wait_for_external_beat = self.source == ClockSource::External;
-        self.event_pending = self.source == ClockSource::Internal;
+        self.wait_for_external_beat = self.click_present;
+        self.event_pending = false;
         Ok(())
     }
 
@@ -418,7 +333,7 @@ impl ClockEngine {
     /// `horizon`, where `horizon >= sample` is how far ahead of the current
     /// audio sample the caller wants events scheduled. This lets the caller
     /// apply negative microtiming offsets to an event before its grid time
-    /// arrives. Input edges (`on_external_pulse`, `on_tap`, `reset`) are
+    /// arrives. Input edges (`on_external_pulse`, `reset`) are
     /// still timestamped with the current sample and re-anchor the phase
     /// there; events already emitted into the lookahead window are not
     /// recalled. Repeat at the same timestamps to drain due events.
@@ -439,63 +354,34 @@ impl ClockEngine {
             self.last_advanced_sample = Some(horizon);
         }
 
-        if self.source == ClockSource::Stopped || self.wait_for_external_beat {
+        if !self.click_present || self.wait_for_external_beat {
             return Ok(None);
         }
 
         let events_per_beat = STEPS_PER_BEAT * self.subdivisions_per_step as u64;
-        loop {
-            if self.event_pending {
-                let event = self.event_at(0)?;
-                if (event.sample as i64 - self.microtiming_offset_samples as i64)
-                    < self.event_floor_sample as i64
-                {
-                    // Deferred tap commit: this beat head's grid time
-                    // fell before the commit; skip it silently.
-                    self.event_pending = false;
-                    self.next_event = 1;
-                    continue;
-                }
-                if event.sample <= horizon {
-                    self.event_pending = false;
-                    self.next_event = 1;
-                    return Ok(Some(event));
-                }
-                return Ok(None);
+        if self.event_pending {
+            let event = self.event_at(0)?;
+            if event.sample <= horizon {
+                self.event_pending = false;
+                self.next_event = 1;
+                return Ok(Some(event));
             }
-
-            if self.quarter_period_q32 == 0 {
-                return Ok(None);
-            }
-
-            if self.next_event >= events_per_beat {
-                if self.phase_q32 < self.quarter_period_q32 {
-                    return Ok(None);
-                }
-                if self.source == ClockSource::External {
-                    return Ok(None);
-                }
-                self.phase_q32 -= self.quarter_period_q32;
-                self.add_period_to_beat_start()?;
-                self.advance_beat()?;
-                self.next_event = 0;
-                self.event_pending = true;
-                continue;
-            }
-
-            let event = self.event_at(self.next_event)?;
-            if (event.sample as i64 - self.microtiming_offset_samples as i64)
-                < self.event_floor_sample as i64
-            {
-                self.next_event += 1;
-                continue;
-            }
-            if event.sample > horizon {
-                return Ok(None);
-            }
-            self.next_event += 1;
-            return Ok(Some(event));
+            return Ok(None);
         }
+
+        if self.quarter_period_q32 == 0 || self.next_event >= events_per_beat {
+            // Beat boundaries come only from click pulses: without the
+            // next pulse the sequencer stalls at the beat end instead
+            // of free-running.
+            return Ok(None);
+        }
+
+        let event = self.event_at(self.next_event)?;
+        if event.sample > horizon {
+            return Ok(None);
+        }
+        self.next_event += 1;
+        Ok(Some(event))
     }
 
     fn check_time(&self, sample: u64) -> Result<(), ClockError> {
@@ -605,7 +491,7 @@ impl ClockEngine {
     }
 
     fn expire_external(&mut self, sample: u64) {
-        if self.source != ClockSource::External {
+        if !self.click_present {
             return;
         }
         let Some(last) = self.last_external_sample else {
@@ -625,10 +511,9 @@ impl ClockEngine {
                 .max((self.sample_rate / CONTROL_TICK_HZ * 2) as u64)
         };
         if sample.saturating_sub(last) >= timeout {
-            self.source = ClockSource::Stopped;
+            self.click_present = false;
             self.quarter_period_q32 = 0;
             self.last_external_sample = None;
-            self.last_tap_sample = None;
             self.clear_ratio_trackers();
             self.event_pending = false;
             self.next_event = 0;
@@ -663,7 +548,6 @@ impl ClockEngine {
     }
 
     fn reset_bar(&mut self, sample: u64) {
-        self.event_floor_sample = 0;
         self.phase_q32 = 0;
         self.beat_start_sample = sample;
         self.beat_start_fraction = 0;
@@ -697,20 +581,6 @@ impl ClockEngine {
         } else {
             self.beat_in_bar += 1;
         }
-        Ok(())
-    }
-
-    fn add_period_to_beat_start(&mut self) -> Result<(), ClockError> {
-        let fraction = self.beat_start_fraction as u64 + (self.quarter_period_q32 as u32) as u64;
-        let carry = fraction >> 32;
-        let whole = (self.quarter_period_q32 >> 32)
-            .checked_add(carry)
-            .ok_or(ClockError::TimeOverflow)?;
-        self.beat_start_sample = self
-            .beat_start_sample
-            .checked_add(whole)
-            .ok_or(ClockError::TimeOverflow)?;
-        self.beat_start_fraction = fraction as u32;
         Ok(())
     }
 
@@ -751,11 +621,16 @@ impl ClockEngine {
 mod tests {
     use super::*;
 
-    fn started_internal_clock(subdivisions: u32) -> ClockEngine {
+    /// Click at 120 BPM / 1 PPQN (pulse every 24,000 samples), pulses
+    /// at 0 (bar head) and 24,000 (beat 1) with steps 0-4 drained, so
+    /// the tempo estimate is established. Next pulse due at 48,000.
+    fn started_click_clock(subdivisions: u32) -> ClockEngine {
         let mut clock = ClockEngine::new(48_000).unwrap();
+        clock.set_ppqn(1).unwrap();
         clock.set_subdivisions_per_step(subdivisions).unwrap();
-        clock.on_tap(0).unwrap();
-        clock.on_tap(24_000).unwrap();
+        clock.on_external_pulse(0).unwrap();
+        clock.on_external_pulse(24_000).unwrap();
+        while clock.poll(24_000).unwrap().is_some() {}
         clock
     }
 
@@ -776,43 +651,71 @@ mod tests {
     }
 
     #[test]
+    fn no_click_no_steps() {
+        // Batch 6.6: tap tempo and the internal clock are gone. Without
+        // click pulses the sequencer never issues steps, however long
+        // it is polled, and reset alone does not start it.
+        let mut clock = ClockEngine::new(48_000).unwrap();
+        clock.set_ppqn(1).unwrap();
+        assert!(!clock.is_running());
+        assert_eq!(clock.tempo_milli_bpm(), None);
+        for sample in (0..480_000).step_by(48) {
+            assert!(clock.poll(sample).unwrap().is_none());
+        }
+        clock.reset(480_000).unwrap();
+        assert!(clock.poll(480_000).unwrap().is_none());
+        assert!(!clock.is_running());
+
+        // The first click pulse anchors the bar head; the second
+        // establishes the tempo and the beat continues.
+        clock.on_external_pulse(528_000).unwrap();
+        let event = clock.poll(528_000).unwrap().expect("bar head should fire");
+        assert_eq!((event.bar, event.step, event.sample), (0, 0, 528_000));
+        clock.on_external_pulse(552_000).unwrap();
+        assert!(clock.is_running());
+        // Interpolation steps 1-3 drain first, then step 4 on the pulse.
+        let mut last = None;
+        while let Some(event) = clock.poll(552_000).unwrap() {
+            last = Some(event);
+        }
+        let event = last.expect("step 4 should fire");
+        assert_eq!((event.step, event.sample), (4, 552_000));
+    }
+
+    #[test]
     fn fixed_point_phase_stays_within_one_sample_after_one_thousand_bars() {
-        let mut clock = started_internal_clock(1);
-        let start = 24_000_u64;
-        let _ = clock.poll(start).unwrap();
-        let target = start + 1_000 * 4 * 24_000;
+        let mut clock = started_click_clock(1);
         let mut target_event = None;
-        for _ in 0..(STEPS_PER_BAR as usize * 1_001 + 1) {
-            if let Some(event) = clock.poll(target).unwrap() {
+        for beat in 2..=4_000_u64 {
+            let sample = beat * 24_000;
+            clock.on_external_pulse(sample).unwrap();
+            while let Some(event) = clock.poll(sample).unwrap() {
                 if event.bar == 1_000 && event.step == 0 {
                     target_event = Some(event);
-                    break;
                 }
             }
         }
-        assert_eq!(
-            clock.bar, 1_000,
-            "bar={}, next_event={}",
-            clock.bar, clock.next_event
-        );
+        assert_eq!(clock.bar, 1_000, "bar={}", clock.bar);
         let event = target_event.expect("the 1000th bar head should be emitted");
-        assert_eq!(event.sample, target);
+        assert_eq!(event.sample, 1_000 * 96_000);
     }
 
     #[test]
     fn subdivisions_include_all_requested_integer_values() {
         for subdivisions in [3, 4, 5, 7, 9] {
-            let mut clock = started_internal_clock(subdivisions);
-            let start = 24_000_u64;
-            let _ = clock.poll(start).unwrap();
+            let mut clock = started_click_clock(subdivisions);
+            // Helper drained beat 0; run from beat 1 through the bar head.
+            let first = 4 * subdivisions;
             let events_per_bar = STEPS_PER_BAR * subdivisions;
-            for index in 1..events_per_bar {
+            for index in first + 1..first + events_per_bar {
                 let beat = index as u64 / (4 * subdivisions as u64);
                 let within_beat = index as u64 % (4 * subdivisions as u64);
-                let sample =
-                    start + beat * 24_000 + within_beat * 24_000 / (4 * subdivisions as u64);
+                let sample = beat * 24_000 + within_beat * 24_000 / (4 * subdivisions as u64);
+                if within_beat == 0 && beat > 1 {
+                    clock.on_external_pulse(sample).unwrap();
+                }
                 let event = clock.poll(sample).unwrap().expect("event should be due");
-                assert_eq!(event.step as u32, index / subdivisions);
+                assert_eq!(event.step as u32, (index / subdivisions) % STEPS_PER_BAR);
                 assert_eq!(event.subdivision, index % subdivisions);
             }
         }
@@ -820,164 +723,66 @@ mod tests {
 
     #[test]
     fn subdivision_changes_take_effect_at_the_next_bar_head() {
-        let mut clock = started_internal_clock(3);
-        let start = 24_000_u64;
-        let _ = clock.poll(start).unwrap();
+        let mut clock = started_click_clock(3);
         clock.set_subdivisions_per_step(5).unwrap();
         assert_eq!(clock.subdivisions_per_step(), 5);
 
-        for sample in (start + 48..start + 96_000).step_by(48) {
+        for beat in 2..4_u64 {
+            let sample = beat * 24_000;
+            clock.on_external_pulse(sample).unwrap();
             while clock.poll(sample).unwrap().is_some() {}
         }
-        let next_bar = start + 96_000;
-        let event = clock.poll(next_bar).unwrap().expect("bar head should fire");
+        clock.on_external_pulse(96_000).unwrap();
+        let event = clock.poll(96_000).unwrap().expect("bar head should fire");
         assert_eq!((event.bar, event.step, event.subdivision), (1, 0, 0));
         assert_eq!(clock.subdivisions_per_step, 5);
         assert_eq!(clock.next_event, 1);
         assert!(!clock.event_pending);
         let next_event = clock
-            .poll(next_bar + 24_000 / 20)
+            .poll(96_000 + 24_000 / 20)
             .unwrap()
             .expect("new subdivision should be active");
         assert_eq!((next_event.step, next_event.subdivision), (0, 1));
     }
 
     #[test]
-    fn tap_tempo_converges_and_microtiming_offsets_samples() {
-        let mut clock = ClockEngine::new(48_000).unwrap();
-        for sample in [100_u64, 24_100, 48_100, 72_100, 96_100] {
-            clock.on_tap(sample).unwrap();
-        }
-        assert_eq!(clock.source(), ClockSource::Internal);
-        assert_eq!(clock.tempo_milli_bpm(), Some(120_000));
-
-        clock.set_microtiming_offset_samples(-7);
-        let event = clock.poll(96_100).unwrap().expect("tap starts the bar");
-        assert_eq!(event.sample, 96_093);
-        clock.reset(120_100).unwrap();
-        clock.set_microtiming_offset_samples(9);
-        let event = clock
-            .poll(120_109)
-            .unwrap()
-            .expect("reset returns to bar head");
-        assert_eq!(event.sample, 120_109);
-    }
-
-    #[test]
-    fn tap_after_long_pause_starts_a_new_series() {
-        let mut clock = started_internal_clock(1);
-        assert_eq!(clock.tempo_milli_bpm(), Some(120_000));
-        let _ = clock.poll(24_000).unwrap();
-
-        // One press minutes later (here 200,000 samples): it must not
-        // average with the stale taps or reset the bar.
-        clock.on_tap(224_000).unwrap();
-        assert_eq!(clock.source(), ClockSource::Internal);
-        assert_eq!(clock.tempo_milli_bpm(), Some(120_000));
-        let mut last = None;
-        while let Some(event) = clock.poll(224_000).unwrap() {
-            last = Some(event);
-        }
-        let last = last.expect("internal clock kept playing");
-        assert_eq!((last.bar, last.step), (2, 1));
-
-        // The second tap of the new series sets the tempo and restarts
-        // the bar.
-        clock.on_tap(254_000).unwrap();
-        let tempo = clock.tempo_milli_bpm().unwrap();
-        assert!((110_000..120_000).contains(&tempo), "tempo={tempo}");
-        let event = clock.poll(254_000).unwrap().expect("bar restarts");
-        assert_eq!((event.bar, event.step, event.sample), (0, 0, 254_000));
-    }
-
-    #[test]
-    fn deferred_tap_commit_anchors_bar_at_press_edge() {
-        // Batch 6.5 audit: a press that becomes a long-press must not
-        // count as a tap, so the caller commits on release with the
-        // press-edge timestamp. Interval and grid phase come from the
-        // press edge; steps between press and commit are skipped.
-        let mut clock = ClockEngine::new(48_000).unwrap();
-        clock.on_tap_at(0, 2_400).unwrap();
-        clock.on_tap_at(24_000, 26_400).unwrap();
-        assert_eq!(clock.source(), ClockSource::Internal);
-        assert_eq!(clock.tempo_milli_bpm(), Some(120_000));
-        // Step 0's grid time (24,000) fell before the commit; the
-        // first emitted event is step 1 on the press-anchored grid.
-        assert!(clock.poll(26_400).unwrap().is_none());
-        let event = clock.poll(30_000).unwrap().expect("step 1 should fire");
-        assert_eq!((event.bar, event.step, event.sample), (0, 1, 30_000));
-    }
-
-    #[test]
-    fn tap_bounce_does_not_disturb_the_series() {
-        let mut clock = started_internal_clock(1);
-        clock.on_tap(25_000).unwrap();
-        clock.on_tap(48_000).unwrap();
-        assert_eq!(clock.tempo_milli_bpm(), Some(120_000));
-    }
-
-    #[test]
-    fn slow_tap_tempo_expiry_scales_with_period() {
-        // 30 BPM: period 96,000 samples (2 s). A 130,000-sample gap is
-        // over the fixed 2 s expiry but within 1.5 periods, so it still
-        // counts as a tap in the same series.
-        let mut clock = ClockEngine::new(48_000).unwrap();
-        clock.on_tap(0).unwrap();
-        clock.on_tap(96_000).unwrap();
-        assert_eq!(clock.tempo_milli_bpm(), Some(30_000));
-        clock.on_tap(226_000).unwrap();
-        let tempo = clock.tempo_milli_bpm().unwrap();
-        assert!(tempo < 30_000, "tempo={tempo}");
-        let event = clock.poll(226_000).unwrap().expect("bar restarts");
-        assert_eq!((event.bar, event.step), (0, 0));
-    }
-
-    #[test]
-    fn stop_internal_stops_and_taps_restart() {
-        let mut clock = started_internal_clock(1);
-        let _ = clock.poll(24_000).unwrap();
-        clock.stop_internal();
-        assert_eq!(clock.source(), ClockSource::Stopped);
-        assert!(!clock.is_running());
-        assert!(clock.poll(48_000).unwrap().is_none());
-
-        // A single tap only re-arms the series; the second restarts near
-        // the retained tempo.
-        clock.on_tap(96_000).unwrap();
-        assert_eq!(clock.source(), ClockSource::Stopped);
-        clock.on_tap(120_000).unwrap();
-        assert_eq!(clock.source(), ClockSource::Internal);
-        assert_eq!(clock.tempo_milli_bpm(), Some(120_000));
-
-        // Stop does not fight an external clock.
-        clock.on_external_pulse(144_000).unwrap();
-        clock.stop_internal();
-        assert_eq!(clock.source(), ClockSource::External);
-    }
-
-    #[test]
-    fn external_clock_takes_priority_and_stops_without_edges() {
+    fn microtiming_offsets_event_samples() {
         let mut clock = ClockEngine::new(48_000).unwrap();
         clock.set_ppqn(1).unwrap();
-        clock.on_tap(0).unwrap();
-        clock.on_tap(24_000).unwrap();
-        assert_eq!(clock.source(), ClockSource::Internal);
+        clock.set_microtiming_offset_samples(-7);
+        clock.on_external_pulse(96_100).unwrap();
+        let event = clock.poll(96_100).unwrap().expect("first pulse anchors");
+        assert_eq!(event.sample, 96_093);
+        clock.on_external_pulse(120_100).unwrap();
+        assert_eq!(clock.tempo_milli_bpm(), Some(120_000));
+
+        // Reset while running: nothing emits until the next pulse,
+        // which becomes the bar head on the external grid.
+        clock.reset(130_000).unwrap();
+        clock.set_microtiming_offset_samples(9);
+        assert!(clock.poll(130_000).unwrap().is_none());
+        clock.on_external_pulse(144_100).unwrap();
+        let event = clock
+            .poll(144_109)
+            .unwrap()
+            .expect("next pulse restarts at the bar head");
+        assert_eq!((event.bar, event.step, event.sample), (0, 0, 144_109));
+    }
+
+    #[test]
+    fn click_starts_and_stops_without_edges() {
+        let mut clock = ClockEngine::new(48_000).unwrap();
+        clock.set_ppqn(1).unwrap();
 
         clock.on_external_pulse(48_000).unwrap();
-        assert_eq!(clock.source(), ClockSource::External);
         assert_eq!(
             clock.poll(48_000).unwrap().unwrap().step,
             0,
-            "first external pulse anchors the bar"
+            "first click pulse anchors the bar"
         );
-        clock.on_tap(60_000).unwrap();
-        assert_eq!(clock.source(), ClockSource::External);
         clock.on_external_pulse(72_000).unwrap();
         assert_eq!(clock.tempo_milli_bpm(), Some(120_000));
-        let event = clock
-            .poll(72_000)
-            .unwrap()
-            .expect("external beat should fire");
+        let event = clock.poll(72_000).unwrap().expect("click beat should fire");
         assert_eq!(event.step, 4);
 
         clock.reset(80_000).unwrap();
@@ -986,18 +791,18 @@ mod tests {
         let reset_event = clock
             .poll(96_000)
             .unwrap()
-            .expect("next external beat should restart at the bar head");
+            .expect("next click beat should restart at the bar head");
         assert_eq!((reset_event.bar, reset_event.step), (0, 0));
 
         // A 1.5-interval gap (36,000 samples at 1 PPQN) must not declare a
         // stop: one missing pulse or a ritardando looks like this.
         let _ = clock.poll(132_000).unwrap();
-        assert_eq!(clock.source(), ClockSource::External);
         assert!(clock.is_running());
-        // A real stop is declared at 2.5 intervals (60,000 samples).
+        // A real stop is declared at 2.5 intervals (60,000 samples):
+        // clock presence is run/stop, and nothing free-runs afterwards.
         assert!(clock.poll(156_000).unwrap().is_none());
-        assert_eq!(clock.source(), ClockSource::Stopped);
         assert!(!clock.is_running());
+        assert!(clock.poll(480_000).unwrap().is_none());
     }
 
     #[test]
@@ -1085,7 +890,7 @@ mod tests {
         // One interval 1.4x longer: a slowdown, not a missing pulse. The
         // position advances by one beat and the tempo estimate follows.
         clock.on_external_pulse(57_600).unwrap();
-        assert_eq!(clock.source(), ClockSource::External);
+        assert!(clock.is_running());
         let event = clock.poll(57_600).unwrap().expect("beat 2 should fire");
         assert_eq!(event.step, 8);
         let tempo = clock.tempo_milli_bpm().unwrap();
@@ -1101,7 +906,7 @@ mod tests {
         clock.on_external_pulse(0).unwrap();
         let _ = clock.poll(0).unwrap();
         clock.on_external_pulse(96_000).unwrap();
-        assert_eq!(clock.source(), ClockSource::External);
+        assert!(clock.is_running());
         assert_eq!(clock.tempo_milli_bpm(), Some(30_000));
     }
 
@@ -1133,19 +938,24 @@ mod tests {
 
     #[test]
     fn ppqn_change_takes_effect_at_the_next_bar_head() {
-        let mut clock = started_internal_clock(1);
-        let start = 24_000_u64;
-        clock.poll(start).unwrap().expect("bar head should fire");
+        // 4 PPQN, pulse every 6,000 samples; change to 8 mid-bar.
+        let mut clock = ClockEngine::new(48_000).unwrap();
+        for edge in 0..=1 {
+            clock.on_external_pulse(edge * 6_000).unwrap();
+            let _ = clock.poll(edge * 6_000).unwrap();
+        }
         clock.set_ppqn(8).unwrap();
         assert_eq!(clock.ppqn(), 8);
         assert_eq!(clock.ppqn, 4);
 
-        let next_bar = start + 96_000;
-        for sample in (start + 48..next_bar).step_by(48) {
+        for edge in 2..16 {
+            let sample = edge * 6_000;
+            clock.on_external_pulse(sample).unwrap();
             while clock.poll(sample).unwrap().is_some() {}
         }
+        clock.on_external_pulse(96_000).unwrap();
         let event = clock
-            .poll(next_bar)
+            .poll(96_000)
             .unwrap()
             .expect("next bar head should fire");
         assert_eq!((event.bar, event.step), (1, 0));
@@ -1155,36 +965,41 @@ mod tests {
 
     #[test]
     fn poll_ahead_emits_events_before_their_grid_sample() {
-        // 120 BPM at 48 kHz: quarter = 24,000 samples, step = 6,000.
-        let mut clock = started_internal_clock(1);
-        let start = 24_000_u64;
-        let bar_head = clock
-            .poll_ahead(start, start)
-            .unwrap()
-            .expect("bar head should fire");
-        assert_eq!((bar_head.step, bar_head.sample), (0, start));
+        // 120 BPM at 48 kHz, 1 PPQN: quarter = 24,000 samples,
+        // step = 6,000. Helper drained steps 0-4; next pulse at 48,000.
+        let mut clock = started_click_clock(1);
+        clock.on_external_pulse(48_000).unwrap();
+        let mut beat = None;
+        while let Some(event) = clock.poll_ahead(48_000, 48_000).unwrap() {
+            beat = Some(event);
+        }
+        let beat = beat.expect("beat should fire");
+        assert_eq!((beat.step, beat.sample), (8, 48_000));
 
         // 480 samples (the maximum Pocket offset at this tempo) before the
-        // step-1 grid time, a lookahead poll already emits step 1, while a
+        // step-9 grid time, a lookahead poll already emits step 9, while a
         // plain poll at the same instant does not.
-        let now = start + 6_000 - 480;
+        let now = 54_000 - 480;
         assert!(clock.poll(now).unwrap().is_none());
-        let step1 = clock
+        let step9 = clock
             .poll_ahead(now, now + 480)
             .unwrap()
-            .expect("lookahead should emit step 1 early");
-        assert_eq!((step1.step, step1.sample), (1, start + 6_000));
+            .expect("lookahead should emit step 9 early");
+        assert_eq!((step9.step, step9.sample), (9, 54_000));
 
         // Input edges timestamped at the current sample still work after
-        // the phase has been advanced into the lookahead window: a tap
-        // re-anchors the bar there instead of failing as time travel.
-        clock.on_tap(now + 48).unwrap();
+        // the phase has been advanced into the lookahead window: reset
+        // plus the next pulse re-anchors the bar instead of failing as
+        // time travel.
+        clock.reset(now + 48).unwrap();
+        assert!(clock.poll_ahead(now + 48, now + 48).unwrap().is_none());
+        clock.on_external_pulse(72_000).unwrap();
         let reanchored = clock
-            .poll_ahead(now + 48, now + 48)
+            .poll_ahead(72_000, 72_000)
             .unwrap()
-            .expect("tap should restart the bar");
+            .expect("next pulse should restart the bar");
         assert_eq!((reanchored.bar, reanchored.step), (0, 0));
-        assert_eq!(reanchored.sample, now + 48);
+        assert_eq!(reanchored.sample, 72_000);
     }
 
     /// External clock at 120 BPM / 4 PPQN (pulse every 6,000 samples),
@@ -1297,19 +1112,26 @@ mod tests {
 
     #[test]
     fn poll_ahead_with_shrinking_horizon_does_not_go_backwards() {
-        let mut clock = started_internal_clock(1);
-        let start = 24_000_u64;
-        let first = clock.poll_ahead(start, start + 12_000).unwrap().unwrap();
-        assert_eq!(first.step, 0);
+        let mut clock = started_click_clock(1);
+        let first = clock.poll_ahead(24_000, 36_000).unwrap().unwrap();
+        assert_eq!(first.step, 5);
         // Horizon shrinks (tempo sped up): no error, no duplicate events.
+        // Steps 6-7 interpolate within the beat; step 8 comes with the
+        // next pulse at 48,000.
         let mut steps = [0_u8; 8];
         let mut count = 0;
-        for now in (start..start + 24_000).step_by(48) {
+        for now in (24_000..48_000).step_by(48) {
             while let Some(event) = clock.poll_ahead(now, now + 480).unwrap() {
                 steps[count] = event.step;
                 count += 1;
             }
         }
-        assert_eq!(&steps[..count], &[1, 2, 3, 4]);
+        assert_eq!(&steps[..count], &[6, 7]);
+        clock.on_external_pulse(48_000).unwrap();
+        let mut last = None;
+        while let Some(event) = clock.poll(48_000).unwrap() {
+            last = Some(event);
+        }
+        assert_eq!(last.expect("step 8 should fire").step, 8);
     }
 }

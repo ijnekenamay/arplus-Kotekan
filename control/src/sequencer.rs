@@ -854,9 +854,10 @@ mod tests {
     fn colotomic_hierarchy_realigns_at_reset_bar_head() {
         let sequencer = sequencer(PatternSource::Preset(1), 0xCAFE, Template::ColotomicCycle);
         let mut clock = crate::clock::ClockEngine::new(48_000).unwrap();
-        clock.on_tap(0).unwrap();
-        clock.on_tap(24_000).unwrap();
-        let _ = clock.poll(24_000).unwrap();
+        clock.set_ppqn(1).unwrap();
+        clock.on_external_pulse(0).unwrap();
+        clock.on_external_pulse(24_000).unwrap();
+        clock.on_external_pulse(48_000).unwrap();
         let mut before_reset_event = None;
         while let Some(clock_event) = clock.poll(48_000).unwrap() {
             before_reset_event = Some(clock_event);
@@ -871,10 +872,12 @@ mod tests {
         assert_eq!(before_reset.as_slice()[0].voice, 5);
 
         clock.reset(60_000).unwrap();
+        assert!(clock.poll(60_000).unwrap().is_none());
+        clock.on_external_pulse(72_000).unwrap();
         let reset_event = clock
-            .poll(60_000)
+            .poll(72_000)
             .unwrap()
-            .expect("reset should emit a bar-head event");
+            .expect("next click pulse after reset should emit a bar-head event");
         assert_eq!((reset_event.bar, reset_event.step), (0, 0));
         let after_reset = sequencer.process(reset_event, params(0, 1, 255)).unwrap();
         for voice in METAL_SEQUENCER_KIT.colotomic_voices.into_iter().flatten() {
