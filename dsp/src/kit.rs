@@ -15,13 +15,13 @@ pub const VOICE_COUNT: usize = 6;
 const BUS_TONIC_RATIOS: [f32; 3] = [2.0, 4.0, 6.0];
 const BUS_WEIGHTS: [f32; 3] = [1.0, 0.45, 0.2];
 const BUS_DECAY_SECONDS: f32 = 0.18;
-const BUS_SEND_GAIN: f32 = 0.5;
-const BUS_RETURN_GAIN: f32 = 0.5;
+const BUS_SEND_GAIN: f32 = 0.6;
+const BUS_RETURN_GAIN: f32 = 0.65;
 /// Kit output level. A solo voice at full velocity peaks around -24 dBFS
 /// and all six voices retriggered together stay below -6 dBFS (batch 4
 /// measurements in AGENT_NOTES); the previous 0.5/6 put a solo hit near
 /// -46 dBFS. The clamp in `next_sample` is a safety net, not the limiter.
-const MIX_GAIN: f32 = 0.9;
+const MIX_GAIN: f32 = 1.35;
 const OMBAK_FROM_MATERIAL: bool = false;
 /// Default ombak macro value: pair difference 10 cents (about 1.3 Hz
 /// beat at 232 Hz) out of the 40-cent maximum. Final range is a
@@ -473,6 +473,12 @@ pub struct KitEngine<'a, const MODES: usize = 6> {
     activity: [f32; VOICE_COUNT],
     width: f32,
     bridge: SympathyBus,
+    /// Short delay on the stereo side signal (~0.25 ms) so the
+    /// width is decorrelated rather than a pure level difference
+    /// (sound batch 2026-12-18).
+    side_delay: [f32; 64],
+    side_delay_index: usize,
+    side_delay_samples: usize,
     dc_blockers: [DCBlocker; 2],
 }
 
@@ -506,6 +512,9 @@ impl<'a, const MODES: usize> KitEngine<'a, MODES> {
             activity: [0.0; VOICE_COUNT],
             width: 0.5,
             bridge: SympathyBus::new(sample_rate),
+            side_delay: [0.0; 64],
+            side_delay_index: 0,
+            side_delay_samples: ((sample_rate * 0.00025) as usize).clamp(1, 63),
             dc_blockers: [
                 DCBlocker::with_sample_rate(sample_rate),
                 DCBlocker::with_sample_rate(sample_rate),
@@ -667,7 +676,11 @@ impl<'a, const MODES: usize> KitEngine<'a, MODES> {
         }
 
         let mid = (left + right) * 0.5;
-        let side = (left - right) * self.width;
+        let side_raw = (left - right) * self.width;
+        let read_index = (self.side_delay_index + 64 - self.side_delay_samples) % 64;
+        let side = self.side_delay[read_index];
+        self.side_delay[self.side_delay_index] = side_raw;
+        self.side_delay_index = (self.side_delay_index + 1) % 64;
         // Body/bus modes can drift DC (measured mean up to 1e-4 over a
         // hit before this blocker); block it at the kit output.
         let left_out = self.dc_blockers[0].tick((mid + side) * MIX_GAIN);
@@ -1385,12 +1398,15 @@ mod tests {
         );
         // Same seed: velocity scales amplitude without changing timbre,
         // so the waveform is a scalar multiple up to the voice soft
-        // limiter's slight compression near peaks (<1% here).
+        // limiter's slight compression near peaks and the exciter's
+        // velocity-dependent brightness (sound batch 2026-12-18:
+        // softer hits are darker, so the shape intentionally
+        // changes a little with velocity).
         let half = render_velocity(128);
         let expected = (128.0f32 / 255.0) * libm::sqrtf(128.0 / 255.0);
         for (scaled, reference) in half.iter().zip(full.iter()) {
             assert!(
-                (scaled - reference * expected).abs() < 0.001,
+                (scaled - reference * expected).abs() < 0.003,
                 "velocity changed the waveform shape: {scaled} vs {}",
                 reference * expected
             );

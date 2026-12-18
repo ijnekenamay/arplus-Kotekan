@@ -15,7 +15,7 @@ const MAX_BURST: usize = 16;
 const BODY_MODE_COUNT: usize = 3;
 const BODY_MODE_RATIOS: [f32; BODY_MODE_COUNT] = [1.37, 2.11, 3.43];
 const BODY_MODE_WEIGHTS: [f32; BODY_MODE_COUNT] = [1.0, 0.48, 0.23];
-const MODE_WEIGHTS: [f32; MAX_MODES] = [1.0, 0.62, 0.40, 0.27, 0.18, 0.13];
+const MODE_WEIGHTS: [f32; MAX_MODES] = [1.0, 0.70, 0.50, 0.38, 0.28, 0.20];
 /// Impulse-response peak of one modal mode before `MODE_WEIGHTS` and strike
 /// coupling. Chosen so the modal bank sits within a few dB of the KS string
 /// instead of ~30 dB below it (batch 4 measurements in AGENT_NOTES).
@@ -45,8 +45,8 @@ const MUTE_DAMP_SECONDS: f32 = 0.04;
 /// peaks under 0.9 at any decay/sympathy, and a 5 ms noise burst
 /// still rings audibly. A cubic soft limiter on the voice output is
 /// the final safety net (also bounds the sympathy loop).
-const EXTERNAL_BASE_GAIN: f32 = 0.1;
-const EXTERNAL_BUDGET_COEF: f32 = 120.0;
+const EXTERNAL_BASE_GAIN: f32 = 0.08;
+const EXTERNAL_BUDGET_COEF: f32 = 65.0;
 /// Voice-output soft limiter threshold: output saturates smoothly at
 /// 2/3 of this. Solo hits peak near 0.1, so normal playing is
 /// untouched; only external-drive/sympathy extremes compress.
@@ -341,11 +341,20 @@ pub struct Percussion<const MODES: usize = 6> {
     previous_delayed: f32,
     excitation: [f32; EXCITER_QUEUE],
     excitation_index: usize,
+    /// Smoothed excitation for the string path: the shaped burst
+    /// speaks through the modes at unity, but the string needs
+    /// low-frequency area under the burst to carry the fundamental
+    /// (sound batch 2026-12-18). One-pole state, no allocation.
+    excitation_lp: f32,
     allpass: [Allpass; 2],
     modes: [ModalMode; MODES],
     mode_gains: [f32; MODES],
     mode_gain_targets: [f32; MODES],
     mode_frequencies: [f32; MODES],
+    /// Per-mode decay-time factor (frequency-dependent damping):
+    /// higher partials decay faster than the fundamental, as in a
+    /// real stiff resonator. Stored so `set_decay` keeps the shape.
+    mode_decay_factors: [f32; MODES],
     body_modes: [ModalMode; BODY_MODE_COUNT],
     body_frequencies: [f32; BODY_MODE_COUNT],
     last_decay: f32,
@@ -411,11 +420,13 @@ impl<const MODES: usize> Percussion<MODES> {
             previous_delayed: 0.0,
             excitation: [0.0; EXCITER_QUEUE],
             excitation_index: 0,
+            excitation_lp: 0.0,
             allpass: [Allpass::new(); 2],
             modes: [ModalMode::new(); MODES],
             mode_gains: [0.0; MODES],
             mode_gain_targets: [0.0; MODES],
             mode_frequencies: [0.0; MODES],
+            mode_decay_factors: [1.0; MODES],
             body_modes: [ModalMode::new(); BODY_MODE_COUNT],
             body_frequencies: [0.0; BODY_MODE_COUNT],
             last_decay: -1.0,
@@ -516,23 +527,38 @@ impl<const MODES: usize> Percussion<MODES> {
         }
 
         let position_jitter = bounded_normal(random)? * 0.003;
-        let pitch_jitter = bounded_normal(random)? * 0.2;
-        let strength_jitter = bounded_normal(random)? * 0.01;
+        let pitch_jitter = bounded_normal(random)? * 2.5;
+        let strength_jitter = bounded_normal(random)? * 0.04;
 
         let burst_length = 2 + libm::roundf((1.0 - parameters.strike) * 14.0) as usize;
         // Strike sets exciter hardness (burst length/color, some level);
         // velocity is a separate amplitude scale, so velocity 0 is silent
         // instead of the previous ~1/3-amplitude floor (review D-3).
         let amplitude =
-            (0.055 + parameters.strike * 0.12) * (1.0 + strength_jitter) * amplitude_scale;
+            (0.045 + parameters.strike * 0.09) * (1.0 + strength_jitter) * amplitude_scale;
         let mut burst = [0.0; MAX_BURST];
-        let mut previous_noise = 0.0;
+        // Exciter shaping (sound batch 2026-12-18): the raw burst
+        // used to be high-passed noise fed straight into the modal
+        // bank, producing single-sample HF spikes (measured crest
+        // factor 32 dB and sample-to-sample jumps larger than the
+        // peak itself in the polyrhythm demo — heard as clipping
+        // even though the kit output peaked at -18 dBFS and the
+        // voice soft limiter was essentially inactive). Rings-like
+        // exciters are filtered noise bursts: one-pole lowpass with
+        // strike- and velocity-dependent brightness, energy
+        // compensation so hardness changes color more than level,
+        // plus a small direct component for attack definition.
+        let brightness =
+            (0.12 + parameters.strike * 0.42) * (0.55 + 0.45 * libm::sqrtf(amplitude_scale));
+        let alpha = brightness.clamp_f32(0.05, 0.85);
+        let compensation = libm::sqrtf((2.0 - alpha) / alpha).min(2.4);
+        let direct = parameters.strike * parameters.strike * 0.04;
+        let mut lowpass = 0.0;
         for (index, sample) in burst.iter_mut().take(burst_length).enumerate() {
             let noise = bounded_normal(random)?;
             let envelope = libm::expf(-5.0 * index as f32 / burst_length as f32);
-            let color = noise - previous_noise * (0.12 + parameters.strike * 0.72);
-            previous_noise = noise;
-            *sample = color * envelope * amplitude;
+            lowpass += alpha * (noise - lowpass);
+            *sample = (lowpass * compensation + noise * direct) * envelope * amplitude;
         }
 
         self.configure(
@@ -676,8 +702,8 @@ impl<const MODES: usize> Percussion<MODES> {
         self.target_frequency = frequency.clamp_f32(MIN_FREQUENCY, self.sample_rate * 0.4);
         self.target_delay = delay_for_frequency(self.sample_rate, self.target_frequency);
 
-        let base_decay = 0.06 + parameters.size * 0.29;
-        let decay_multiplier = 0.25 + parameters.decay * 1.75;
+        let base_decay = 0.08 + parameters.size * 0.45;
+        let decay_multiplier = 0.30 + parameters.decay * 2.2;
         let material_decay = 1.2 - parameters.material * 0.4;
         let decay_seconds = base_decay * decay_multiplier * material_decay;
         self.decay_base_seconds = base_decay * material_decay;
@@ -709,7 +735,7 @@ impl<const MODES: usize> Percussion<MODES> {
             mode_ratio_offset,
         );
         self.configure_body_modes(decay_seconds);
-        let dispersion = 0.05 + parameters.material * 0.6;
+        let dispersion = 0.03 + parameters.material * 0.35;
         self.allpass[0].target_coefficient = dispersion;
         self.allpass[1].target_coefficient = -dispersion * 0.55;
         if self.rested {
@@ -791,7 +817,9 @@ impl<const MODES: usize> Percussion<MODES> {
         self.excitation_index = (self.excitation_index + 1) % EXCITER_QUEUE;
         let delayed = self.string.peek_interpolated(self.write_delay);
         let loop_sample = 0.5 * (delayed + self.previous_delayed) * self.feedback * self.damp_scale;
-        self.string.write(loop_sample + excitation);
+        self.excitation_lp += 0.25 * (excitation - self.excitation_lp);
+        self.string
+            .write(loop_sample + excitation + self.excitation_lp * 1.9);
         self.previous_delayed = delayed;
 
         for (gain, target) in self
@@ -807,7 +835,7 @@ impl<const MODES: usize> Percussion<MODES> {
             .zip(self.mode_gains.iter())
             .map(|(mode, gain)| mode.tick(excitation) * gain)
             .sum::<f32>();
-        let resonator = delayed * 0.65 + modal * 0.35;
+        let resonator = delayed * 0.45 + modal * 0.55;
         let first_dispersion = self.allpass[0].tick(resonator);
         let dispersed_resonator = self.allpass[1].tick(first_dispersion);
 
@@ -827,6 +855,7 @@ impl<const MODES: usize> Percussion<MODES> {
             // zero the state exactly so nothing denormal or resurrectable
             // remains.
             self.damp_scale *= self.damp_scale_step;
+            self.excitation_lp *= self.damp_factor;
             for mode in self.modes.iter_mut() {
                 mode.damp(self.damp_factor);
             }
@@ -850,6 +879,7 @@ impl<const MODES: usize> Percussion<MODES> {
                     allpass.rest();
                 }
                 self.previous_delayed = 0.0;
+                self.excitation_lp = 0.0;
                 self.excitation = [0.0; EXCITER_QUEUE];
                 self.string.clear();
                 self.rested = true;
@@ -895,6 +925,7 @@ impl<const MODES: usize> Percussion<MODES> {
         self.string.clear();
         self.previous_delayed = 0.0;
         self.excitation = [0.0; EXCITER_QUEUE];
+        self.excitation_lp = 0.0;
         self.external_budget_state = 0.0;
         self.feedback = self.feedback_target;
         self.body_amount = self.body_amount_target;
@@ -947,7 +978,7 @@ impl<const MODES: usize> Percussion<MODES> {
     }
 
     fn feedback_for_decay(&self, decay: f32) -> f32 {
-        let decay_seconds = self.decay_base_seconds * (0.25 + decay * 1.75);
+        let decay_seconds = self.decay_base_seconds * (0.30 + decay * 2.2);
         libm::expf(-LN_1000 / (decay_seconds * self.target_frequency).max(0.001))
             .clamp_f32(0.0, 0.999_99)
     }
@@ -967,18 +998,23 @@ impl<const MODES: usize> Percussion<MODES> {
         }
         self.last_decay = decay;
         self.feedback_target = self.feedback_for_decay(decay);
-        let decay_seconds = self.decay_base_seconds * (0.25 + decay * 1.75);
-        for (mode, frequency) in self.modes.iter_mut().zip(self.mode_frequencies.iter()) {
+        let decay_seconds = self.decay_base_seconds * (0.30 + decay * 2.2);
+        for ((mode, frequency), factor) in self
+            .modes
+            .iter_mut()
+            .zip(self.mode_frequencies.iter())
+            .zip(self.mode_decay_factors.iter())
+        {
             if *frequency > 0.0 {
                 mode.configure_impulse_normalized(
                     *frequency,
-                    decay_seconds,
+                    decay_seconds * factor,
                     self.sample_rate,
                     MODAL_PEAK,
                 );
             }
         }
-        let body_decay = (0.055 + decay_seconds * 0.08).clamp_f32(0.04, 0.16);
+        let body_decay = (0.07 + decay_seconds * 0.12).clamp_f32(0.05, 0.28);
         for (mode, frequency) in self.body_modes.iter_mut().zip(self.body_frequencies.iter()) {
             if *frequency > 0.0 {
                 mode.configure_peak_normalized(
@@ -1077,15 +1113,31 @@ impl<const MODES: usize> Percussion<MODES> {
                 .copied()
                 .unwrap_or(MEMBRANE_MODE_RATIOS[index]);
             let membrane_ratio = MEMBRANE_MODE_RATIOS[index];
-            let ratio = (metal_ratio
+            let base_ratio = (metal_ratio
                 + (membrane_ratio - metal_ratio) * parameters.material
                 + mode_ratio_offset)
                 .max(0.25);
+            // Inharmonic stretching (stiffness): partials sit
+            // progressively sharp of the nominal ratio, more so
+            // with Material. At material 0.5 the top metal partial
+            // (8.93) moves ~+4% (~70 cents) — the raw, slightly
+            // clangorous spacing of a stiff bar/plate rather than a
+            // tidy synth ratio table.
+            let stretch = 1.0 + 0.008 + parameters.material * 0.024;
+            let ratio = libm::powf(base_ratio, stretch);
             let frequency = self.target_frequency * ratio;
             self.mode_frequencies[index] = frequency;
+            // Frequency-dependent damping: the fundamental keeps
+            // the full decay time; higher partials die faster
+            // (top metal partial ~0.3x), so the tail darkens as it
+            // rings instead of holding a static spectrum.
+            let damping = 0.7 + parameters.material * 0.6;
+            let decay_factor =
+                1.0 / (1.0 + damping * 0.55 * libm::powf((ratio - 1.0).max(0.0), 0.7));
+            self.mode_decay_factors[index] = decay_factor;
             self.modes[index].configure_impulse_normalized(
                 frequency,
-                decay_seconds,
+                decay_seconds * decay_factor,
                 self.sample_rate,
                 MODAL_PEAK,
             );
@@ -1106,7 +1158,7 @@ impl<const MODES: usize> Percussion<MODES> {
     }
 
     fn configure_body_modes(&mut self, decay_seconds: f32) {
-        let body_decay = (0.055 + decay_seconds * 0.08).clamp_f32(0.04, 0.16);
+        let body_decay = (0.07 + decay_seconds * 0.12).clamp_f32(0.05, 0.28);
         for ((mode, stored), ratio) in self
             .body_modes
             .iter_mut()
@@ -1711,7 +1763,12 @@ mod tests {
         // Batch 4 (review D-2): before gain normalization the modal bank
         // measured ~30 dB under the KS string and the body between -8 dB
         // (low voices) and -48 dB (high voices). Both must now sit in a
-        // musically usable range at personality-like parameters.
+        // musically usable range at personality-like parameters. The
+        // sound batch (2026-12-18) made the voice deliberately
+        // modal-forward (Rings-like): the shaped exciter speaks less
+        // through the string and more through the modes, so the modal
+        // component may sit up to ~14 dB over the KS component while
+        // the string fundamental remains clearly present.
         for (label, parameters) in [
             (
                 "kotekan",
@@ -1756,7 +1813,7 @@ mod tests {
             let (ks, modal, body) = component_rms(parameters);
             let modal_db = 20.0 * libm::log10f(modal / ks);
             assert!(
-                (-10.0..=10.0).contains(&modal_db),
+                (-10.0..=14.0).contains(&modal_db),
                 "{label}: modal {modal_db:.1} dB vs KS (ks={ks}, modal={modal})"
             );
             // Body at full amount must be clearly present on every voice.
@@ -1771,6 +1828,55 @@ mod tests {
             );
             assert!(body > 0.0, "{label}: body silent at personality amount");
         }
+    }
+
+    #[test]
+    fn shaped_exciter_and_stretched_partials_keep_crest_musical() {
+        // Sound batch 2026-12-18: the raw high-passed burst produced
+        // single-sample HF spikes (demo crest 32 dB, sample jumps
+        // larger than the peak, heard as clipping at -18 dBFS peak).
+        // The shaped exciter + modal-forward mix must keep a solo
+        // hit's crest factor and sample jumps in a musical range,
+        // partials stretch sharp of the nominal ratios, and higher
+        // partials decay faster than the fundamental.
+        let parameters = Parameters {
+            size: 0.48,
+            material: 0.55,
+            strike: 0.72,
+            decay: 0.65,
+            body: 0.4,
+            ..Parameters::default()
+        };
+        let output = render::<6>(parameters, 2.0, 42, 96_000);
+        let peak = output.iter().fold(0.0f32, |a, v| a.max(v.abs()));
+        let rms = (output.iter().map(|v| v * v).sum::<f32>() / output.len() as f32).sqrt();
+        let max_delta = output
+            .windows(2)
+            .map(|w| (w[1] - w[0]).abs())
+            .fold(0.0f32, f32::max);
+        assert!(peak > 0.01, "solo hit too quiet: peak={peak}");
+        assert!(peak / rms < 48.0, "crest too spiky: peak={peak} rms={rms}");
+        assert!(
+            max_delta < peak * 1.2,
+            "sample jump exceeds peak: delta={max_delta} peak={peak}"
+        );
+
+        let mut voice = voice::<6>();
+        voice
+            .trigger(parameters, 2.0, &mut TestRandom::new(42))
+            .unwrap();
+        let fundamental = voice.mode_frequencies[0];
+        let top_ratio = voice.mode_frequencies[3] / fundamental;
+        assert!(
+            top_ratio > 5.28 * 1.02, // material-blended nominal ratio, stretched
+            "partials not stretched: top ratio={top_ratio}"
+        );
+        assert_eq!(voice.mode_decay_factors[0], 1.0);
+        assert!(
+            voice.mode_decay_factors[3] < 0.5,
+            "high partials must decay faster: factors={:?}",
+            voice.mode_decay_factors
+        );
     }
 
     #[test]
