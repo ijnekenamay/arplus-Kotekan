@@ -71,3 +71,9 @@ panic = "abort"
 
 [profile.release.package.arplus-dsp]
 opt-level = 3
+
+# Phrase lock / loop window batch: control code is 1 kHz
+# housekeeping, not the audio hot path, so it optimizes for
+# size to keep the groovebox image inside the 120 KiB gate.
+[profile.release.package.arplus-control]
+opt-level = "z"

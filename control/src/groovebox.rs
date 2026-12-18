@@ -12,7 +12,7 @@ use crate::inputs::Inputs;
 use crate::parameters::CvAssignment;
 use crate::scales::Scales;
 use crate::sequencer::{
-    felt_tempo_milli_bpm, max_pocket_offset_samples, PatternSource, SequenceEvent,
+    felt_tempo_milli_bpm, max_pocket_offset_samples, LoopWindow, PatternSource, SequenceEvent,
     SequenceParameters, Sequencer, Template, MAX_EVENTS_PER_STEP,
 };
 
@@ -211,6 +211,10 @@ pub struct GrooveboxOutput {
     /// Committed culture sphere and flat scale index (display/tests).
     pub culture: u8,
     pub scale: u8,
+    /// Phrase lock engaged (display/tests).
+    pub locked: bool,
+    /// Current loop window (display/tests).
+    pub window: LoopWindow,
 }
 
 impl Default for GrooveboxOutput {
@@ -231,6 +235,8 @@ impl Default for GrooveboxOutput {
             tuning: Tuning::default(),
             culture: STARTUP_CULTURE as u8,
             scale: 0,
+            locked: false,
+            window: LoopWindow::default(),
         }
     }
 }
@@ -291,6 +297,11 @@ pub struct GrooveboxController {
     sequence_position: (u64, u8),
     last_clock_step: Option<u8>,
     fault: bool,
+    /// STEREO button chord state (phrase lock / loop window):
+    /// a short tap toggles the lock; holding STEREO and tapping
+    /// ARP cycles window steps, GROUP cycles window bars. The
+    /// chord suppresses the tap-toggle on release.
+    stereo_chord_used: bool,
 }
 
 impl GrooveboxController {
@@ -319,7 +330,7 @@ impl GrooveboxController {
             .map(|scale| scale as usize)
             .filter(|scale| *scale < scale_count(&scales))
             .unwrap_or_else(|| culture_default_scale(&scales, culture));
-        let (sequencer, sequencer_failed) = match Sequencer::new(
+        let (mut sequencer, sequencer_failed) = match Sequencer::new(
             PatternSource::Preset(0),
             seed as u32,
             Template::Straight,
@@ -328,6 +339,10 @@ impl GrooveboxController {
             Ok(sequencer) => (Some(sequencer), false),
             Err(_) => (None, true),
         };
+        // Resume the persisted loop window / frozen phrase.
+        if let Some(sequencer) = sequencer.as_mut() {
+            sequencer.restore(settings.window, settings.lock);
+        }
 
         Self {
             clock,
@@ -350,7 +365,10 @@ impl GrooveboxController {
             pocket_initialized: false,
             pattern_index: 0,
             pending_pattern: None,
-            template: Template::Straight,
+            template: settings
+                .lock
+                .map(|lock| lock.template)
+                .unwrap_or(Template::Straight),
             template_display_ticks: 0,
             scales,
             culture,
@@ -372,6 +390,7 @@ impl GrooveboxController {
             sequence_position: (0, 15),
             last_clock_step: None,
             fault: clock_failed || sequencer_failed,
+            stereo_chord_used: false,
         }
     }
 
@@ -408,7 +427,12 @@ impl GrooveboxController {
             match self.settings.rsnx_jack_mode {
                 RsnxJackMode::Reset => self.reset_bar_position(),
                 RsnxJackMode::Gesture => {
-                    if let Some(subdivisions) = request_gesture(
+                    // Irama/Layakari are part of the frozen
+                    // phrase while locked; the gesture is inert
+                    // until unlock instead of queuing a jump.
+                    if self.is_locked() {
+                        // inert while locked
+                    } else if let Some(subdivisions) = request_gesture(
                         CULTURES[self.culture].gesture,
                         &mut self.metal_gesture,
                         &mut self.layakari_gesture,
@@ -495,6 +519,13 @@ impl GrooveboxController {
                     // K-8), so a pot move mid-bar never tears the
                     // current bar's pattern.
                     if let Some(pattern) = self.pending_pattern.take() {
+                        // A pattern change is a generative change:
+                        // it unlocks the frozen phrase first.
+                        if sequencer.is_locked() {
+                            sequencer.unlock();
+                            self.settings.lock = None;
+                            self.settings_dirty = true;
+                        }
                         if sequencer
                             .set_pattern(PatternSource::Preset(pattern), self.seed)
                             .is_err()
@@ -567,6 +598,12 @@ impl GrooveboxController {
         output.tuning = tuning_for_scale(&self.scales, self.scale);
         output.culture = self.culture as u8;
         output.scale = self.scale as u8;
+        output.locked = self.is_locked();
+        output.window = self
+            .sequencer
+            .as_ref()
+            .map(|sequencer| sequencer.window())
+            .unwrap_or_default();
         self.fault = false;
         output
     }
@@ -677,14 +714,41 @@ impl GrooveboxController {
         } else {
             self.pending_pattern = None;
         }
-        if inputs.buttons.arp.clicked() {
+        // Phrase lock / loop window (STEREO button, unused by
+        // the groovebox until now): tap toggles the lock;
+        // STEREO held + ARP tap cycles window steps, + GROUP tap
+        // cycles window bars. Chords suppress the tap-toggle.
+        if inputs.buttons.stereo.clicked() {
+            self.stereo_chord_used = false;
+        }
+        let stereo_held = inputs.buttons.stereo.pressed();
+        if stereo_held && inputs.buttons.arp.clicked() {
+            self.stereo_chord_used = true;
+            self.cycle_window(true);
+        } else if stereo_held && inputs.buttons.group.clicked() {
+            self.stereo_chord_used = true;
+            self.cycle_window(false);
+        }
+        if inputs.buttons.stereo.released()
+            && !self.stereo_chord_used
+            && inputs.buttons.stereo.released_after() < SETTINGS_HOLD_TICKS
+        {
+            self.toggle_lock();
+        }
+        if inputs.buttons.arp.clicked() && !stereo_held {
             // Cycle implemented templates only (slots 1-6); reserved
             // slots 7/8 are excluded so every press changes the
             // groove audibly, and the slot is shown on the LED row
-            // for half a second (review K-6).
+            // for half a second (review K-6). A template change is
+            // a generative change: it unlocks a frozen phrase.
             self.template = self.template.next_implemented();
             self.template_display_ticks = 500;
             if let Some(sequencer) = self.sequencer.as_mut() {
+                if sequencer.is_locked() {
+                    sequencer.unlock();
+                    self.settings.lock = None;
+                    self.settings_dirty = true;
+                }
                 sequencer.set_template(self.template);
             }
         }
@@ -694,7 +758,9 @@ impl GrooveboxController {
         // next bar head while the click runs, and immediately when
         // it does not (there is no bar to tear, and the selection
         // must be reachable before the click starts).
-        if inputs.buttons.group.clicked() {
+        if inputs.buttons.group.clicked() && !stereo_held {
+            // Culture switches keep a phrase lock: the frozen
+            // notes replay on the new kit/scale.
             let current = self.pending_culture.unwrap_or(self.culture);
             self.request_culture((current + 1) % CULTURE_COUNT);
         }
@@ -723,6 +789,64 @@ impl GrooveboxController {
                 }
                 _ => {}
             }
+        }
+    }
+
+    fn is_locked(&self) -> bool {
+        self.sequencer
+            .as_ref()
+            .map(|sequencer| sequencer.is_locked())
+            .unwrap_or(false)
+    }
+
+    /// STEREO tap: freeze the current phrase, or release it.
+    /// Capture uses the live Density/Scene/Irama; the lock and
+    /// its release persist immediately (settings dirty).
+    fn toggle_lock(&mut self) {
+        let scene = self.scene;
+        let density = self.density;
+        let irama = self.irama;
+        if let Some(sequencer) = self.sequencer.as_mut() {
+            if sequencer.is_locked() {
+                sequencer.unlock();
+                self.settings.lock = None;
+                // All LEDs off briefly: released.
+                self.switch_display = Some(([false; 8], 500));
+            } else {
+                let lock = sequencer.lock_phrase(density, scene, irama);
+                self.settings.lock = Some(lock);
+                // All LEDs on briefly: frozen.
+                self.switch_display = Some(([true; 8], 500));
+            }
+            self.settings_dirty = true;
+        }
+    }
+
+    /// STEREO+ARP / STEREO+GROUP: cycle the loop window's step
+    /// width / bar count. Commits at the next bar head inside
+    /// the sequencer; persists immediately. The brief LED
+    /// display is a bar graph: lit count = steps/2 for width,
+    /// bars*2 for bar count.
+    fn cycle_window(&mut self, steps: bool) {
+        if let Some(sequencer) = self.sequencer.as_mut() {
+            let window = if steps {
+                sequencer.window().next_steps()
+            } else {
+                sequencer.window().next_bars()
+            };
+            sequencer.set_window(window);
+            self.settings.window = window;
+            self.settings_dirty = true;
+            let lit = if steps {
+                (window.steps / 2) as usize
+            } else {
+                (window.bars * 2) as usize
+            };
+            let mut leds = [false; 8];
+            for led in leds.iter_mut().take(lit.min(8)) {
+                *led = true;
+            }
+            self.switch_display = Some((leds, 500));
         }
     }
 
@@ -839,6 +963,11 @@ impl GrooveboxController {
             self.sequence_position = (0, 15);
             self.last_clock_step = None;
         }
+        // The next bar head is also the loop-window / locked
+        // phrase cycle head.
+        if let Some(sequencer) = self.sequencer.as_mut() {
+            sequencer.reset_anchor();
+        }
     }
 
     fn cycle_selected_setting(&mut self) {
@@ -924,11 +1053,19 @@ impl GrooveboxController {
                 *led = *level > 0;
             }
         } else if let Some(sequencer) = self.sequencer.as_ref() {
-            for (step, led) in leds.iter_mut().enumerate() {
+            for (step, led) in leds[..6].iter_mut().enumerate() {
                 let mask = (1_u16 << (step * 2)) | (1_u16 << (step * 2 + 1));
                 *led = sequencer.pattern().hits.iter().any(|hits| hits & mask != 0);
             }
         }
+        // Top two LEDs are standing indicators: LED 7 = phrase
+        // locked, LED 6 = loop window narrowed.
+        leds[7] = self.is_locked();
+        leds[6] = self
+            .sequencer
+            .as_ref()
+            .map(|sequencer| !sequencer.window().is_full())
+            .unwrap_or(false);
         leds
     }
 }
@@ -2121,5 +2258,97 @@ mod tests {
             subdivision: 0,
             sample: 0,
         }
+    }
+    #[test]
+    fn stereo_tap_toggles_phrase_lock_and_persists_it() {
+        // Button indices: 0 trigger, 1 rsnx, 2 arp, 3 group,
+        // 4 stereo, 5 cv_assignment, 6 scale.
+        let mut controller = GrooveboxController::with_settings(1, GrooveboxSettings::default());
+        let mut inputs = inputs();
+        let tap_stereo = |controller: &mut GrooveboxController,
+                          inputs: &mut Inputs,
+                          sample: u64|
+         -> GrooveboxOutput {
+            let mut buttons = [false; 7];
+            buttons[4] = true;
+            inputs.apply_input_snapshot(snapshot([0.5; 10], buttons));
+            controller.update(inputs, CvAssignment::Tonic, sample);
+            inputs.apply_input_snapshot(snapshot([0.5; 10], [false; 7]));
+            controller.update(inputs, CvAssignment::Tonic, sample + 96)
+        };
+        let output = tap_stereo(&mut controller, &mut inputs, 0);
+        assert!(output.locked);
+        assert!(controller.is_locked());
+        let saved = controller.take_settings_update().expect("lock persisted");
+        assert!(saved.lock.is_some());
+        // LED 7 is the standing lock indicator (after the brief
+        // all-on confirmation display expires).
+        let mut output = output;
+        for tick in 0..600 {
+            inputs.apply_input_snapshot(snapshot([0.5; 10], [false; 7]));
+            output = controller.update(&inputs, CvAssignment::Tonic, 192 + tick * 96);
+        }
+        assert!(output.leds[7]);
+        assert!(!output.leds[6]);
+        // Second tap releases and persists the release.
+        let output = tap_stereo(&mut controller, &mut inputs, 100_000);
+        assert!(!output.locked);
+        let saved = controller.take_settings_update().expect("unlock persisted");
+        assert_eq!(saved.lock, None);
+    }
+
+    #[test]
+    fn stereo_chords_cycle_window_without_toggling_lock() {
+        let mut controller = GrooveboxController::with_settings(1, GrooveboxSettings::default());
+        let mut inputs = inputs();
+        // Hold STEREO, tap ARP: window steps 16 -> 12.
+        let mut buttons = [false; 7];
+        buttons[4] = true;
+        inputs.apply_input_snapshot(snapshot([0.5; 10], buttons));
+        controller.update(&inputs, CvAssignment::Tonic, 0);
+        buttons[2] = true;
+        inputs.apply_input_snapshot(snapshot([0.5; 10], buttons));
+        let output = controller.update(&inputs, CvAssignment::Tonic, 96);
+        assert_eq!(output.window.steps, 12);
+        assert!(!output.locked);
+        // Release both: chord suppresses the lock tap-toggle.
+        inputs.apply_input_snapshot(snapshot([0.5; 10], [false; 7]));
+        let output = controller.update(&inputs, CvAssignment::Tonic, 192);
+        assert!(!output.locked);
+        let saved = controller.take_settings_update().expect("window persisted");
+        assert_eq!(saved.window.steps, 12);
+        // Hold STEREO, tap GROUP: window bars 4 -> 2, and the
+        // culture does not cycle.
+        let culture = controller.culture;
+        let mut buttons = [false; 7];
+        buttons[4] = true;
+        inputs.apply_input_snapshot(snapshot([0.5; 10], buttons));
+        controller.update(&inputs, CvAssignment::Tonic, 288);
+        buttons[3] = true;
+        inputs.apply_input_snapshot(snapshot([0.5; 10], buttons));
+        let output = controller.update(&inputs, CvAssignment::Tonic, 384);
+        assert_eq!(output.window, LoopWindow { steps: 12, bars: 2 });
+        assert_eq!(controller.culture, culture);
+        inputs.apply_input_snapshot(snapshot([0.5; 10], [false; 7]));
+        controller.update(&inputs, CvAssignment::Tonic, 480);
+        assert!(!controller.is_locked());
+    }
+
+    #[test]
+    fn persisted_lock_and_window_are_restored_at_startup() {
+        let mut sequencer_settings = GrooveboxSettings::default();
+        sequencer_settings.window = LoopWindow::new(12, 2).unwrap();
+        let mut controller = GrooveboxController::with_settings(1, sequencer_settings);
+        assert_eq!(
+            controller.sequencer.as_ref().unwrap().window(),
+            LoopWindow { steps: 12, bars: 2 }
+        );
+        // Lock, persist, reboot from the saved record.
+        controller.toggle_lock();
+        let saved = controller.take_settings_update().unwrap();
+        assert!(saved.lock.is_some());
+        let rebooted = GrooveboxController::with_settings(1, saved);
+        assert!(rebooted.is_locked());
+        assert_eq!(rebooted.template, saved.lock.unwrap().template);
     }
 }

@@ -28,7 +28,6 @@ const VOICE_MASK: u8 = (1_u8 << VOICE_COUNT) - 1;
 const MAX_NEGATIVE_OFFSET_MILLI_STEPS: i16 = 140;
 const MAX_POSITIVE_OFFSET_MILLI_STEPS: i16 = 360;
 
-const COLOTOMIC_PERIODS: [u64; 3] = [4, 16, 64];
 const COLOTOMIC_VELOCITIES: [u8; 3] = [112, 176, 240];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -146,22 +145,110 @@ pub struct Pattern {
 /// sparse settings already lean syncopated. The Kotekan pair
 /// shares one union line (its gaps are the point) split
 /// complementarily between the pair, now rotated as a whole.
-#[derive(Clone, Copy)]
-struct RoleSpec {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RoleSpec {
     /// Hit count at Density max; Density morphs k in 0..=k_max.
-    k_max: u8,
+    pub k_max: u8,
     /// Rotation of the priority order, in steps. The first hit
     /// to appear as Density rises lands on this step.
-    rotation: u8,
+    pub rotation: u8,
 }
 
-#[derive(Clone, Copy)]
-struct PatternSpec {
-    foundation: RoleSpec,
-    pair: RoleSpec,
-    key: RoleSpec,
-    shimmer: RoleSpec,
-    velocities: [u8; VOICE_COUNT],
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PatternSpec {
+    pub foundation: RoleSpec,
+    pub pair: RoleSpec,
+    pub key: RoleSpec,
+    pub shimmer: RoleSpec,
+    pub velocities: [u8; VOICE_COUNT],
+}
+
+/// Loop window (phrase lock / loop window batch 2026-12-18):
+/// the performer can narrow the loop to fewer steps per bar
+/// and/or fewer bars per phrase cycle. Step widths cycle
+/// 16 -> 12 -> 8 -> 6 -> 4; bars cycle 4 -> 2 -> 1. Unlocked,
+/// the Euclidean distribution is recomputed for the narrower
+/// width (evenness preserved, density morph nesting kept via
+/// per-width priority orders). Locked, narrowing crops the
+/// exact captured fragment instead (see [`PhraseLock`]).
+/// Polymeter ignores the window: its per-voice loop lengths
+/// already define the cycle.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LoopWindow {
+    pub steps: u8,
+    pub bars: u8,
+}
+
+pub const WINDOW_STEP_WIDTHS: [u8; 5] = [16, 12, 8, 6, 4];
+pub const WINDOW_BAR_COUNTS: [u8; 3] = [4, 2, 1];
+
+impl Default for LoopWindow {
+    fn default() -> Self {
+        Self { steps: 16, bars: 4 }
+    }
+}
+
+impl LoopWindow {
+    pub fn new(steps: u8, bars: u8) -> Option<Self> {
+        if WINDOW_STEP_WIDTHS.contains(&steps) && WINDOW_BAR_COUNTS.contains(&bars) {
+            Some(Self { steps, bars })
+        } else {
+            None
+        }
+    }
+
+    pub fn is_full(self) -> bool {
+        self.steps == STEPS_PER_BAR && self.bars == 4
+    }
+
+    /// Next narrower step width, wrapping 4 -> 16.
+    pub fn next_steps(self) -> Self {
+        let index = WINDOW_STEP_WIDTHS
+            .iter()
+            .position(|width| *width == self.steps)
+            .unwrap_or(0);
+        Self {
+            steps: WINDOW_STEP_WIDTHS[(index + 1) % WINDOW_STEP_WIDTHS.len()],
+            bars: self.bars,
+        }
+    }
+
+    /// Next bar count, cycling 4 -> 2 -> 1 -> 4.
+    pub fn next_bars(self) -> Self {
+        let index = WINDOW_BAR_COUNTS
+            .iter()
+            .position(|bars| *bars == self.bars)
+            .unwrap_or(0);
+        Self {
+            steps: self.steps,
+            bars: WINDOW_BAR_COUNTS[(index + 1) % WINDOW_BAR_COUNTS.len()],
+        }
+    }
+}
+
+/// A frozen phrase (phrase lock batch 2026-12-18). Locking
+/// captures everything that decides *which notes play*: the
+/// Euclidean role spec, Density/Scene/Irama at capture time,
+/// the template, and the loop window. Playback regenerates
+/// the captured cycle deterministically from these parameters
+/// with a phrase-local position, so the cycle repeats exactly
+/// (ornament hash and articulation state are cycle-local while
+/// locked) no matter how Density/Scene move afterwards.
+/// Pocket stays live: notes are frozen, timing feel is still
+/// playable. Culture/scale switches keep the lock (the frozen
+/// notes replay on the new kit/scale); template and pattern
+/// changes unlock first (controller policy). Narrowing the
+/// window while locked crops the exact fragment; widening
+/// past the captured width does not invent notes — the cycle
+/// keeps the captured length until unlock.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PhraseLock {
+    pub density: u8,
+    pub scene_index: u8,
+    pub irama: u8,
+    pub template: Template,
+    pub window: LoopWindow,
+    pub spec: PatternSpec,
 }
 
 const PATTERN_PRESETS: [PatternSpec; 2] = [
@@ -222,16 +309,45 @@ const PATTERN_PRESETS: [PatternSpec; 2] = [
 /// k=14 two gaps of 2 among 1s (exact E(14,16) distribution).
 const EUCLIDEAN_ORDER: [u8; 16] = [0, 7, 12, 4, 10, 2, 14, 8, 5, 6, 11, 1, 13, 9, 3, 15];
 
-/// Mask of the first `hits` priority-order steps, rotated.
-fn nested_mask(hits: u8, rotation: u8) -> u16 {
+/// Hit-priority orders for narrowed loop windows, same design
+/// rule as `EUCLIDEAN_ORDER`: prefixes nest and stay
+/// near-Euclidean for the width, with syncopated sparse shapes
+/// (k=3 at width 12 is steps {0,4,7}, gaps 4/3/5).
+const EUCLIDEAN_ORDER_12: [u8; 12] = [0, 7, 4, 10, 2, 8, 5, 11, 1, 6, 9, 3];
+const EUCLIDEAN_ORDER_8: [u8; 8] = [0, 5, 3, 6, 2, 7, 1, 4];
+const EUCLIDEAN_ORDER_6: [u8; 6] = [0, 4, 2, 5, 1, 3];
+const EUCLIDEAN_ORDER_4: [u8; 4] = [0, 3, 1, 2];
+
+fn euclidean_order(width: u8) -> &'static [u8] {
+    match width {
+        12 => &EUCLIDEAN_ORDER_12,
+        8 => &EUCLIDEAN_ORDER_8,
+        6 => &EUCLIDEAN_ORDER_6,
+        4 => &EUCLIDEAN_ORDER_4,
+        _ => &EUCLIDEAN_ORDER,
+    }
+}
+
+/// Mask of the first `hits` priority-order steps, rotated,
+/// within a loop window of `width` steps.
+fn nested_mask_window(hits: u8, rotation: u8, width: u8) -> u16 {
     let mut mask = 0_u16;
-    for step in EUCLIDEAN_ORDER
-        .iter()
-        .take(hits.min(STEPS_PER_BAR) as usize)
-    {
-        mask |= 1_u16 << ((step + rotation) % STEPS_PER_BAR);
+    for step in euclidean_order(width).iter().take(hits.min(width) as usize) {
+        mask |= 1_u16 << ((step + rotation) % width);
     }
     mask
+}
+
+#[cfg(test)]
+fn nested_mask(hits: u8, rotation: u8) -> u16 {
+    nested_mask_window(hits, rotation, STEPS_PER_BAR)
+}
+
+/// Role hit-count ceiling scaled to a narrower window, so
+/// Density means roughly the same *proportion* of the loop at
+/// any width (pair k_max 14 at width 16 -> 7 at width 8).
+fn scaled_k_max(k_max: u8, width: u8) -> u8 {
+    ((k_max as u16 * width as u16 + 15) / STEPS_PER_BAR as u16) as u8
 }
 
 /// Hit count for a role at morph density `morph` (0..=255):
@@ -476,6 +592,52 @@ pub struct Sequencer {
     repeat_count: [u8; VOICE_COUNT],
     velocity_ema_milli: u32,
     velocity_trend_milli: i32,
+    /// Loop window and its pending (bar-head) replacement.
+    window: LoopWindow,
+    pending_window: Option<LoopWindow>,
+    /// Frozen phrase, if locked (see [`PhraseLock`]).
+    lock: Option<PhraseLock>,
+    /// Absolute step of the current window cycle's head. RESET
+    /// and window changes re-anchor; the phrase position is
+    /// always derived from steps elapsed since the anchor, so
+    /// a narrowed window drifts against the 16-step click bar
+    /// by design (12 steps against 4/4 is a 3-against-4 loop).
+    anchor_step: Option<u64>,
+}
+
+/// Effective per-step context after applying the phrase lock
+/// and loop window: which template/spec/parameters actually
+/// generate notes, and the geometry they generate them in.
+/// `pattern_width` is the width the Euclidean pattern is
+/// built at (the captured width while locked); `cycle_width`
+/// is the width the loop actually cycles at (narrower when a
+/// locked phrase is cropped, never wider than captured).
+#[derive(Clone, Copy)]
+struct Effective {
+    template: Template,
+    spec: PatternSpec,
+    parameters: SequenceParameters,
+    pattern_width: u8,
+    cycle_width: u8,
+    bars: u8,
+    locked: bool,
+}
+
+impl Effective {
+    fn cycle_len(self) -> u64 {
+        self.cycle_width as u64 * self.bars as u64
+    }
+
+    /// Phrase position for `elapsed` steps since the anchor:
+    /// (phrase bar, step within the window, step within cycle).
+    fn position(self, elapsed: u64) -> (u64, u8, u64) {
+        let cycle_step = elapsed % self.cycle_len();
+        (
+            cycle_step / self.cycle_width as u64,
+            (cycle_step % self.cycle_width as u64) as u8,
+            cycle_step,
+        )
+    }
 }
 
 impl Sequencer {
@@ -497,6 +659,10 @@ impl Sequencer {
             repeat_count: [0; VOICE_COUNT],
             velocity_ema_milli: 0,
             velocity_trend_milli: 0,
+            window: LoopWindow::default(),
+            pending_window: None,
+            lock: None,
+            anchor_step: None,
         })
     }
 
@@ -542,6 +708,154 @@ impl Sequencer {
             .map(|personality| personality.role)
     }
 
+    pub fn window(&self) -> LoopWindow {
+        self.pending_window.unwrap_or(self.window)
+    }
+
+    pub fn lock(&self) -> Option<PhraseLock> {
+        self.lock
+    }
+
+    pub fn is_locked(&self) -> bool {
+        self.lock.is_some()
+    }
+
+    /// Request a loop-window change. It commits at the next bar
+    /// head (re-anchoring the cycle there) so a mid-bar gesture
+    /// never tears the current loop; before the first step it
+    /// applies immediately.
+    pub fn set_window(&mut self, window: LoopWindow) {
+        if self.anchor_step.is_none() {
+            self.window = window;
+            self.pending_window = None;
+        } else {
+            self.pending_window = Some(window);
+        }
+    }
+
+    /// Freeze the current phrase: captures the live Density /
+    /// Scene / Irama together with the current spec, template,
+    /// and window. The cycle keeps its current anchor, so the
+    /// phrase the performer just heard is the phrase that
+    /// repeats.
+    pub fn lock_phrase(&mut self, density: u8, scene_index: u8, irama: u8) -> PhraseLock {
+        let lock = PhraseLock {
+            density,
+            scene_index,
+            irama,
+            template: self.template,
+            window: self.window(),
+            spec: self.spec,
+        };
+        self.lock = Some(lock);
+        lock
+    }
+
+    pub fn unlock(&mut self) {
+        self.lock = None;
+    }
+
+    /// Restore persisted window/lock at startup. A restored
+    /// lock also restores its template so unlocking later
+    /// returns to the captured groove, not the power-on one.
+    pub fn restore(&mut self, window: LoopWindow, lock: Option<PhraseLock>) {
+        self.window = window;
+        self.pending_window = None;
+        self.lock = lock;
+        if let Some(lock) = lock {
+            self.template = lock.template;
+            self.spec = lock.spec;
+        }
+        self.anchor_step = None;
+    }
+
+    /// RESET: the next bar head becomes the window/lock cycle
+    /// head, and articulation context restarts with it.
+    pub fn reset_anchor(&mut self) {
+        self.anchor_step = None;
+        self.reset_articulation();
+    }
+
+    fn reset_articulation(&mut self) {
+        self.last_hit_step = [None; VOICE_COUNT];
+        self.repeat_count = [0; VOICE_COUNT];
+        self.velocity_ema_milli = 0;
+        self.velocity_trend_milli = 0;
+    }
+
+    /// Resolve lock + window into the effective context for
+    /// one step. Pocket and step length always stay live.
+    fn effective(&self, parameters: SequenceParameters) -> Effective {
+        let template = self.lock.map(|lock| lock.template).unwrap_or(self.template);
+        // Polymeter's per-voice loop lengths already define its
+        // cycle; the window does not apply there.
+        let window = if template == Template::Polymeter {
+            LoopWindow::default()
+        } else {
+            self.window
+        };
+        match self.lock {
+            Some(lock) => {
+                let pattern_width = if template == Template::Polymeter {
+                    STEPS_PER_BAR
+                } else {
+                    lock.window.steps
+                };
+                Effective {
+                    template,
+                    spec: lock.spec,
+                    parameters: SequenceParameters {
+                        density: lock.density,
+                        scene_index: lock.scene_index.min(self.kit.scene_count.saturating_sub(1)),
+                        pocket: parameters.pocket,
+                        irama: lock.irama,
+                        step_length_samples: parameters.step_length_samples,
+                    },
+                    pattern_width,
+                    cycle_width: window.steps.min(pattern_width),
+                    bars: window.bars.min(lock.window.bars),
+                    locked: true,
+                }
+            }
+            None => Effective {
+                template,
+                spec: self.spec,
+                parameters,
+                pattern_width: window.steps,
+                cycle_width: window.steps,
+                bars: window.bars,
+                locked: false,
+            },
+        }
+    }
+
+    /// Pattern materialized for one phrase position: Euclidean
+    /// build at the pattern width, cropped to the cycle width
+    /// when a locked phrase is narrowed.
+    fn pattern_at(&self, effective: Effective, phrase_bar: u64, step: u8) -> Pattern {
+        let morph = morph_density(
+            phrase_bar,
+            step,
+            effective.parameters,
+            effective.cycle_width,
+        );
+        // No masking when cropping a locked phrase: phrase
+        // rotations move pattern bits into the cropped step
+        // range from outside it, and those hits are part of
+        // the exact fragment. The crop is the step range
+        // itself (`cycle_width`), not the pattern bits.
+        build_pattern_window(&self.kit, &effective.spec, morph, effective.pattern_width)
+    }
+
+    fn morph_at(&self, effective: Effective, phrase_bar: u64, step: u8) -> u8 {
+        morph_density(
+            phrase_bar,
+            step,
+            effective.parameters,
+            effective.cycle_width,
+        )
+    }
+
     pub fn process(
         &mut self,
         clock_event: crate::clock::ClockEvent,
@@ -563,25 +877,52 @@ impl Sequencer {
             .checked_mul(STEPS_PER_BAR as u64)
             .and_then(|bar_start| bar_start.checked_add(clock_event.step as u64))
             .ok_or(SequencerError::TimeOverflow)?;
+        // Window changes commit at the bar head and re-anchor
+        // the cycle there (RESET does the same via
+        // `reset_anchor`): the narrowed loop starts cleanly on
+        // a click bar head, then drifts against the bar by
+        // design.
+        if clock_event.step == 0 && clock_event.subdivision == 0 {
+            if let Some(window) = self.pending_window.take() {
+                self.window = window;
+                self.anchor_step = Some(absolute_step);
+            }
+        }
+        let anchor = match self.anchor_step {
+            Some(anchor) if anchor <= absolute_step => anchor,
+            _ => {
+                let anchor = absolute_step - clock_event.step as u64;
+                self.anchor_step = Some(anchor);
+                anchor
+            }
+        };
+        let elapsed = absolute_step - anchor;
+        let effective = self.effective(parameters);
+        let (phrase_bar, step, cycle_step) = effective.position(elapsed);
+        // Locked cycles repeat exactly: articulation context
+        // restarts at the cycle head instead of carrying the
+        // previous cycle's tail into this one.
+        if effective.locked && cycle_step == 0 && clock_event.subdivision == 0 {
+            self.reset_articulation();
+        }
         let mut candidates = [CandidateEvent::EMPTY; MAX_EVENTS_PER_STEP];
         let mut candidate_count = 0;
-        let scene_mask = self.kit.scene_masks[parameters.scene_index as usize];
+        let scene_mask = self.kit.scene_masks[effective.parameters.scene_index as usize];
         // Density morph (euclidean foundation batch): Density
         // (scaled by Irama) sets each role's Euclidean hit count
-        // for this step. The morph commits continuously — a knob
-        // or CV change takes effect from the next processed step,
-        // hits appearing/disappearing in priority order with no
-        // pattern reset — and the phrase cycle nudges it per bar
-        // (relaxation bar sparser, fill half denser).
-        let morph = morph_density(clock_event.bar, clock_event.step, parameters);
-        let pattern = build_pattern(&self.kit, &self.spec, morph);
+        // for this step — the captured Density while locked, so
+        // knob/CV moves cannot alter the frozen phrase. The
+        // phrase cycle nudges it per bar (relaxation bar
+        // sparser, fill half denser).
+        let morph = self.morph_at(effective, phrase_bar, step);
+        let pattern = self.pattern_at(effective, phrase_bar, step);
         self.pattern = pattern;
-        // 4-bar phrase cycle (groove batch): bars are not identical.
-        // Rotations move the pair gaps and the key/shimmer lines in
-        // the response bars, the last bar breathes then fills. The
-        // cycle is deterministic and restarts with the bar counter
-        // (RESET re-anchors the phrase too).
-        let phrase = Phrase::for_bar(clock_event.bar);
+        // Phrase cycle (groove batch): bars are not identical.
+        // Rotations move the pair gaps and the key/shimmer lines
+        // in the response bars, the last bar breathes then
+        // fills. A narrowed bar window crops the cycle to its
+        // first bars.
+        let phrase = Phrase::for_bar(phrase_bar);
 
         if clock_event.subdivision != 0 {
             // Subdivision events (3/5/7/9 per step, spec 3.1/6.6.3)
@@ -597,20 +938,30 @@ impl Sequencer {
                     self.push_candidate(
                         &mut candidates,
                         &mut candidate_count,
-                        self.candidate(voice, 32, true, false, false, clock_event.step, None),
+                        self.candidate(
+                            effective.template,
+                            voice,
+                            32,
+                            true,
+                            false,
+                            false,
+                            step,
+                            None,
+                        ),
                     )?;
                 }
             }
         } else {
-            let kotekan_pair = if self.template == Template::Kotekan {
+            let kotekan_pair = if effective.template == Template::Kotekan {
                 self.kit.kotekan_pair()
             } else {
                 None
             };
             self.add_pattern_voices(
+                effective,
                 &pattern,
-                clock_event.step,
-                absolute_step,
+                step,
+                elapsed,
                 phrase,
                 kotekan_pair,
                 scene_mask,
@@ -619,31 +970,36 @@ impl Sequencer {
             )?;
 
             // Phrase fill pickup: in the last bar of the cycle the
-            // foundation anticipates the next cycle on step 14,
-            // unless it already plays there. It is a non-structural
-            // extra: Scene gating below still applies, and it only
-            // speaks once the morph density is musically awake.
+            // foundation anticipates the next cycle two steps
+            // before the window head (step 14 at full width),
+            // unless it already plays there. It is a
+            // non-structural extra: Scene gating below still
+            // applies, and it only speaks once the morph density
+            // is musically awake.
             if phrase.foundation_pickup
-                && clock_event.step == 14
+                && effective.pattern_width >= 8
+                && step == effective.pattern_width - 2
+                && step < effective.cycle_width
                 && morph >= 96
-                && self.template != Template::Polymeter
+                && effective.template != Template::Polymeter
             {
                 if let Some(voice) = self.voice_with_role(Role::Foundation) {
                     if !candidates[..candidate_count]
                         .iter()
                         .any(|candidate| candidate.voice as usize == voice)
                     {
-                        let velocity = self.pattern_velocity(&pattern, voice, 1 << 14, 14);
+                        let velocity = self.pattern_velocity(&pattern, voice, 1 << step, step);
                         self.push_candidate(
                             &mut candidates,
                             &mut candidate_count,
                             self.candidate(
+                                effective.template,
                                 voice,
                                 velocity,
                                 false,
                                 false,
                                 false,
-                                clock_event.step,
+                                step,
                                 kotekan_pair,
                             ),
                         )?;
@@ -654,11 +1010,11 @@ impl Sequencer {
             // Template/Irama ornament ghosts. The voice is chosen by
             // role (Shimmer, else Key), not a hardcoded index, so a
             // future kit cannot silently break this (review K-9).
-            let ornament = match self.template {
+            let ornament = match effective.template {
                 // Wobble: a soft ghost on the off-beat.
-                Template::RominimalWobble if clock_event.step % 4 == 2 => Some(40),
+                Template::RominimalWobble if step % 4 == 2 => Some(40),
                 // Broken (spec 6.3): extra ghosts on odd steps.
-                Template::Broken if clock_event.step % 2 == 1 => Some(40),
+                Template::Broken if step % 2 == 1 => Some(40),
                 _ => None,
             };
             // Irama double-time (spec 6.6.2): decoration density
@@ -667,7 +1023,7 @@ impl Sequencer {
             // double state also adds an ornament ghost on steps where
             // the ornament voice is silent; it is density/scene gated
             // below like any ghost.
-            let ornament = ornament.or(if parameters.irama > 128 {
+            let ornament = ornament.or(if effective.parameters.irama > 128 {
                 Some(36)
             } else {
                 None
@@ -684,14 +1040,24 @@ impl Sequencer {
                     self.push_candidate(
                         &mut candidates,
                         &mut candidate_count,
-                        self.candidate(voice, velocity, true, false, false, clock_event.step, None),
+                        self.candidate(
+                            effective.template,
+                            voice,
+                            velocity,
+                            true,
+                            false,
+                            false,
+                            step,
+                            None,
+                        ),
                     )?;
                 }
             }
 
-            if self.template == Template::ColotomicCycle {
+            if effective.template == Template::ColotomicCycle {
                 self.add_colotomic_boundaries(
-                    absolute_step,
+                    effective,
+                    cycle_step,
                     &mut candidates,
                     &mut candidate_count,
                 )?;
@@ -702,7 +1068,7 @@ impl Sequencer {
         // brightens toward the response/fill peak; post-apex bars
         // lay back, soften, and ring longer. Straight stays on
         // grid, so its offset component is suppressed there.
-        let dynamics = phrase_dynamics(clock_event.bar, clock_event.step, phrase);
+        let dynamics = phrase_dynamics(phrase_bar, step, phrase, effective.cycle_width);
         for candidate in candidates.iter().take(candidate_count) {
             // No threshold thinning any more: the Density morph
             // already decided which Euclidean hits exist this
@@ -712,15 +1078,16 @@ impl Sequencer {
             }
             // Phrase velocity contour: the last bar crescendos into
             // the fill; fill ghosts speak up. Deterministic, so the
-            // ear learns the 4-bar shape.
+            // ear learns the phrase shape.
             let mut velocity = candidate.velocity as u32;
             if !candidate.boundary {
                 velocity = velocity * phrase.velocity_milli / 1000;
             }
-            if phrase.fill && clock_event.step >= 8 {
-                velocity = velocity * (100 + (clock_event.step - 8) as u32 * 2) / 100;
+            let fill_start = effective.cycle_width / 2;
+            if phrase.fill && step >= fill_start {
+                velocity = velocity * (100 + (step - fill_start) as u32 * 2) / 100;
             }
-            if candidate.ghost && phrase.fill && clock_event.step >= 12 {
+            if candidate.ghost && phrase.fill && step >= effective.cycle_width * 3 / 4 {
                 velocity = velocity * 115 / 100;
             }
             let velocity = velocity.min(u8::MAX as u32) as u8;
@@ -730,7 +1097,7 @@ impl Sequencer {
             } else {
                 self.articulation_for(
                     candidate.voice as usize,
-                    absolute_step,
+                    elapsed,
                     velocity,
                     candidate.ghost,
                     dynamics,
@@ -739,7 +1106,7 @@ impl Sequencer {
             };
             let phrase_offset = if candidate.boundary
                 || matches!(
-                    self.template,
+                    effective.template,
                     Template::Straight | Template::Reserved7 | Template::Reserved8
                 ) {
                 0
@@ -771,9 +1138,10 @@ impl Sequencer {
         // never be scheduled in the past at any tempo/Pocket.
         if clock_event.subdivision == 0 {
             self.add_ornaments(
-                clock_event,
+                effective,
+                elapsed,
+                cycle_step,
                 absolute_step,
-                parameters,
                 scene_mask,
                 &mut output,
             )?;
@@ -847,45 +1215,49 @@ impl Sequencer {
     /// emitted in this step with positive offsets. Occurrence is
     /// a deterministic hash gated by Density, Scene, and phrase
     /// position (fills ornament most).
+    #[allow(clippy::too_many_arguments)]
     fn add_ornaments(
         &mut self,
-        clock_event: crate::clock::ClockEvent,
+        effective: Effective,
+        elapsed: u64,
+        cycle_step: u64,
         absolute_step: u64,
-        parameters: SequenceParameters,
         scene_mask: u8,
         output: &mut SequenceEvents,
     ) -> Result<(), SequencerError> {
+        let parameters = effective.parameters;
         if parameters.density < 64 {
             return Ok(());
         }
-        let next_step = (clock_event.step + 1) % STEPS_PER_BAR;
-        let next_bar = clock_event.bar + u64::from(clock_event.step == STEPS_PER_BAR - 1);
+        // Peek the next position inside the window cycle; at the
+        // cycle end the ornaments anticipate the cycle head.
+        let next_cycle_step = (cycle_step + 1) % effective.cycle_len();
+        let next_bar = next_cycle_step / effective.cycle_width as u64;
+        let next_step = (next_cycle_step % effective.cycle_width as u64) as u8;
         let next_phrase = Phrase::for_bar(next_bar);
-        let kotekan_pair = if self.template == Template::Kotekan {
+        let kotekan_pair = if effective.template == Template::Kotekan {
             self.kit.kotekan_pair()
         } else {
             None
         };
         let mut next_candidates = [CandidateEvent::EMPTY; MAX_EVENTS_PER_STEP];
         let mut next_count = 0;
-        let next_pattern = build_pattern(
-            &self.kit,
-            &self.spec,
-            morph_density(next_bar, next_step, parameters),
-        );
+        let next_pattern = self.pattern_at(effective, next_bar, next_step);
         self.add_pattern_voices(
+            effective,
             &next_pattern,
             next_step,
-            absolute_step + 1,
+            elapsed + 1,
             next_phrase,
             kotekan_pair,
             scene_mask,
             &mut next_candidates,
             &mut next_count,
         )?;
-        if self.template == Template::ColotomicCycle {
+        if effective.template == Template::ColotomicCycle {
             self.add_colotomic_boundaries(
-                absolute_step + 1,
+                effective,
+                next_cycle_step,
                 &mut next_candidates,
                 &mut next_count,
             )?;
@@ -901,6 +1273,14 @@ impl Sequencer {
         if parameters.scene_index > 0 {
             probability = probability * 7 / 10;
         }
+        // While locked the ornament hash is cycle-local, so the
+        // same ornaments recur every cycle; unlocked it keeps
+        // varying with absolute position as before.
+        let (hash_step, hash_bar) = if effective.locked {
+            (cycle_step, next_bar)
+        } else {
+            (absolute_step, (absolute_step + 1) / STEPS_PER_BAR as u64)
+        };
 
         let mut ornaments_emitted = 0;
         // Highest-priority accents first, at most two voices.
@@ -916,9 +1296,9 @@ impl Sequencer {
                 if !candidate.boundary && scene_mask & (1_u8 << candidate.voice) == 0 {
                     continue;
                 }
-                let hash = (absolute_step.wrapping_mul(2_654_435_761)
+                let hash = (hash_step.wrapping_mul(2_654_435_761)
                     ^ (candidate.voice as u64).wrapping_mul(40_503)
-                    ^ next_bar.wrapping_mul(97))
+                    ^ hash_bar.wrapping_mul(97))
                     % 1000;
                 if hash >= probability as u64 {
                     continue;
@@ -938,7 +1318,8 @@ impl Sequencer {
                 while count > 1 && spacing * count as i32 > step_length * 85 / 100 {
                     count -= 1;
                 }
-                let dynamics = phrase_dynamics(next_bar, next_step, next_phrase);
+                let dynamics =
+                    phrase_dynamics(next_bar, next_step, next_phrase, effective.cycle_width);
                 let main_offset_milli =
                     (candidate.offset_milli_steps + dynamics.offset_milli_steps).clamp(
                         -MAX_NEGATIVE_OFFSET_MILLI_STEPS,
@@ -958,7 +1339,7 @@ impl Sequencer {
                     let velocity = (candidate.velocity as u32 * ratio / 1000).clamp(1, 255) as u8;
                     let (mut articulation, _) = self.articulation_for(
                         candidate.voice as usize,
-                        absolute_step + 1,
+                        elapsed + 1,
                         velocity,
                         true,
                         PhraseDynamics::NEUTRAL,
@@ -1002,20 +1383,31 @@ impl Sequencer {
     #[allow(clippy::too_many_arguments)]
     fn add_pattern_voices(
         &self,
+        effective: Effective,
         pattern: &Pattern,
         step: u8,
-        absolute_step: u64,
+        elapsed: u64,
         phrase: Phrase,
         kotekan_pair: Option<(usize, usize)>,
         scene_mask: u8,
         candidates: &mut [CandidateEvent; MAX_EVENTS_PER_STEP],
         candidate_count: &mut usize,
     ) -> Result<(), SequencerError> {
+        let width = effective.pattern_width;
+        // Velocity contour follows the musical position. A
+        // cropped locked fragment keeps its captured positions;
+        // a recomputed narrow window stretches the 16-step
+        // contour over the window.
+        let contour_step = if effective.locked {
+            step
+        } else {
+            (step as u16 * STEPS_PER_BAR as u16 / effective.cycle_width as u16) as u8
+        };
         if let Some((upper, lower)) = kotekan_pair {
             // Phrase rotation moves the union line's gaps in the
             // response bar; assignment parity follows the pattern
             // step, so the alternation stays glued to the line.
-            let pattern_step = (step + STEPS_PER_BAR - phrase.pair_rotation) % STEPS_PER_BAR;
+            let pattern_step = (step + width - phrase.pair_rotation % width) % width;
             let pattern_bit = 1_u16 << pattern_step;
             let pair_hits =
                 pattern.hits[upper] & pattern_bit != 0 || pattern.hits[lower] & pattern_bit != 0;
@@ -1042,8 +1434,10 @@ impl Sequencer {
                 let upper_hit = pattern.hits[upper] & pattern_bit != 0;
                 let lower_hit = pattern.hits[lower] & pattern_bit != 0;
                 let velocity = [
-                    upper_hit.then(|| self.pattern_velocity(pattern, upper, pattern_bit, step)),
-                    lower_hit.then(|| self.pattern_velocity(pattern, lower, pattern_bit, step)),
+                    upper_hit
+                        .then(|| self.pattern_velocity(pattern, upper, pattern_bit, contour_step)),
+                    lower_hit
+                        .then(|| self.pattern_velocity(pattern, lower, pattern_bit, contour_step)),
                 ]
                 .into_iter()
                 .flatten()
@@ -1056,7 +1450,16 @@ impl Sequencer {
                 self.push_candidate(
                     candidates,
                     candidate_count,
-                    self.candidate(voice, velocity, ghost, accent, false, step, kotekan_pair),
+                    self.candidate(
+                        effective.template,
+                        voice,
+                        velocity,
+                        ghost,
+                        accent,
+                        false,
+                        step,
+                        kotekan_pair,
+                    ),
                 )?;
             }
         }
@@ -1073,10 +1476,11 @@ impl Sequencer {
             // and realign only at the LCM. Structural voices keep
             // the 16-step bar. Phrase rotations do not apply here:
             // the drifting phase already phrases, and rotating
-            // would fight the loop lengths.
-            let voice_bit = if self.template == Template::Polymeter {
+            // would fight the loop lengths. The loop window does
+            // not apply either (see `effective`).
+            let voice_bit = if effective.template == Template::Polymeter {
                 let loop_length = polymeter_loop_length(self.kit.definition.voices[voice].role);
-                let voice_step = (absolute_step % loop_length) as u8;
+                let voice_step = (elapsed % loop_length) as u8;
                 1_u16 << voice_step
             } else {
                 let rotation = match self.kit.definition.voices[voice].role {
@@ -1085,7 +1489,7 @@ impl Sequencer {
                     Role::KotekanUpper | Role::KotekanLower => phrase.pair_rotation,
                     _ => 0,
                 };
-                let pattern_step = (step + STEPS_PER_BAR - rotation) % STEPS_PER_BAR;
+                let pattern_step = (step + width - rotation % width) % width;
                 1_u16 << pattern_step
             };
             if pattern.hits[voice] & voice_bit == 0 {
@@ -1093,14 +1497,20 @@ impl Sequencer {
             }
             let ghost = pattern.ghosts[voice] & voice_bit != 0;
             let accent = pattern.accents[voice] & voice_bit != 0;
-            // Velocity contour follows the musical position in the
-            // bar (actual step), not the rotated pattern position:
-            // a hit that lands on the downbeat sounds like one.
-            let velocity = self.pattern_velocity(pattern, voice, voice_bit, step);
+            let velocity = self.pattern_velocity(pattern, voice, voice_bit, contour_step);
             self.push_candidate(
                 candidates,
                 candidate_count,
-                self.candidate(voice, velocity, ghost, accent, false, step, kotekan_pair),
+                self.candidate(
+                    effective.template,
+                    voice,
+                    velocity,
+                    ghost,
+                    accent,
+                    false,
+                    step,
+                    kotekan_pair,
+                ),
             )?;
         }
         Ok(())
@@ -1128,6 +1538,7 @@ impl Sequencer {
     #[allow(clippy::too_many_arguments)]
     fn candidate(
         &self,
+        template: Template,
         voice: usize,
         velocity: u8,
         ghost: bool,
@@ -1146,7 +1557,7 @@ impl Sequencer {
         // Straight stays exactly on grid at any Pocket.
         let swing = swing_milli_steps(step);
         let character = character_milli_steps(role);
-        let offset_milli_steps = match self.template {
+        let offset_milli_steps = match template {
             Template::Straight | Template::Reserved7 | Template::Reserved8 => 0,
             Template::RominimalWobble => {
                 swing * 7 / 10 + character + wobble_milli_steps(step, voice)
@@ -1189,12 +1600,20 @@ impl Sequencer {
 
     fn add_colotomic_boundaries(
         &self,
-        absolute_step: u64,
+        effective: Effective,
+        cycle_step: u64,
         candidates: &mut [CandidateEvent; MAX_EVENTS_PER_STEP],
         candidate_count: &mut usize,
     ) -> Result<(), SequencerError> {
-        for level in 0..COLOTOMIC_PERIODS.len() {
-            if absolute_step % COLOTOMIC_PERIODS[level] != 0 {
+        // Boundary periods scale with the window: beat, window
+        // bar, and the full 4-bar cycle (4/16/64 at full width).
+        let periods = [
+            4_u64,
+            effective.cycle_width as u64,
+            effective.cycle_width as u64 * 4,
+        ];
+        for level in 0..periods.len() {
+            if cycle_step % periods[level] != 0 {
                 continue;
             }
             if let Some(voice) = self.kit.colotomic_voices[level] {
@@ -1202,6 +1621,7 @@ impl Sequencer {
                     candidates,
                     candidate_count,
                     self.candidate(
+                        effective.template,
                         voice as usize,
                         COLOTOMIC_VELOCITIES[level],
                         false,
@@ -1275,7 +1695,7 @@ impl PhraseDynamics {
     };
 }
 
-fn phrase_dynamics(bar: u64, step: u8, phrase: Phrase) -> PhraseDynamics {
+fn phrase_dynamics(bar: u64, step: u8, phrase: Phrase, width: u8) -> PhraseDynamics {
     let mut dynamics = PhraseDynamics {
         offset_milli_steps: phrase.offset_milli_steps,
         brightness_milli: phrase.brightness_milli,
@@ -1285,13 +1705,13 @@ fn phrase_dynamics(bar: u64, step: u8, phrase: Phrase) -> PhraseDynamics {
     match bar % 4 {
         // Apex approach: the second half of the response bar
         // pushes harder and brightens toward the fill.
-        2 if step >= 8 => {
+        2 if step >= width / 2 => {
             dynamics.offset_milli_steps -= 15;
             dynamics.brightness_milli = 1080;
         }
         // Fill: post-apex relaxation gives way to the fill's
         // forward lean in the second half.
-        3 if step >= 8 => {
+        3 if step >= width / 2 => {
             dynamics.offset_milli_steps = -25;
             dynamics.brightness_milli = 1040;
             dynamics.decay_milli = 950;
@@ -1438,11 +1858,11 @@ fn broken_milli_steps(step: u8, voice: usize) -> i16 {
 /// back then surges denser in its second half. This replaces
 /// the old per-hit threshold shifts: phrase breathing now
 /// adds/removes whole Euclidean hits in priority order.
-fn morph_density(bar: u64, step: u8, parameters: SequenceParameters) -> u8 {
+fn morph_density(bar: u64, step: u8, parameters: SequenceParameters, width: u8) -> u8 {
     let base = effective_density(parameters.density, parameters.irama).min(255) as i16;
     let phrase_offset = match bar % 4 {
         1 => -12,
-        3 if step >= 8 => 32,
+        3 if step >= width / 2 => 32,
         3 => -24,
         _ => 0,
     };
@@ -1455,58 +1875,78 @@ fn morph_density(bar: u64, step: u8, parameters: SequenceParameters) -> u8 {
 /// so the sequencer rebuilds it per step and Density changes
 /// commit continuously with no pattern reset.
 fn build_pattern(kit: &SequencerKit, spec: &PatternSpec, morph: u8) -> Pattern {
+    build_pattern_window(kit, spec, morph, STEPS_PER_BAR)
+}
+
+/// Materialize at a loop-window width: role hit counts scale
+/// with the width and placement recomputes from the width's
+/// priority order, so a narrowed unlocked loop stays evenly
+/// distributed instead of merely cropping the 16-step shape.
+fn build_pattern_window(kit: &SequencerKit, spec: &PatternSpec, morph: u8, width: u8) -> Pattern {
+    let width_mask = ((1_u32 << width) - 1) as u16;
+    let boundary_mask = (1_u16 << 0) | (1_u16 << (width / 2));
     let mut pattern = Pattern {
         hits: [0; VOICE_COUNT],
         ghosts: [0; VOICE_COUNT],
         accents: [0; VOICE_COUNT],
         velocities: spec.velocities,
     };
-    let pair_union = nested_mask(hits_for_density(spec.pair.k_max, morph), spec.pair.rotation);
+    let pair_union = nested_mask_window(
+        hits_for_density(scaled_k_max(spec.pair.k_max, width), morph),
+        spec.pair.rotation,
+        width,
+    );
     for (voice, personality) in kit.definition.voices.iter().enumerate() {
         match personality.role {
-            // Structural anchor: E(2,16) at rotation 0, fixed
+            // Structural anchor: E(2,width) at rotation 0, fixed
             // hit count — the cycle boundary the rotated voices
             // lean against. Density never morphs it away.
             Role::Colotomic => {
-                pattern.hits[voice] = 0x0101;
-                pattern.accents[voice] = 0x0101;
+                pattern.hits[voice] = boundary_mask;
+                pattern.accents[voice] = boundary_mask;
             }
             Role::Foundation => {
-                pattern.hits[voice] = nested_mask(
-                    hits_for_density(spec.foundation.k_max, morph),
+                pattern.hits[voice] = nested_mask_window(
+                    hits_for_density(scaled_k_max(spec.foundation.k_max, width), morph),
                     spec.foundation.rotation,
+                    width,
                 );
                 // Accents: the anchor hit (first to appear as
                 // Density rises) plus any hit landing on the
-                // bar/half-bar boundary.
-                pattern.accents[voice] =
-                    pattern.hits[voice] & (0x0101 | (1_u16 << spec.foundation.rotation));
+                // window boundary.
+                pattern.accents[voice] = pattern.hits[voice]
+                    & (boundary_mask | (1_u16 << (spec.foundation.rotation % width)));
             }
             // The union line, split complementarily: upper takes
             // even steps, lower odd steps. In the Kotekan template
             // the routing re-derives this from the union; in other
             // templates each side simply plays its half. Boundary
-            // hits (steps 0/8) accent whichever side owns them.
+            // hits accent whichever side owns them.
             Role::KotekanUpper => {
-                pattern.hits[voice] = pair_union & 0x5555;
+                pattern.hits[voice] = pair_union & 0x5555 & width_mask;
                 pattern.accents[voice] = pair_union & 0x0001;
             }
             Role::KotekanLower => {
-                pattern.hits[voice] = pair_union & 0xAAAA;
-                pattern.accents[voice] = pair_union & 0x0100;
+                pattern.hits[voice] = pair_union & (0xAAAA & width_mask);
+                pattern.accents[voice] = pair_union & (1_u16 << (width / 2));
             }
             Role::Key => {
-                pattern.hits[voice] =
-                    nested_mask(hits_for_density(spec.key.k_max, morph), spec.key.rotation);
+                pattern.hits[voice] = nested_mask_window(
+                    hits_for_density(scaled_k_max(spec.key.k_max, width), morph),
+                    spec.key.rotation,
+                    width,
+                );
                 // Odd-step key hits are ghosts; even-step hits
                 // speak, and the anchor hit accents.
                 pattern.ghosts[voice] = pattern.hits[voice] & 0xAAAA;
-                pattern.accents[voice] = pattern.hits[voice] & (1_u16 << spec.key.rotation);
+                pattern.accents[voice] =
+                    pattern.hits[voice] & (1_u16 << (spec.key.rotation % width));
             }
             Role::Shimmer => {
-                pattern.hits[voice] = nested_mask(
-                    hits_for_density(spec.shimmer.k_max, morph),
+                pattern.hits[voice] = nested_mask_window(
+                    hits_for_density(scaled_k_max(spec.shimmer.k_max, width), morph),
                     spec.shimmer.rotation,
+                    width,
                 );
                 pattern.ghosts[voice] = pattern.hits[voice];
             }
@@ -2398,21 +2838,21 @@ mod tests {
         // Item 4: statement neutral, relaxation laid back and
         // longer, apex approach pushing/bright, fill relax then
         // forward lean.
-        let statement = phrase_dynamics(0, 8, Phrase::for_bar(0));
+        let statement = phrase_dynamics(0, 8, Phrase::for_bar(0), 16);
         assert_eq!(statement.offset_milli_steps, 0);
-        let relax = phrase_dynamics(1, 8, Phrase::for_bar(1));
+        let relax = phrase_dynamics(1, 8, Phrase::for_bar(1), 16);
         assert!(relax.offset_milli_steps > 0 && relax.decay_milli > 1000);
         assert!(relax.brightness_milli < 1000 && relax.attack_milli < 1000);
-        let apex = phrase_dynamics(2, 12, Phrase::for_bar(2));
+        let apex = phrase_dynamics(2, 12, Phrase::for_bar(2), 16);
         assert!(
             apex.offset_milli_steps <= -30,
             "apex offset {}",
             apex.offset_milli_steps
         );
         assert!(apex.brightness_milli > 1000);
-        let post_apex = phrase_dynamics(3, 2, Phrase::for_bar(3));
+        let post_apex = phrase_dynamics(3, 2, Phrase::for_bar(3), 16);
         assert!(post_apex.offset_milli_steps > 0 && post_apex.decay_milli > 1000);
-        let fill = phrase_dynamics(3, 13, Phrase::for_bar(3));
+        let fill = phrase_dynamics(3, 13, Phrase::for_bar(3), 16);
         assert!(fill.offset_milli_steps < 0 && fill.brightness_milli > 1000);
     }
 
@@ -2602,5 +3042,235 @@ mod tests {
         assert!(upper.unwrap() < 0, "upper should push: {upper:?}");
         assert!(lower.unwrap() > 0, "lower should drag: {lower:?}");
         assert!(lower.unwrap() - upper.unwrap() > 300);
+    }
+    fn run_steps(
+        seq: &mut Sequencer,
+        start_bar: u64,
+        steps: u64,
+        parameters: SequenceParameters,
+    ) -> Vec<Vec<(u8, u8, u16, i32)>> {
+        (0..steps)
+            .map(|offset| {
+                let absolute = start_bar * STEPS_PER_BAR as u64 + offset;
+                seq.process(event(absolute / 16, (absolute % 16) as u8), parameters)
+                    .unwrap()
+                    .as_slice()
+                    .iter()
+                    .map(|item| {
+                        (
+                            item.voice,
+                            item.velocity,
+                            item.gate_scale_milli,
+                            item.time_offset_samples,
+                        )
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn phrase_lock_freezes_notes_across_density_scene_irama_sweep() {
+        let mut seq = sequencer(PatternSource::Preset(0), 0x1357, Template::Kotekan);
+        // Generative cycle, then lock at demo density.
+        let generative = run_steps(&mut seq, 0, 64, params(216, 0, 140));
+        seq.lock_phrase(216, 0, 128);
+        assert!(seq.is_locked());
+        // Locked cycle 1 at capture settings repeats the
+        // generative cycle's main notes exactly. (The ornament
+        // anticipating the cycle head becomes cycle-local, so
+        // it may differ from the generative one at the seam;
+        // from here on it repeats with the cycle.)
+        let locked_a = run_steps(&mut seq, 4, 64, params(216, 0, 140));
+        let mains = |steps: &[Vec<(u8, u8, u16, i32)>]| {
+            steps
+                .iter()
+                .map(|step| {
+                    step.iter()
+                        .filter(|item| item.2 == 1000)
+                        .map(|item| (item.0, item.1))
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(mains(&locked_a), mains(&generative));
+        // Density/Scene/Irama swept hard: identical phrase.
+        let mut swept = params(40, 2, 140);
+        swept.irama = 255;
+        let locked_b = run_steps(&mut seq, 8, 64, swept);
+        assert_eq!(locked_b, locked_a);
+        // Pocket stays live: same notes, different offsets.
+        let locked_pocket = run_steps(&mut seq, 12, 64, params(40, 2, 0));
+        for (a, b) in locked_a.iter().zip(locked_pocket.iter()) {
+            assert_eq!(a.len(), b.len());
+            for (x, y) in a.iter().zip(b.iter()) {
+                assert_eq!((x.0, x.1, x.2), (y.0, y.1, y.2));
+                if y.2 == 1000 {
+                    assert_eq!(y.3, 0);
+                }
+            }
+        }
+        // Unlock resumes generation at the live settings.
+        seq.unlock();
+        let sparse = run_steps(&mut seq, 16, 64, params(40, 2, 140));
+        let locked_count: usize = locked_a.iter().map(|step| step.len()).sum();
+        let sparse_count: usize = sparse.iter().map(|step| step.len()).sum();
+        assert!(sparse_count < locked_count);
+    }
+
+    #[test]
+    fn loop_window_narrows_steps_and_bars_and_repeats() {
+        let mut seq = sequencer(PatternSource::Preset(0), 0x1357, Template::Kotekan);
+        seq.set_window(LoopWindow::new(12, 2).unwrap());
+        assert_eq!(seq.window(), LoopWindow { steps: 12, bars: 2 });
+        // 24-step cycle repeats exactly (main hits and
+        // ornaments: hash varies unlocked, so compare main hits).
+        let first = run_steps(&mut seq, 0, 24, params(216, 0, 140));
+        let second = run_steps(&mut seq, 0, 24, params(216, 0, 140));
+        // Second run continues at absolute step 24 (bar 1.5);
+        // run_steps restarts bar numbering, so instead compare
+        // a fresh sequencer's cycle with the continuation.
+        let _ = second;
+        let mut seq2 = sequencer(PatternSource::Preset(0), 0x1357, Template::Kotekan);
+        seq2.set_window(LoopWindow::new(12, 2).unwrap());
+        let cycle_a = run_steps(&mut seq2, 0, 24, params(216, 0, 140));
+        let cycle_b: Vec<_> = (24..48_u64)
+            .map(|absolute| {
+                seq2.process(
+                    event(absolute / 16, (absolute % 16) as u8),
+                    params(216, 0, 140),
+                )
+                .unwrap()
+                .as_slice()
+                .iter()
+                .filter(|item| item.gate_scale_milli == 1000)
+                .map(|item| (item.voice, item.velocity))
+                .collect::<Vec<_>>()
+            })
+            .collect();
+        let cycle_a_main: Vec<_> = cycle_a
+            .iter()
+            .map(|step| {
+                step.iter()
+                    .filter(|item| item.2 == 1000)
+                    .map(|item| (item.0, item.1))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        assert_eq!(cycle_a_main, cycle_b);
+        assert_eq!(first.len(), 24);
+        // Colotomic anchor marks window head and half-window.
+        let pattern = build_pattern_window(&seq.kit, &seq.spec, 216, 12);
+        assert_eq!(pattern.hits[0], (1 << 0) | (1 << 6));
+        // Bars=1: statement bar only, every bar identical mains.
+        let mut seq3 = sequencer(PatternSource::Preset(0), 0x1357, Template::Kotekan);
+        seq3.set_window(LoopWindow::new(16, 1).unwrap());
+        let bar_a = run_steps(&mut seq3, 0, 16, params(216, 0, 140));
+        let bar_b = run_steps(&mut seq3, 1, 16, params(216, 0, 140));
+        let mains = |bar: &Vec<Vec<(u8, u8, u16, i32)>>| {
+            bar.iter()
+                .map(|step| {
+                    step.iter()
+                        .filter(|item| item.2 == 1000)
+                        .map(|item| (item.0, item.1))
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(mains(&bar_a), mains(&bar_b));
+    }
+
+    #[test]
+    fn window_priority_orders_stay_near_euclidean() {
+        for width in WINDOW_STEP_WIDTHS {
+            for hits in 2..width {
+                let mask = nested_mask_window(hits, 0, width);
+                assert_eq!(mask.count_ones(), hits as u32);
+                // Nesting: raising density only adds hits.
+                let bigger = nested_mask_window(hits + 1, 0, width);
+                assert_eq!(bigger & mask, mask, "width={width} hits={hits}");
+                let positions: Vec<u8> = (0..width)
+                    .filter(|step| mask & (1_u16 << step) != 0)
+                    .collect();
+                let gaps: Vec<u8> = positions
+                    .iter()
+                    .enumerate()
+                    .map(|(index, step)| {
+                        let next = positions[(index + 1) % positions.len()];
+                        (next + width - step) % width
+                    })
+                    .map(|gap| if gap == 0 { width } else { gap })
+                    .collect();
+                let max_gap = *gaps.iter().max().unwrap();
+                let bound = (width + hits - 1) / hits + 1;
+                assert!(
+                    max_gap <= bound,
+                    "width={width} hits={hits} max_gap={max_gap} bound={bound}"
+                );
+            }
+        }
+        // Pair complementarity inside a narrowed window.
+        let mut seq = sequencer(PatternSource::Preset(0), 0x1357, Template::Kotekan);
+        seq.set_window(LoopWindow::new(12, 4).unwrap());
+        let pattern = build_pattern_window(&seq.kit, &seq.spec, 255, 12);
+        assert_eq!(pattern.hits[2] & pattern.hits[3], 0);
+        assert_eq!(
+            (pattern.hits[2] | pattern.hits[3]) & !((1_u16 << 12) - 1),
+            0
+        );
+    }
+
+    #[test]
+    fn narrowing_a_locked_phrase_crops_the_exact_fragment() {
+        let mut seq = sequencer(PatternSource::Preset(0), 0x1357, Template::Kotekan);
+        seq.lock_phrase(216, 0, 128);
+        let full = run_steps(&mut seq, 0, 64, params(216, 0, 140));
+        // Narrow to 8 steps / 2 bars; commits at next bar head
+        // (absolute step 64), cycle becomes 16 steps.
+        seq.set_window(LoopWindow::new(8, 2).unwrap());
+        let cropped = run_steps(&mut seq, 4, 16, params(30, 1, 140));
+        let mains = |steps: &[Vec<(u8, u8, u16, i32)>]| {
+            steps
+                .iter()
+                .map(|step| {
+                    step.iter()
+                        .filter(|item| item.2 == 1000)
+                        .map(|item| (item.0, item.1))
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>()
+        };
+        // Cropped cycle = first 8 steps of bars 0 and 1, exact.
+        let mut expected = mains(&full[0..8]);
+        expected.extend(mains(&full[16..24]));
+        assert_eq!(mains(&cropped), expected);
+        // Widening past the captured width invents nothing:
+        // lock captured at 12 steps keeps a 12-step cycle even
+        // if the window widens to 16 while locked.
+        let mut seq2 = sequencer(PatternSource::Preset(0), 0x1357, Template::Kotekan);
+        seq2.set_window(LoopWindow::new(12, 4).unwrap());
+        seq2.lock_phrase(216, 0, 128);
+        let narrow = run_steps(&mut seq2, 0, 48, params(216, 0, 140));
+        seq2.set_window(LoopWindow::new(16, 4).unwrap());
+        let widened = run_steps(&mut seq2, 3, 48, params(216, 0, 140));
+        assert_eq!(mains(&widened), mains(&narrow));
+    }
+
+    #[test]
+    fn window_change_commits_at_bar_head_and_reset_reanchors() {
+        let mut seq = sequencer(PatternSource::Preset(0), 0x1357, Template::Kotekan);
+        let _ = run_steps(&mut seq, 0, 8, params(216, 0, 140));
+        seq.set_window(LoopWindow::new(12, 4).unwrap());
+        // Mid-bar steps still use the old window; the bar head
+        // commits and re-anchors.
+        let _ = run_steps(&mut seq, 0, 8, params(216, 0, 140));
+        assert_eq!(seq.window().steps, 12);
+        let at_head = seq.process(event(1, 0), params(216, 0, 140)).unwrap();
+        assert!(!at_head.as_slice().is_empty());
+        // RESET re-anchors: after reset_anchor the next bar
+        // head is the cycle head (colotomic anchor sounds).
+        seq.reset_anchor();
+        let after_reset = seq.process(event(0, 0), params(216, 0, 140)).unwrap();
+        assert!(after_reset.as_slice().iter().any(|item| item.voice == 0));
     }
 }
