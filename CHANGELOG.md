@@ -6,6 +6,14 @@ backwards compatibility.
 
 ## Unreleased
 
+* Kotekan: Ombak / Rotation / Probability parameters. Ombak (pair
+  detune, spec undecided item 14) is now an independent playable
+  parameter; Rotation turns the Euclidean placement (colotomic
+  anchor fixed, live while phrase-locked); Probability thins hits
+  per cycle via a deterministic hash (anchor always sounds, locked
+  phrases breathe). Base values are edited in settings mode (TONE
+  pot zones), persisted in GBST v4, and played live via the
+  assignable CV (assignment list extended to 11, old indices kept).
 * Kotekan: per-kit physical character (stretch/damping/harmonic
   blend/noise/jitter/tension/glide/body/sympathy/decay, per-kit macro
   ranges, per-voice individuality) and a fixed per-kit lowpass

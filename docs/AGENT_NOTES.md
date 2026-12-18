@@ -341,3 +341,73 @@ filter. Ringing voices keep their struck character (ring-out rule).
   5.9x realtime on host). CPU headroom on hardware is NOT yet
   measured — confirm with idle-measuring before flashing.
   No hardware flashed.
+
+### Params batch: Ombak / Rotation / Probability (2026-12-18)
+
+Owner follow-up after the sound-variation batch: implement the
+three recommended parameters as a separate batch.
+
+- [fact] Panel fit: all ten pots are assigned, so no new knob.
+  Base values live in persisted settings, edited in settings mode
+  (TONE pot now five zones: PPQN / RS/NX / Ombak / Rotation /
+  Probability; RESET short-press cycles; LED leftmost = item,
+  right side = value index or rotation binary). Live play via the
+  assignable CV: assignment list extended append-only
+  (Ombak=8, Rotation=9, Probability=10; persisted indices 0..=7
+  unchanged), same clamp(base + CV/5) convention. Defaults keep
+  the previous sound: Ombak 0.25, Rotation 0, Probability 1.0.
+  Spec undecided item 14 resolved: Ombak is independent, not
+  Material-linked. Pair detune at Ombak 1.0 is +/-20 cents/voice.
+- [fact] Rotation: extra Euclidean placement rotation in steps
+  (0..=15, wraps modulo window width), added to every
+  non-colotomic role's preset rotation in `build_pattern_window`.
+  The colotomic anchor (steps 0 / half-window) never rotates — it
+  is the gravity center. Density morph (hit counts) unchanged;
+  odd rotation swaps which kotekan side carries more hits (parity
+  split follows the rotated union). Live while phrase-locked,
+  like Pocket: the frozen placement turns as a whole; locked
+  crop can gain/lose hits at the crop edge. Polymeter: rotation
+  shifts pattern phase, loop lengths unchanged.
+- [fact] Probability: per-hit sounding probability 0..=255.
+  Density decides which hits exist, Scene which voices are
+  allowed, Probability whether an existing allowed hit speaks
+  this cycle. Boundary and colotomic-anchor hits always speak
+  (skeleton never drops; flam ornaments anticipating an anchor
+  may still appear). Deterministic hash of (seed, absolute step,
+  voice, subdivision): locked phrases vary cycle to cycle yet
+  reproduce from the same start. Dropped hits do not update
+  articulation/trend state; ornaments are suppressed when their
+  main hit will be dropped. No offset changes, so no past
+  scheduling is introduced.
+- [fact] Persistence: GBST v4 (same 64 bytes; Ombak/Rotation/
+  Probability base in reserved bytes 34..37). v3 records decode
+  with parameter defaults (ombak 64, rotation 0, probability
+  255); v2/v1 migration unchanged. Out-of-range rotation clamps
+  to 15.
+- [fact] Demo render `kotekan-params-2026-12-18.wav` (Metal,
+  120 BPM, Kotekan, Pocket 0.55, Density 0.85, Scene full, demo
+  macros; assignable CV drives each parameter): 34.00 s total,
+  lead 0.5 s; 0.5-8.5 s Ombak sweep 0 -> 1 (143 triggers);
+  8.5-16.5 s Rotation 0/4/8/12 steps, one bar each (142);
+  16.5-32.5 s Probability 0.65 on a locked phrase, two 4-bar
+  cycles (100 then 99 triggers vs 143 unthinned — same frozen
+  phrase, different thinning); tail to 34 s. Pre-norm peak
+  0.0897 (-20.9 dBFS), RMS L 0.0069 / R 0.0061 pre-norm,
+  peak-normalized -1 dBFS in file, 484 triggers.
+- [fact] Tests: sequencer rotation anchor/counts/complementarity/
+  wrap + locked-live rotation & probability-0 skeleton +
+  probability determinism/bounds/cycle variation; settings v4
+  round-trip + v3 migration defaults; groovebox base+CV mapping
+  for all three and settings-zone cycling/persistence. One
+  existing test adapted: settings RS/NX selection now tone zone
+  0.2-0.4 (was tone >= 0.5).
+- [fact] Verification: control default 117 passed, groovebox 160
+  passed, dsp 106 passed / 7 ignored + doc 2. Clippy default
+  -D warnings clean (make clippy), groovebox clippy 24 warnings
+  (advisory, unchanged), fmt clean, legacy + groovebox builds pass.
+  Groovebox ELF 118,572 / 122,880, headroom 4,308 (+1,304 vs the
+  sound-variation batch; no opt-level change needed). No hardware
+  flashed. Hardware checks: settings-zone feel and LED reading,
+  CV assignment cycling to the three new targets, Ombak audibility
+  range, Rotation vs click gravity, Probability feel at 0.65,
+  base-value persistence across power cycle.
