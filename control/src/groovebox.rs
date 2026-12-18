@@ -125,11 +125,16 @@ impl Default for ScheduledTrigger {
 /// without resetting resonance (spec 4.3.1) and extend the gate, so the
 /// gate mainly shapes phrase endings and sparse voices.
 fn gate_steps(role: Role) -> f32 {
+    // Doubled in the sound batch (2026-12-18): the previous gates
+    // hand-muted tails at 1-8 steps, which read as dry electronic
+    // percussion in the demo render. Longer gates let the modal
+    // tail and sympathy ring between hits; retriggers still
+    // extend, and phrase endings still mute.
     match role {
-        Role::Colotomic => 8.0,
-        Role::Foundation | Role::Key => 4.0,
-        Role::KotekanUpper | Role::KotekanLower => 2.0,
-        Role::Shimmer => 1.0,
+        Role::Colotomic => 16.0,
+        Role::Foundation | Role::Key => 8.0,
+        Role::KotekanUpper | Role::KotekanLower => 4.0,
+        Role::Shimmer => 2.0,
     }
 }
 
@@ -1593,9 +1598,9 @@ mod tests {
             );
         }
         // Concrete values at 120 BPM (125 ms step).
-        assert!((gate_seconds(Role::Colotomic, STEP_120_BPM) - 1.0).abs() < 0.01);
-        assert!((gate_seconds(Role::KotekanUpper, STEP_120_BPM) - 0.25).abs() < 0.01);
-        assert!((gate_seconds(Role::Shimmer, STEP_120_BPM) - 0.125).abs() < 0.01);
+        assert!((gate_seconds(Role::Colotomic, STEP_120_BPM) - 2.0).abs() < 0.01);
+        assert!((gate_seconds(Role::KotekanUpper, STEP_120_BPM) - 0.5).abs() < 0.01);
+        assert!((gate_seconds(Role::Shimmer, STEP_120_BPM) - 0.25).abs() < 0.01);
     }
 
     #[test]
@@ -1614,14 +1619,14 @@ mod tests {
 
     #[test]
     fn gate_length_respects_bounds_at_extreme_tempos() {
-        // 30 BPM: colotomic reaches the 4 s ceiling, shimmer rings 0.5 s —
+        // 30 BPM: colotomic reaches the 4 s ceiling, shimmer rings 1.0 s —
         // far beyond the old fixed 0.1 s hand mute.
         assert!((gate_seconds(Role::Colotomic, STEP_30_BPM) - 4.0).abs() < 0.01);
-        assert!((gate_seconds(Role::Shimmer, STEP_30_BPM) - 0.5).abs() < 0.01);
+        assert!((gate_seconds(Role::Shimmer, STEP_30_BPM) - 1.0).abs() < 0.01);
         // 300 BPM: even the shortest gate stays above the 30 ms floor, and
         // no role overruns by more than its step count.
-        assert!((gate_seconds(Role::Shimmer, STEP_300_BPM) - 0.05).abs() < 0.01);
-        assert!((gate_seconds(Role::Colotomic, STEP_300_BPM) - 0.4).abs() < 0.01);
+        assert!((gate_seconds(Role::Shimmer, STEP_300_BPM) - 0.1).abs() < 0.01);
+        assert!((gate_seconds(Role::Colotomic, STEP_300_BPM) - 0.8).abs() < 0.01);
         for step in [1, STEP_300_BPM, STEP_30_BPM, u32::MAX / 2] {
             for role in [Role::Colotomic, Role::Shimmer] {
                 let gate = gate_seconds(role, step);

@@ -132,6 +132,14 @@ impl Controller {
         }
     }
 
+    /// Set clock subdivisions per step (3/5/7/9). No panel UI yet
+    /// (Phase 12 is their spec'd home); exposed so hosts/renderers
+    /// can reach the same path the groovebox controller offers.
+    #[cfg(feature = "groovebox")]
+    pub fn set_subdivisions_per_step(&mut self, subdivisions: u32) -> bool {
+        self.groovebox.set_subdivisions_per_step(subdivisions)
+    }
+
     /// `audio_sample` is the audio engine's sample counter; it is the
     /// groovebox's single time source (unused by the legacy path).
     pub fn apply_input_snapshot(

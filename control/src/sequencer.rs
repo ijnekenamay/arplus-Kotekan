@@ -643,6 +643,21 @@ impl Sequencer {
                 Some(_) => wobble_offset(step, voice),
                 None => wobble_offset(step, voice),
             },
+            // Polymeter layers carry the same microtiming design as
+            // the other groove templates (owner feedback 2026-12-18:
+            // Pocket must audibly apply here too — the offsets were
+            // 0, so the Pocket knob did nothing in this template).
+            // The kotekan pair keeps its constant ±24 milli-step
+            // relative skew by role (the pair is not union-routed in
+            // this template, each side loops independently), and
+            // every other layer wobbles ±80. The largest magnitude
+            // is still the wobble bound, so the batch 2 lookahead
+            // (grid delay = 8% of a step) covers every offset.
+            Template::Polymeter => match self.kit.definition.voices[voice].role {
+                Role::KotekanUpper => TEMPLATE_PARAMETERS.kotekan_pair_offset_milli_steps,
+                Role::KotekanLower => -TEMPLATE_PARAMETERS.kotekan_pair_offset_milli_steps,
+                _ => wobble_offset(step, voice),
+            },
             _ => 0,
         };
         CandidateEvent {
@@ -1117,6 +1132,61 @@ mod tests {
         // 120 BPM at 48 kHz: a 16th-note step is 6,000 samples, so the
         // largest Pocket offset is 480 samples (10 ms).
         assert_eq!(max_pocket_offset_samples(6_000), 480);
+    }
+
+    #[test]
+    fn polymeter_pocket_offsets_apply_within_lookahead_bound() {
+        // Owner feedback 2026-12-18: Pocket did nothing in the
+        // Polymeter template because its offsets were 0. The pair
+        // carries the constant ±24 milli-step skew by role, other
+        // layers wobble ±80; Pocket 0 stays grid-exact and no
+        // offset exceeds the batch 2 lookahead bound.
+        let poly = sequencer(PatternSource::Preset(0), 0x1357, Template::Polymeter);
+        let step_length = params(255, 0, 255).step_length_samples;
+        let bound = max_pocket_offset_samples(step_length) as i32;
+        let pair_offset = offset_samples(
+            TEMPLATE_PARAMETERS.kotekan_pair_offset_milli_steps,
+            step_length,
+            255,
+        )
+        .unwrap();
+        let mut saw_upper = false;
+        let mut saw_lower = false;
+        let mut saw_wobble = false;
+        for bar in 0..4 {
+            for step in 0..STEPS_PER_BAR {
+                let output = poly.process(event(bar, step), params(255, 0, 255)).unwrap();
+                for item in output.as_slice() {
+                    assert!(
+                        item.time_offset_samples.abs() <= bound,
+                        "offset {} exceeds lookahead bound {bound}",
+                        item.time_offset_samples
+                    );
+                    match item.voice {
+                        2 => {
+                            saw_upper = true;
+                            assert_eq!(item.time_offset_samples, pair_offset);
+                        }
+                        3 => {
+                            saw_lower = true;
+                            assert_eq!(item.time_offset_samples, -pair_offset);
+                        }
+                        _ => {
+                            if item.time_offset_samples.abs() == bound {
+                                saw_wobble = true;
+                            }
+                        }
+                    }
+                }
+                // Pocket 0 is grid-exact in this template too.
+                let on_grid = poly.process(event(bar, step), params(255, 0, 0)).unwrap();
+                assert!(on_grid
+                    .as_slice()
+                    .iter()
+                    .all(|item| item.time_offset_samples == 0));
+            }
+        }
+        assert!(saw_upper && saw_lower && saw_wobble);
     }
 
     #[test]
