@@ -51,6 +51,26 @@ const EXTERNAL_BUDGET_COEF: f32 = 65.0;
 /// 2/3 of this. Solo hits peak near 0.1, so normal playing is
 /// untouched; only external-drive/sympathy extremes compress.
 const VOICE_SOFT_LIMIT: f32 = 0.7;
+/// Low-register gain trim reference: voices at/above this pitch are
+/// untrimmed; below it the trim falls as sqrt(f / reference), floored
+/// at 0.6. Measured 2026-12-18 (low-band clipping report): solo low
+/// voices peak only around -25 dBFS and the soft limiter is inactive,
+/// but 97% of a 55 Hz hit's energy sits in the fundamental band and
+/// <120 Hz carried 61% of the groove demo's energy. After peak
+/// normalization that near-sine fundamental reads as clipping/boom on
+/// playback systems, masking the partials that carry pitch and attack.
+/// Trimming the low register (and its body contribution, below)
+/// restores balance without touching mid/high voices.
+const LOW_TRIM_REFERENCE_HZ: f32 = 110.0;
+const LOW_TRIM_FLOOR: f32 = 0.6;
+
+fn low_register_trim(frequency: f32) -> f32 {
+    libm::sqrtf((frequency / LOW_TRIM_REFERENCE_HZ).clamp_f32(0.0, 1.0)).max(LOW_TRIM_FLOOR)
+}
+
+fn low_body_scale(frequency: f32) -> f32 {
+    (frequency / LOW_TRIM_REFERENCE_HZ).clamp_f32(0.5, 1.0)
+}
 const LN_1000: f32 = 6.907_755;
 const LN_2: f32 = core::f32::consts::LN_2;
 const TWO_PI: f32 = 2.0 * core::f32::consts::PI;
@@ -360,6 +380,15 @@ pub struct Percussion<const MODES: usize = 6> {
     last_decay: f32,
     body_amount: f32,
     body_amount_target: f32,
+    /// Pitch-dependent body scaling (see `LOW_TRIM_REFERENCE_HZ`):
+    /// stored so the continuous Body macro path applies the same
+    /// scaling as `configure` instead of undoing it.
+    body_pitch_scale: f32,
+    /// Pitch-dependent output trim for the low register, slewed
+    /// per sample toward `low_trim_target` so Tune bends do not
+    /// step the level.
+    low_trim: f32,
+    low_trim_target: f32,
     macro_smooth: f32,
     sympathy_scale: f32,
     external_budget: f32,
@@ -432,6 +461,9 @@ impl<const MODES: usize> Percussion<MODES> {
             last_decay: -1.0,
             body_amount: 0.0,
             body_amount_target: 0.0,
+            body_pitch_scale: 1.0,
+            low_trim: 1.0,
+            low_trim_target: 1.0,
             macro_smooth: 1.0 - libm::expf(-1.0 / (0.005 * sample_rate)),
             sympathy_scale: 0.0,
             external_budget: 0.0,
@@ -743,9 +775,12 @@ impl<const MODES: usize> Percussion<MODES> {
             self.allpass[1].coefficient = -dispersion * 0.55;
         }
 
-        self.body_amount_target = parameters.body;
+        self.body_pitch_scale = low_body_scale(self.target_frequency);
+        self.body_amount_target = parameters.body * self.body_pitch_scale;
+        self.low_trim_target = low_register_trim(self.target_frequency);
         if self.rested {
-            self.body_amount = parameters.body;
+            self.body_amount = self.body_amount_target;
+            self.low_trim = self.low_trim_target;
         }
         self.update_decay_compensation(decay_seconds);
     }
@@ -810,6 +845,7 @@ impl<const MODES: usize> Percussion<MODES> {
 
         self.feedback += (self.feedback_target - self.feedback) * self.macro_smooth;
         self.body_amount += (self.body_amount_target - self.body_amount) * self.macro_smooth;
+        self.low_trim += (self.low_trim_target - self.low_trim) * self.macro_smooth;
         self.external_budget_state *= self.external_budget_leak;
 
         let excitation = self.excitation[self.excitation_index];
@@ -907,7 +943,7 @@ impl<const MODES: usize> Percussion<MODES> {
             return 0.0;
         }
         let gain = libm::sinf(core::f32::consts::FRAC_PI_2 * self.gain_phase);
-        soft_limit(output) * gain * gain
+        soft_limit(output) * gain * gain * self.low_trim
     }
 
     /// Zero every resonator state and snap coefficients to their
@@ -929,6 +965,7 @@ impl<const MODES: usize> Percussion<MODES> {
         self.external_budget_state = 0.0;
         self.feedback = self.feedback_target;
         self.body_amount = self.body_amount_target;
+        self.low_trim = self.low_trim_target;
         self.gate_remaining = usize::MAX;
         self.idle = true;
         self.idle_config = None;
@@ -1034,7 +1071,7 @@ impl<const MODES: usize> Percussion<MODES> {
     /// a ringing voice, smoothed per sample in `next_sample`.
     pub(crate) fn set_body_amount(&mut self, body: f32) {
         if body.is_finite() {
-            self.body_amount_target = body.clamp_f32(0.0, 1.0);
+            self.body_amount_target = body.clamp_f32(0.0, 1.0) * self.body_pitch_scale;
         }
     }
 
@@ -1149,8 +1186,19 @@ impl<const MODES: usize> Percussion<MODES> {
             };
             let strike_coupling =
                 libm::fabsf(libm::sinf(core::f32::consts::PI * ratio * strike_position));
+            // Fundamental-mode trim in the low register: the 55 Hz
+            // fundamental otherwise dominates the spectrum (~97% of
+            // hit energy in the 40-70 Hz band, measured), so the
+            // partials that define pitch/attack are masked. Scaling
+            // only mode 0 below the reference pitch rebalances
+            // toward the partials without thinning mid/high voices.
+            let fundamental_trim = if index == 0 {
+                0.75 + 0.25 * (self.target_frequency / LOW_TRIM_REFERENCE_HZ).clamp_f32(0.0, 1.0)
+            } else {
+                1.0
+            };
             self.mode_gain_targets[index] =
-                MODE_WEIGHTS[index] * material_presence * strike_coupling;
+                MODE_WEIGHTS[index] * material_presence * strike_coupling * fundamental_trim;
             if self.modes[index].y1 == 0.0 && self.modes[index].y2 == 0.0 {
                 self.mode_gains[index] = self.mode_gain_targets[index];
             }

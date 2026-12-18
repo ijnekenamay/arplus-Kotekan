@@ -1483,6 +1483,48 @@ mod tests {
         }
     }
 
+    #[test]
+    fn low_register_voice_is_trimmed_and_clean_at_demo_settings() {
+        // Low-band clipping report (2026-12-18): no actual clipping
+        // (solo 55 Hz peak was 0.042, soft limiter inactive), but
+        // 97% of the hit energy sat in the 40-70 Hz fundamental band
+        // and <120 Hz carried 61% of the groove demo's energy, which
+        // reads as boom/clipping after normalization. The low
+        // register trim + body scaling must keep the colotomic voice
+        // present but bounded: peak and RMS well under the previous
+        // 0.042 / 0.0057, still clearly audible.
+        let mut memory = memory();
+        let mut engine = KitEngine::<6>::new(95_586.0, &mut memory, &METAL_KIT).unwrap();
+        engine.set_width(0.65).unwrap();
+        engine
+            .set_macros(MacroValues {
+                tune: 0.5,
+                material: 0.55,
+                strike: 0.55,
+                sympathy_body: 0.65,
+                decay: 0.65,
+                ombak: 0.25,
+            })
+            .unwrap();
+        let mut random = TestRandom::new(0x1234);
+        engine
+            .trigger_voice_with_velocity(0, 255, 2.0, &mut random)
+            .unwrap();
+        let mut peak = 0.0f32;
+        let mut energy = 0.0f32;
+        for _ in 0..95_586 {
+            let (left, _) = engine.next_sample();
+            assert!(left.is_finite());
+            peak = peak.max(left.abs());
+            energy += left * left;
+        }
+        let rms = libm::sqrtf(energy / 95_586.0);
+        assert!(peak < 0.032, "low voice peak={peak}");
+        assert!(peak > 0.012, "low voice lost weight, peak={peak}");
+        assert!(rms < 0.0042, "low voice RMS={rms}");
+        assert!(rms > 0.0015, "low voice too thin, RMS={rms}");
+    }
+
     /// Shared kit measurement (Phases 9-12): solo peaks at vel 255
     /// in the kit's home tuning, worst-case retrigger peak and tail,
     /// faintest sympathy activity against the struck voice, and
