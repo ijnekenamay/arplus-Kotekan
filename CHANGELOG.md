@@ -40,6 +40,10 @@ backwards compatibility.
   rotations, breath + fill), bar accent hierarchy, deep
   asymmetric Pocket (+36%/-14% of a step, exponential knob curve,
   correlated per-role microtiming).
+  Euclidean foundation batch: every voice role is a rotated
+  Euclidean distribution (foundation no longer four-on-the-floor)
+  and Density morphs each role's hit count along a nested
+  priority order instead of threshold thinning.
 
 ## 1.0.1
 
