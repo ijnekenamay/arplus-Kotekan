@@ -1,14 +1,19 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-use arplus_dsp::kit::{MacroValues, Role};
+use arplus_dsp::kit::{KitDefinition, MacroValues, Role, Tuning};
 use arplus_dsp::ClampF32;
 
 use crate::clock::{ClockEngine, ClockEvent, PPQN_OPTIONS};
+use crate::culture::{
+    culture_default_scale, scale_count, tuning_for_scale, GestureKind, CULTURES, CULTURE_COUNT,
+    STARTUP_CULTURE,
+};
 use crate::groovebox_settings::{GrooveboxSettings, RsnxJackMode};
 use crate::inputs::Inputs;
 use crate::parameters::CvAssignment;
+use crate::scales::Scales;
 use crate::sequencer::{
     felt_tempo_milli_bpm, max_pocket_offset_samples, PatternSource, SequenceEvent,
-    SequenceParameters, Sequencer, Template, MAX_EVENTS_PER_STEP, METAL_SEQUENCER_KIT,
+    SequenceParameters, Sequencer, Template, MAX_EVENTS_PER_STEP,
 };
 
 const SAMPLE_RATE: u32 = 95_586;
@@ -22,7 +27,6 @@ const SETTINGS_HOLD_TICKS: usize = 1_000;
 /// reaches the audio queue before its sample arrives. It adds no latency.
 const EMISSION_MARGIN_SAMPLES: u64 = (SAMPLE_RATE / 1_000 + 1) as u64 + 64;
 
-const METAL_GROUP: u8 = 0;
 /// Irama states (spec 6.6.2): half-time, unity, double-time. The
 /// Next gesture cycles unity -> double -> half -> unity at bar
 /// heads, so 1x is always reachable again (review K-5: the old
@@ -89,6 +93,12 @@ pub struct ScheduledTrigger {
     pub gate_seconds: f32,
     pub macros: MacroValues,
     pub width: f32,
+    /// Kit/tuning snapshot at emission, like `macros`: a culture
+    /// switch committed at the bar head applies to bar-head hits at
+    /// their audible time, while already-queued hits keep the kit
+    /// they were emitted with (spec 4.4.5 ring-out).
+    pub kit: &'static KitDefinition,
+    pub tuning: Tuning,
 }
 
 impl Default for ScheduledTrigger {
@@ -100,6 +110,8 @@ impl Default for ScheduledTrigger {
             gate_seconds: 0.1,
             macros: MacroValues::default(),
             width: 0.0,
+            kit: &CULTURES[STARTUP_CULTURE].kit.definition,
+            tuning: Tuning::default(),
         }
     }
 }
@@ -150,6 +162,13 @@ pub struct GrooveboxOutput {
     pub pending_switch: bool,
     pub confirming: bool,
     pub settings_mode: bool,
+    /// Current culture's kit and scale tuning, published every tick
+    /// so idle voices adopt a switch even when no trigger is queued.
+    pub kit: &'static KitDefinition,
+    pub tuning: Tuning,
+    /// Committed culture sphere and flat scale index (display/tests).
+    pub culture: u8,
+    pub scale: u8,
 }
 
 impl Default for GrooveboxOutput {
@@ -166,6 +185,10 @@ impl Default for GrooveboxOutput {
             pending_switch: false,
             confirming: false,
             settings_mode: false,
+            kit: &CULTURES[STARTUP_CULTURE].kit.definition,
+            tuning: Tuning::default(),
+            culture: STARTUP_CULTURE as u8,
+            scale: 0,
         }
     }
 }
@@ -203,11 +226,17 @@ pub struct GrooveboxController {
     pending_pattern: Option<u8>,
     template: Template,
     template_display_ticks: u16,
-    pending_group: Option<u8>,
-    group: u8,
+    scales: Scales,
+    culture: usize,
+    pending_culture: Option<usize>,
+    /// Flat scale-cycle index across all groups (spec 4.4.5).
+    scale: usize,
+    pending_scale: Option<usize>,
+    /// LED pattern shown briefly after a culture/scale commit
+    /// (silhouette or binary scale index, spec 4.4.4).
+    switch_display: Option<([bool; 8], u16)>,
     activity: [u8; 6],
     tick: u32,
-    confirm_ticks: u8,
     settings_mode: bool,
     reset_long_press_handled: bool,
     reset_pressed_in_settings: bool,
@@ -233,11 +262,25 @@ impl GrooveboxController {
         if let Some(clock) = clock.as_mut() {
             let _ = clock.set_ppqn(settings.ppqn);
         }
+        // Culture/scale resume from settings (spec 0.1); unset or
+        // out-of-range values fall back to the startup culture
+        // (microtonal/Metal) and its default scale.
+        let scales = Scales::new();
+        let culture = settings
+            .culture
+            .map(|culture| culture as usize)
+            .filter(|culture| *culture < CULTURE_COUNT)
+            .unwrap_or(STARTUP_CULTURE);
+        let scale = settings
+            .scale
+            .map(|scale| scale as usize)
+            .filter(|scale| *scale < scale_count(&scales))
+            .unwrap_or_else(|| culture_default_scale(&scales, culture));
         let (sequencer, sequencer_failed) = match Sequencer::new(
             PatternSource::Preset(0),
             seed as u32,
             Template::Straight,
-            METAL_SEQUENCER_KIT,
+            CULTURES[culture].kit,
         ) {
             Ok(sequencer) => (Some(sequencer), false),
             Err(_) => (None, true),
@@ -266,11 +309,14 @@ impl GrooveboxController {
             pending_pattern: None,
             template: Template::Straight,
             template_display_ticks: 0,
-            pending_group: None,
-            group: 0,
+            scales,
+            culture,
+            pending_culture: None,
+            scale,
+            pending_scale: None,
+            switch_display: None,
             activity: [0; 6],
             tick: 0,
-            confirm_ticks: 0,
             settings_mode: false,
             reset_long_press_handled: false,
             reset_pressed_in_settings: false,
@@ -315,7 +361,9 @@ impl GrooveboxController {
         if inputs.gates.rsnx.triggered() {
             match self.settings.rsnx_jack_mode {
                 RsnxJackMode::Reset => self.reset_bar_position(),
-                RsnxJackMode::Gesture => request_gesture(self.group, &mut self.metal_gesture),
+                RsnxJackMode::Gesture => {
+                    request_gesture(CULTURES[self.culture].gesture, &mut self.metal_gesture)
+                }
             }
         }
         if let Some(clock) = self.clock.as_mut() {
@@ -354,9 +402,34 @@ impl GrooveboxController {
                     }
                 };
                 if event.step == 0 && event.subdivision == 0 {
-                    if let Some(group) = self.pending_group.take() {
-                        self.group = group;
-                        self.confirm_ticks = 20;
+                    // Culture/scale switches commit at the bar head
+                    // (spec 4.4.5), before this step's events are
+                    // generated, so bar-head hits already use the
+                    // new kit/scale. A pending culture wins over a
+                    // pending scale (it resets the scale anyway).
+                    if let Some(culture) = self.pending_culture.take() {
+                        self.pending_scale = None;
+                        // Inlined commit_culture: sequencer is
+                        // borrowed from self in this loop.
+                        self.culture = culture % CULTURE_COUNT;
+                        if sequencer.set_kit(CULTURES[self.culture].kit).is_err() {
+                            self.fault = true;
+                        }
+                        self.scale = culture_default_scale(&self.scales, self.culture);
+                        self.switch_display = Some((CULTURES[self.culture].silhouette, 500));
+                        self.settings.culture = Some(self.culture as u8);
+                        self.settings.scale = Some(self.scale as u8);
+                        self.settings_dirty = true;
+                    } else if let Some(scale) = self.pending_scale.take() {
+                        self.scale = scale % scale_count(&self.scales);
+                        let mut leds = [false; 8];
+                        for (index, led) in leds.iter_mut().enumerate() {
+                            *led = self.scale & (0x80 >> index) != 0;
+                        }
+                        self.switch_display = Some((leds, 500));
+                        self.settings.culture = Some(self.culture as u8);
+                        self.settings.scale = Some(self.scale as u8);
+                        self.settings_dirty = true;
                     }
                     // Pattern changes commit at the bar head (review
                     // K-8), so a pot move mid-bar never tears the
@@ -372,14 +445,21 @@ impl GrooveboxController {
                         }
                     }
                 }
-                apply_bar_head_gesture(event, self.group, &mut self.irama, &mut self.metal_gesture);
+                apply_bar_head_gesture(
+                    event,
+                    CULTURES[self.culture].gesture,
+                    &mut self.irama,
+                    &mut self.metal_gesture,
+                );
                 if event.subdivision == 0 {
                     self.last_clock_step = Some(event.step);
                     self.sequence_position = (event.bar, event.step);
                 }
                 let parameters = SequenceParameters {
                     density: self.density,
-                    scene_index: self.scene,
+                    // Scene pot range is fixed at 4; a future kit may
+                    // define fewer scenes.
+                    scene_index: self.scene.min(sequencer.scene_count().saturating_sub(1)),
                     pocket: (self.pocket * u8::MAX as f32) as u8,
                     irama: self.irama,
                     step_length_samples,
@@ -391,6 +471,8 @@ impl GrooveboxController {
                     parameters,
                     self.macros,
                     self.width,
+                    &CULTURES[self.culture].kit.definition,
+                    tuning_for_scale(&self.scales, self.scale),
                     grid_delay,
                     &mut self.quant_queue,
                     &mut self.quant_queue_len,
@@ -418,9 +500,13 @@ impl GrooveboxController {
 
         output.leds = self.led_state();
         output.fault = self.fault;
-        output.pending_switch = self.pending_group.is_some();
-        output.confirming = self.confirm_ticks > 0;
+        output.pending_switch = self.pending_culture.is_some() || self.pending_scale.is_some();
+        output.confirming = self.switch_display.is_some();
         output.settings_mode = self.settings_mode;
+        output.kit = &CULTURES[self.culture].kit.definition;
+        output.tuning = tuning_for_scale(&self.scales, self.scale);
+        output.culture = self.culture as u8;
+        output.scale = self.scale as u8;
         self.fault = false;
         output
     }
@@ -478,10 +564,11 @@ impl GrooveboxController {
             CvAssignment::Arp | CvAssignment::Pluck => {
                 decay = sum_cv(decay, inputs.cvs.assignable.value())
             }
-            CvAssignment::Group => {
-                pocket_target = sum_cv(pocket_target, inputs.cvs.assignable.value())
-            }
-            CvAssignment::Scale => width = sum_cv(width, inputs.cvs.assignable.value()),
+            // GROUP/SCALE CV scans the culture/scale selection
+            // (spec 4.4.5), handled below where the pending-switch
+            // state lives; the assignable CV does not also move a
+            // macro.
+            CvAssignment::Group | CvAssignment::Scale => {}
             CvAssignment::Strings => scene = sum_cv(scene, inputs.cvs.assignable.value()),
             CvAssignment::Width => width = sum_cv(width, inputs.cvs.assignable.value()),
         }
@@ -543,10 +630,101 @@ impl GrooveboxController {
                 sequencer.set_template(self.template);
             }
         }
+        // GROUP cycles the five culture spheres (kit + scale group
+        // linked, spec 4.4.5); SCALE cycles every scale across all
+        // groups without changing the kit. Switches commit at the
+        // next bar head while the click runs, and immediately when
+        // it does not (there is no bar to tear, and the selection
+        // must be reachable before the click starts).
         if inputs.buttons.group.clicked() {
-            let current = self.pending_group.unwrap_or(self.group);
-            self.pending_group = Some(current.wrapping_add(1) % 6);
+            let current = self.pending_culture.unwrap_or(self.culture);
+            self.request_culture((current + 1) % CULTURE_COUNT);
         }
+        if inputs.buttons.scale.clicked() {
+            let current = self.pending_scale.unwrap_or(self.scale);
+            self.request_scale((current + 1) % scale_count(&self.scales));
+        }
+        if let Some(volts) = inputs.cvs.assignable.value() {
+            let normalized = ((volts + 5.0) / 10.0).clamp_f32(0.0, 1.0);
+            match cv_assignment {
+                CvAssignment::Group => {
+                    let current = self.pending_culture.unwrap_or(self.culture) as u8;
+                    let selected =
+                        quantized_with_hysteresis(normalized, current, CULTURE_COUNT as u8);
+                    if selected as usize != self.culture {
+                        self.request_culture(selected as usize);
+                    }
+                }
+                CvAssignment::Scale => {
+                    let count = scale_count(&self.scales);
+                    let current = self.pending_scale.unwrap_or(self.scale) as u8;
+                    let selected = quantized_with_hysteresis(normalized, current, count as u8);
+                    if selected as usize != self.scale {
+                        self.request_scale(selected as usize);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn clock_running(&self) -> bool {
+        self.clock
+            .as_ref()
+            .map(|clock| clock.is_running())
+            .unwrap_or(false)
+    }
+
+    fn request_culture(&mut self, culture: usize) {
+        if self.clock_running() {
+            self.pending_culture = Some(culture);
+            self.pending_scale = None;
+        } else {
+            let kit = self.commit_culture(culture);
+            if let Some(sequencer) = self.sequencer.as_mut() {
+                if sequencer.set_kit(kit).is_err() {
+                    self.fault = true;
+                }
+            }
+        }
+    }
+
+    fn request_scale(&mut self, scale: usize) {
+        if self.clock_running() {
+            self.pending_scale = Some(scale);
+        } else {
+            self.commit_scale(scale);
+        }
+    }
+
+    /// Apply a culture switch: sequencer kit, scale reset to the
+    /// culture default, gesture follows the culture, selection
+    /// persisted. Ringing voices keep their struck kit/tuning in
+    /// the DSP engine (spec 4.4.5 ring-out).
+    /// Returns the kit for the caller to apply to the sequencer
+    /// (borrow split: the update loop holds the sequencer).
+    fn commit_culture(&mut self, culture: usize) -> crate::sequencer::SequencerKit {
+        self.culture = culture % CULTURE_COUNT;
+        self.scale = culture_default_scale(&self.scales, self.culture);
+        self.switch_display = Some((CULTURES[self.culture].silhouette, 500));
+        self.persist_selection();
+        CULTURES[self.culture].kit
+    }
+
+    fn commit_scale(&mut self, scale: usize) {
+        self.scale = scale % scale_count(&self.scales);
+        let mut leds = [false; 8];
+        for (index, led) in leds.iter_mut().enumerate() {
+            *led = self.scale & (0x80 >> index) != 0;
+        }
+        self.switch_display = Some((leds, 500));
+        self.persist_selection();
+    }
+
+    fn persist_selection(&mut self) {
+        self.settings.culture = Some(self.culture as u8);
+        self.settings.scale = Some(self.scale as u8);
+        self.settings_dirty = true;
     }
 
     /// RESET button (RS/NX): short press resets to the bar head
@@ -652,11 +830,30 @@ impl GrooveboxController {
             leds[(self.template.slot() - 1) as usize] = true;
             return leds;
         }
-        if self.pending_group.is_some() && self.tick % 500 < 250 {
-            return [false; 8];
+        // Committed switch: silhouette (culture) or binary index
+        // (scale) shown steady for half a second (spec 4.4.4).
+        if let Some((leds, ticks)) = self.switch_display {
+            if ticks <= 1 {
+                self.switch_display = None;
+            } else {
+                self.switch_display = Some((leds, ticks - 1));
+            }
+            return leds;
         }
-        if self.confirm_ticks > 0 {
-            self.confirm_ticks -= 1;
+        // Pending switch: the incoming silhouette/index blinks at
+        // about 2 Hz until the bar head commits it (spec 4.4.4).
+        if self.tick % 500 < 250 {
+            if let Some(culture) = self.pending_culture {
+                return CULTURES[culture].silhouette;
+            }
+            if let Some(scale) = self.pending_scale {
+                let mut leds = [false; 8];
+                for (index, led) in leds.iter_mut().enumerate() {
+                    *led = scale & (0x80 >> index) != 0;
+                }
+                return leds;
+            }
+        } else if self.pending_culture.is_some() || self.pending_scale.is_some() {
             return [false; 8];
         }
         let mut leds = [false; 8];
@@ -685,6 +882,8 @@ fn push_trigger(
     event: SequenceEvent,
     macros: MacroValues,
     width: f32,
+    kit: &'static KitDefinition,
+    tuning: Tuning,
     grid_delay: u64,
     gate_seconds: f32,
     quant_width_samples: u64,
@@ -708,6 +907,8 @@ fn push_trigger(
         gate_seconds,
         macros,
         width,
+        kit,
+        tuning,
     };
     output.trigger_count += 1;
     if event.voice == 0 && *quant_queue_len < quant_queue.len() {
@@ -717,8 +918,8 @@ fn push_trigger(
     true
 }
 
-fn request_gesture(group: u8, metal_gesture: &mut MetalGesture) {
-    if group == METAL_GROUP {
+fn request_gesture(kind: GestureKind, metal_gesture: &mut MetalGesture) {
+    if kind == GestureKind::Irama {
         metal_gesture.request();
     } else {
         let mut stub = StubGesture;
@@ -728,14 +929,14 @@ fn request_gesture(group: u8, metal_gesture: &mut MetalGesture) {
 
 fn apply_bar_head_gesture(
     event: ClockEvent,
-    group: u8,
+    kind: GestureKind,
     irama: &mut u8,
     metal_gesture: &mut MetalGesture,
 ) {
     if event.step != 0 || event.subdivision != 0 {
         return;
     }
-    if group == METAL_GROUP {
+    if kind == GestureKind::Irama {
         metal_gesture.on_bar_head(irama);
     } else {
         metal_gesture.cancel_pending();
@@ -752,6 +953,8 @@ fn append_sequence_events(
     parameters: SequenceParameters,
     macros: MacroValues,
     width: f32,
+    kit: &'static KitDefinition,
+    tuning: Tuning,
     grid_delay: u64,
     quant_queue: &mut [(u64, u64); 4],
     quant_queue_len: &mut usize,
@@ -773,6 +976,8 @@ fn append_sequence_events(
             *sequence_event,
             macros,
             width,
+            kit,
+            tuning,
             grid_delay,
             gate,
             quant_width_samples(parameters.step_length_samples),
@@ -846,53 +1051,162 @@ mod tests {
     }
 
     #[test]
-    fn pending_group_applies_at_the_next_bar_head() {
+    fn pending_culture_applies_at_the_next_bar_head() {
+        // Batch 9 (spec 4.4.5): GROUP cycles five culture spheres,
+        // commits at the bar head while the click runs, and resets
+        // the scale to the culture default. Startup is microtonal.
         let mut controller = GrooveboxController::with_settings(1, GrooveboxSettings::default());
+        assert_eq!(controller.culture, STARTUP_CULTURE);
+        let startup_scale = controller.scale;
         let mut inputs = inputs();
-        let mut buttons = [false; 7];
-        buttons[3] = true;
-        inputs.apply_input_snapshot(snapshot([0.5; 10], buttons));
-        controller.update(&inputs, CvAssignment::Tonic, 0);
-        assert_eq!(controller.group, 0);
-        assert_eq!(controller.pending_group, Some(1));
 
-        // First click pulse anchors the bar head; the pending group
-        // applies there.
+        // First click pulse anchors the bar head; second starts the
+        // tempo. PPQN 1 for a simple grid.
+        controller.clock.as_mut().unwrap().set_ppqn(1).unwrap();
         let mut click = snapshot([0.5; 10], [false; 7]);
         click.gates[1] = true;
         inputs.apply_input_snapshot(click);
-        let output = controller.update(&inputs, CvAssignment::Tonic, 6_000);
-
-        assert_eq!(controller.group, 1);
-        assert_eq!(controller.pending_group, None);
-        // The bar-head voice-0 trigger sounds one grid delay after the grid
-        // (955 samples at the default tempo); QUANT aligns with the audible
-        // time, not with the emission tick.
-        assert!(!output.quant_gate);
-        let voice0 = output
-            .triggers
-            .iter()
-            .take(output.trigger_count as usize)
-            .find(|trigger| trigger.voice == 0)
-            .expect("voice 0 hits the bar head");
-        assert_eq!(voice0.sample, 6_000 + TEST_GRID_DELAY);
+        controller.update(&inputs, CvAssignment::Tonic, 0);
         inputs.apply_input_snapshot(snapshot([0.5; 10], [false; 7]));
-        let output = controller.update(&inputs, CvAssignment::Tonic, 6_000 + TEST_GRID_DELAY);
-        assert!(output.quant_gate);
-        // The gate holds for the pulse width (10-25 ms), not one
-        // control tick (review F-5), then falls.
-        let output = controller.update(
-            &inputs,
-            CvAssignment::Tonic,
-            6_000 + TEST_GRID_DELAY + QUANT_MIN_SAMPLES - 1,
+        controller.update(&inputs, CvAssignment::Tonic, 96);
+        let mut click = snapshot([0.5; 10], [false; 7]);
+        click.gates[1] = true;
+        inputs.apply_input_snapshot(click);
+        controller.update(&inputs, CvAssignment::Tonic, TEST_QUARTER);
+        inputs.apply_input_snapshot(snapshot([0.5; 10], [false; 7]));
+        controller.update(&inputs, CvAssignment::Tonic, TEST_QUARTER + 96);
+        assert!(controller.clock.as_ref().unwrap().is_running());
+
+        // GROUP press mid-bar: pending Western (wrap from
+        // microtonal), not yet committed, LED silhouette blinking.
+        let mut buttons = [false; 7];
+        buttons[3] = true;
+        inputs.apply_input_snapshot(snapshot([0.5; 10], buttons));
+        let output = controller.update(&inputs, CvAssignment::Tonic, TEST_QUARTER + 192);
+        assert_eq!(controller.culture, STARTUP_CULTURE);
+        assert_eq!(controller.pending_culture, Some(0));
+        assert!(output.pending_switch);
+        inputs.apply_input_snapshot(snapshot([0.5; 10], [false; 7]));
+        controller.update(&inputs, CvAssignment::Tonic, TEST_QUARTER + 288);
+
+        // Run to the next bar head (4 quarters after sample 0),
+        // feeding pulses exactly on quarter boundaries.
+        let mut sample = TEST_QUARTER + 384;
+        let mut next_pulse = 2 * TEST_QUARTER;
+        let mut bar_head_output = None;
+        while sample <= 4 * TEST_QUARTER {
+            let mut snap = snapshot([0.5; 10], [false; 7]);
+            if sample == next_pulse {
+                snap.gates[1] = true;
+                next_pulse += TEST_QUARTER;
+            }
+            inputs.apply_input_snapshot(snap);
+            let output = controller.update(&inputs, CvAssignment::Tonic, sample);
+            if controller.culture == 0 && bar_head_output.is_none() {
+                bar_head_output = Some(output);
+            }
+            sample = (sample + 96).min(next_pulse);
+        }
+        assert_eq!(controller.culture, 0);
+        assert_eq!(controller.pending_culture, None);
+        // Scale reset to the Western default (Ionian, flat 0), and
+        // the selection is marked for persistence.
+        assert_eq!(controller.scale, 0);
+        assert_ne!(controller.scale, startup_scale);
+        assert_eq!(controller.settings.culture, Some(0));
+        assert_eq!(controller.settings.scale, Some(0));
+        // Bar-head triggers carry the new tuning (Ionian cents).
+        let output = bar_head_output.expect("culture committed at a bar head");
+        assert_eq!(output.culture, 0);
+        assert_eq!(
+            &output.tuning.cents[..7],
+            &[0, 200, 400, 500, 700, 900, 1100]
         );
-        assert!(output.quant_gate);
-        let output = controller.update(
-            &inputs,
-            CvAssignment::Tonic,
-            6_000 + TEST_GRID_DELAY + QUANT_MAX_SAMPLES + 1,
+    }
+
+    #[test]
+    fn group_and_scale_commit_immediately_when_click_stopped() {
+        // No bar to tear before the click starts: selection must be
+        // reachable (and audible in idle sympathy tuning) at once.
+        let mut controller = GrooveboxController::with_settings(1, GrooveboxSettings::default());
+        let mut inputs = inputs();
+        let mut group = [false; 7];
+        group[3] = true;
+        inputs.apply_input_snapshot(snapshot([0.5; 10], group));
+        let output = controller.update(&inputs, CvAssignment::Tonic, 0);
+        assert_eq!(controller.culture, 0); // microtonal wraps to Western
+        assert_eq!(controller.pending_culture, None);
+        assert_eq!(output.leds, CULTURES[0].silhouette);
+
+        // SCALE cycles across groups without changing the culture.
+        let mut scale_button = [false; 7];
+        scale_button[6] = true;
+        inputs.apply_input_snapshot(snapshot([0.5; 10], [false; 7]));
+        controller.update(&inputs, CvAssignment::Tonic, 96);
+        inputs.apply_input_snapshot(snapshot([0.5; 10], scale_button));
+        controller.update(&inputs, CvAssignment::Tonic, 192);
+        assert_eq!(controller.culture, 0);
+        assert_eq!(controller.scale, 1); // Dorian
+    }
+
+    #[test]
+    fn culture_cycle_wraps_through_five_and_scale_cycle_covers_all() {
+        let mut controller = GrooveboxController::with_settings(1, GrooveboxSettings::default());
+        let mut inputs = inputs();
+        let mut sample = 0;
+        let press = |controller: &mut GrooveboxController,
+                     inputs: &mut Inputs,
+                     button: usize,
+                     sample: &mut u64| {
+            let mut buttons = [false; 7];
+            buttons[button] = true;
+            inputs.apply_input_snapshot(snapshot([0.5; 10], buttons));
+            controller.update(inputs, CvAssignment::Tonic, *sample);
+            *sample += 96;
+            inputs.apply_input_snapshot(snapshot([0.5; 10], [false; 7]));
+            controller.update(inputs, CvAssignment::Tonic, *sample);
+            *sample += 96;
+        };
+        let mut seen = [controller.culture; 5];
+        for slot in seen.iter_mut().skip(1) {
+            press(&mut controller, &mut inputs, 3, &mut sample);
+            *slot = controller.culture;
+        }
+        assert_eq!(seen, [4, 0, 1, 2, 3]);
+        press(&mut controller, &mut inputs, 3, &mut sample);
+        assert_eq!(controller.culture, STARTUP_CULTURE);
+
+        // SCALE reaches every scale and wraps; kit/culture unchanged.
+        let start_scale = controller.scale;
+        for _ in 0..scale_count(&controller.scales) {
+            press(&mut controller, &mut inputs, 6, &mut sample);
+        }
+        assert_eq!(controller.scale, start_scale);
+        assert_eq!(controller.culture, STARTUP_CULTURE);
+    }
+
+    #[test]
+    fn persisted_culture_and_scale_are_restored_at_startup() {
+        let settings = GrooveboxSettings {
+            culture: Some(3), // Japanese
+            scale: Some(20),  // within Japanese group range check below
+            ..GrooveboxSettings::default()
+        };
+        let controller = GrooveboxController::with_settings(1, settings);
+        assert_eq!(controller.culture, 3);
+        assert_eq!(controller.scale, 20);
+        // Out-of-range values fall back to startup culture/default.
+        let settings = GrooveboxSettings {
+            culture: Some(9),
+            scale: Some(60),
+            ..GrooveboxSettings::default()
+        };
+        let controller = GrooveboxController::with_settings(1, settings);
+        assert_eq!(controller.culture, STARTUP_CULTURE);
+        assert_eq!(
+            controller.scale,
+            culture_default_scale(&controller.scales, STARTUP_CULTURE)
         );
-        assert!(!output.quant_gate);
     }
 
     #[test]
@@ -912,7 +1226,10 @@ mod tests {
         group_buttons[3] = true;
         inputs.apply_input_snapshot(snapshot([0.5; 10], group_buttons));
         controller.update(&inputs, CvAssignment::Tonic, 1_000);
-        assert_eq!(controller.pending_group, Some(1));
+        // Click has one pulse so far (not running yet): the culture
+        // switch commits immediately instead of pending.
+        assert_eq!(controller.culture, 0);
+        assert_eq!(controller.pending_culture, None);
 
         let mut rsnx_buttons = [false; 7];
         rsnx_buttons[1] = true;
@@ -927,11 +1244,10 @@ mod tests {
         inputs.apply_input_snapshot(next_beat);
         controller.update(&inputs, CvAssignment::Tonic, 12_000);
 
-        // The pulse after the reset is a bar head: position restarted
-        // and the pending group applied there.
+        // The pulse after the reset is a bar head: position restarted.
         assert_eq!(controller.sequence_position, (0, 0));
-        assert_eq!(controller.group, 1);
-        assert_eq!(controller.pending_group, None);
+        assert_eq!(controller.culture, 0);
+        assert_eq!(controller.pending_culture, None);
     }
 
     #[test]
@@ -1237,6 +1553,8 @@ mod tests {
                 },
                 MacroValues::default(),
                 0.5,
+                &CULTURES[STARTUP_CULTURE].kit.definition,
+                Tuning::default(),
                 TEST_GRID_DELAY,
                 0.25,
                 1_000,
@@ -1332,6 +1650,8 @@ mod tests {
             event,
             MacroValues::default(),
             0.5,
+            &CULTURES[STARTUP_CULTURE].kit.definition,
+            Tuning::default(),
             0,
             slow_gate,
             1_000,
@@ -1344,6 +1664,8 @@ mod tests {
             event,
             MacroValues::default(),
             0.5,
+            &CULTURES[STARTUP_CULTURE].kit.definition,
+            Tuning::default(),
             0,
             fast_gate,
             1_000,
@@ -1491,16 +1813,36 @@ mod tests {
         // 1x is always reachable; changes land only at bar heads.
         let mut irama = IRAMA_UNITY;
         let mut gesture = MetalGesture::default();
-        request_gesture(METAL_GROUP, &mut gesture);
-        apply_bar_head_gesture(clock_event(1, 1), METAL_GROUP, &mut irama, &mut gesture);
+        request_gesture(GestureKind::Irama, &mut gesture);
+        apply_bar_head_gesture(
+            clock_event(1, 1),
+            GestureKind::Irama,
+            &mut irama,
+            &mut gesture,
+        );
         assert_eq!(irama, IRAMA_UNITY);
-        apply_bar_head_gesture(clock_event(1, 0), METAL_GROUP, &mut irama, &mut gesture);
+        apply_bar_head_gesture(
+            clock_event(1, 0),
+            GestureKind::Irama,
+            &mut irama,
+            &mut gesture,
+        );
         assert_eq!(irama, IRAMA_DOUBLE);
-        request_gesture(METAL_GROUP, &mut gesture);
-        apply_bar_head_gesture(clock_event(2, 0), METAL_GROUP, &mut irama, &mut gesture);
+        request_gesture(GestureKind::Irama, &mut gesture);
+        apply_bar_head_gesture(
+            clock_event(2, 0),
+            GestureKind::Irama,
+            &mut irama,
+            &mut gesture,
+        );
         assert_eq!(irama, IRAMA_HALF);
-        request_gesture(METAL_GROUP, &mut gesture);
-        apply_bar_head_gesture(clock_event(3, 0), METAL_GROUP, &mut irama, &mut gesture);
+        request_gesture(GestureKind::Irama, &mut gesture);
+        apply_bar_head_gesture(
+            clock_event(3, 0),
+            GestureKind::Irama,
+            &mut irama,
+            &mut gesture,
+        );
         assert_eq!(irama, IRAMA_UNITY);
     }
 
@@ -1508,13 +1850,23 @@ mod tests {
     fn repeated_gesture_requests_advance_multiple_states() {
         let mut irama = IRAMA_UNITY;
         let mut gesture = MetalGesture::default();
-        request_gesture(METAL_GROUP, &mut gesture);
-        request_gesture(METAL_GROUP, &mut gesture);
-        apply_bar_head_gesture(clock_event(1, 0), METAL_GROUP, &mut irama, &mut gesture);
+        request_gesture(GestureKind::Irama, &mut gesture);
+        request_gesture(GestureKind::Irama, &mut gesture);
+        apply_bar_head_gesture(
+            clock_event(1, 0),
+            GestureKind::Irama,
+            &mut irama,
+            &mut gesture,
+        );
         assert_eq!(irama, IRAMA_HALF);
-        // Other groups remain no-ops and cancel pending metal steps.
-        request_gesture(METAL_GROUP, &mut gesture);
-        apply_bar_head_gesture(clock_event(2, 0), 1, &mut irama, &mut gesture);
+        // Other cultures remain no-ops and cancel pending metal steps.
+        request_gesture(GestureKind::Irama, &mut gesture);
+        apply_bar_head_gesture(
+            clock_event(2, 0),
+            GestureKind::Stub,
+            &mut irama,
+            &mut gesture,
+        );
         assert_eq!(irama, IRAMA_HALF);
     }
 

@@ -331,6 +331,24 @@ impl Sequencer {
         self.template = template;
     }
 
+    /// Switch kit (culture sphere, spec 4.4.5). The controller
+    /// commits this at a bar head; pattern/template are untouched,
+    /// and role/scene/colotomic mapping follows the new kit
+    /// definition from the next processed step.
+    pub fn set_kit(&mut self, kit: SequencerKit) -> Result<(), SequencerError> {
+        kit.validate()?;
+        self.kit = kit;
+        Ok(())
+    }
+
+    pub fn kit(&self) -> &SequencerKit {
+        &self.kit
+    }
+
+    pub fn scene_count(&self) -> u8 {
+        self.kit.scene_count
+    }
+
     pub fn pattern(&self) -> &Pattern {
         &self.pattern
     }

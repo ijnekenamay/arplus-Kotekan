@@ -9,9 +9,13 @@
 //! 4       1     format version (2)
 //! 5       1     RS/NX jack mode (0 = Reset, 1 = Gesture)
 //! 6       1     external clock PPQN (1, 2, 4, 8, or 24)
-//! 7       1     reserved (0)
+//! 7       1     culture sphere + 1 (batch 9; 0 = unset, startup
+//!               culture). Was reserved-zero, so pre-batch-9 records
+//!               decode as unset and old firmware ignores the byte.
 //! 8       4     sequence number (u32, grows with every save)
-//! 12      2     reserved (0)
+//! 12      1     flat scale index + 1 (batch 9; 0 = unset, culture
+//!               default scale)
+//! 13      1     reserved (0)
 //! 14      2     CRC-16/USB over bytes [0..14)
 //! ```
 //!
@@ -50,6 +54,12 @@ pub enum RsnxJackMode {
 pub struct GrooveboxSettings {
     pub rsnx_jack_mode: RsnxJackMode,
     pub ppqn: u8,
+    /// Culture sphere index (spec 4.4.5), persisted so the
+    /// instrument resumes where it left off (spec 0.1). `None`
+    /// before the first save: startup culture/scale apply.
+    pub culture: Option<u8>,
+    /// Flat scale-cycle index, persisted with the culture.
+    pub scale: Option<u8>,
 }
 
 impl Default for GrooveboxSettings {
@@ -57,6 +67,8 @@ impl Default for GrooveboxSettings {
         Self {
             rsnx_jack_mode: RsnxJackMode::default(),
             ppqn: DEFAULT_PPQN,
+            culture: None,
+            scale: None,
         }
     }
 }
@@ -79,6 +91,8 @@ impl GrooveboxSettings {
         bytes[4] = VERSION;
         bytes[5] = self.rsnx_jack_mode as u8;
         bytes[6] = self.ppqn;
+        bytes[7] = self.culture.map(|culture| culture + 1).unwrap_or(0);
+        bytes[12] = self.scale.map(|scale| scale + 1).unwrap_or(0);
         bytes[8..12].copy_from_slice(&sequence.to_le_bytes());
         let crc = CRC.checksum(&bytes[..14]);
         bytes[14..].copy_from_slice(&crc.to_le_bytes());
@@ -110,6 +124,8 @@ impl GrooveboxSettings {
             Self {
                 rsnx_jack_mode,
                 ppqn: DEFAULT_PPQN,
+                culture: None,
+                scale: None,
             },
             0,
         ))
@@ -126,10 +142,25 @@ impl GrooveboxSettings {
             return Err(InvalidGrooveboxSettings::Ppqn);
         }
         let sequence = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+        // Batch 9 fields in formerly reserved bytes. Out-of-range
+        // values (corrupt or future format) decode as unset rather
+        // than rejecting the whole record: PPQN/mode stay usable.
+        let culture = match bytes[7] {
+            0 => None,
+            value @ 1..=5 => Some(value - 1),
+            _ => None,
+        };
+        let scale = match bytes[12] {
+            0 => None,
+            value @ 1..=64 => Some(value - 1),
+            _ => None,
+        };
         Ok((
             Self {
                 rsnx_jack_mode,
                 ppqn,
+                culture,
+                scale,
             },
             sequence,
         ))
@@ -179,7 +210,35 @@ mod tests {
         GrooveboxSettings {
             rsnx_jack_mode: mode,
             ppqn,
+            culture: None,
+            scale: None,
         }
+    }
+
+    #[test]
+    fn culture_and_scale_round_trip_and_unset_decodes() {
+        let original = GrooveboxSettings {
+            culture: Some(4),
+            scale: Some(32),
+            ..settings(RsnxJackMode::Gesture, 24)
+        };
+        assert_eq!(
+            GrooveboxSettings::from_bytes(original.to_bytes(7)),
+            Ok((original, 7))
+        );
+        // Pre-batch-9 record: reserved bytes zero -> unset.
+        let (decoded, _) =
+            GrooveboxSettings::from_bytes(settings(RsnxJackMode::Reset, 4).to_bytes(1)).unwrap();
+        assert_eq!(decoded.culture, None);
+        assert_eq!(decoded.scale, None);
+        // Out-of-range culture byte with valid CRC: unset, not error.
+        let mut bytes = original.to_bytes(7);
+        bytes[7] = 200;
+        let crc = CRC.checksum(&bytes[..14]);
+        bytes[14..].copy_from_slice(&crc.to_le_bytes());
+        let (decoded, _) = GrooveboxSettings::from_bytes(bytes).unwrap();
+        assert_eq!(decoded.culture, None);
+        assert_eq!(decoded.scale, Some(32));
     }
 
     fn legacy_bytes(mode: RsnxJackMode) -> [u8; GrooveboxSettings::SIZE] {

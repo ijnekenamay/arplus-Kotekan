@@ -9,6 +9,8 @@ extern crate approx;
 
 pub mod clock;
 #[cfg(feature = "groovebox")]
+pub mod culture;
+#[cfg(feature = "groovebox")]
 mod groovebox;
 pub mod groovebox_settings;
 pub mod sequencer;

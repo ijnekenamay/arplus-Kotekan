@@ -23,7 +23,7 @@ pub struct Scales {
     maqam: LibraryGroup<8, 7>,
     melakarta: LibraryGroup<8, 7>,
     japanese: LibraryGroup<5, 5>,
-    full: LibraryGroup<3, 24>,
+    full: LibraryGroup<5, 24>,
 }
 
 // ALLOW: All the variants can be contructed via `try_from`.
@@ -135,6 +135,16 @@ impl Scales {
             (&[S, S, S, S, S, S, S, S, S, S, S, S], None),
             // Quarter tones
             (&[Q, Q, Q, Q, Q, Q, Q, Q, Q, Q, Q, Q, Q, Q, Q, Q, Q, Q, Q, Q, Q, Q, Q, Q], None),
+            // Slendro approximation (spec 6.6.2, batch 9): five
+            // near-equal steps on the quarter-tone grid,
+            // 250/250/250/250/200 cents. Real gamelan tuning varies
+            // by instrument set; this is an approximation, not a
+            // standard.
+            (&[5 * Q, 5 * Q, 5 * Q, 5 * Q, 4 * Q], None),
+            // Pelog approximation (spec 6.6.2, batch 9): seven
+            // steps of 150/150/250/150/100/150/250 cents on the
+            // quarter-tone grid, likewise an approximation.
+            (&[3 * Q, 3 * Q, 5 * Q, 3 * Q, 2 * Q, 3 * Q, 5 * Q], None),
         ]);
         Self {
             diatonic,
@@ -152,6 +162,31 @@ impl Scales {
             GroupId::Melakarta => self.melakarta.capacity(),
             GroupId::Japanese => self.japanese.capacity(),
             GroupId::Full => self.full.capacity(),
+        }
+    }
+
+    /// Ascending steps of a scale in quarter tones (Q = 50 cents),
+    /// for building kit tunings (Phase 7). `None` out of range.
+    #[cfg(feature = "groovebox")]
+    pub fn scale_steps(&self, group_id: GroupId, scale_index: usize) -> Option<&[Step]> {
+        if scale_index >= self.number_of_scales(group_id) {
+            return None;
+        }
+        match group_id {
+            GroupId::Diatonic => self
+                .diatonic
+                .get(scale_index)
+                .map(|s| s.ascending.as_slice()),
+            GroupId::Maqam => self.maqam.get(scale_index).map(|s| s.ascending.as_slice()),
+            GroupId::Melakarta => self
+                .melakarta
+                .get(scale_index)
+                .map(|s| s.ascending.as_slice()),
+            GroupId::Japanese => self
+                .japanese
+                .get(scale_index)
+                .map(|s| s.ascending.as_slice()),
+            GroupId::Full => self.full.get(scale_index).map(|s| s.ascending.as_slice()),
         }
     }
 
