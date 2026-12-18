@@ -74,8 +74,8 @@ with every result.
 13. Verify CV assignment can control Density, Scene, Decay, Pocket, and
     Width; verify TONE CV calibration still works and remains stored.
 14. Verify GROUP changes only at the next bar head and SCALE still cycles
-    scale groups. Note: culture linkage is not implemented yet — every
-    group plays the Metal kit. Verify ARP cycles the six implemented
+    scale groups. Western plays the Wood & Blip kit (Phase 9);
+    Arab/Indian/Japanese still play the Metal kit with their scale group. Verify ARP cycles the six implemented
     template slots (Straight/Wobble/Broken/Polymeter/Kotekan/Colotomic;
     reserved 7/8 are skipped) and the LED row shows the slot number for
     about half a second after each press. Audition Broken odd-step
@@ -116,8 +116,9 @@ with every result.
 21. GROUP cycles the five culture spheres: while the click runs the
     incoming silhouette blinks at ~2 Hz and the switch lands on the
     next bar head (scale resets to the culture default); with the
-    click stopped it applies immediately. Non-Metal cultures keep
-    the Metal kit for now — verify the tuning change is audible
+    click stopped it applies immediately. Arab/Indian/Japanese keep
+    the Metal kit for now — verify the tuning change is audible;
+    Western switches to Wood & Blip
     (e.g. microtonal/slendro vs Japanese/Hirajoshi) and that ringing
     voices ring out across the switch without clicks or pitch jumps.
 22. SCALE cycles all 33 scales across groups (binary index blinks
@@ -129,3 +130,17 @@ with every result.
 23. Select a culture/scale, wait at least 10 seconds, power-cycle:
     the selection must be restored. With settings erased, startup
     must be microtonal/Metal in slendro approximation.
+
+## Western slice / Wood & Blip (Phase 9)
+
+22. GROUP to Western: the sparse silhouette blinks pending and the
+    kit lands on the next bar head with the scale reset to Ionian;
+    the previous kit rings out over the switch. Voices: 1 short
+    dry low (55 Hz tonic), 2 wood fifth, 3 wood block, 4 dry
+    click, 5/6 tuned blips (440/554 Hz at Tune center — tuner
+    spot-check). Judge whether it works as a minimal-house tool
+    (the Phase 9 question, spec 12.4): dry enough against Metal,
+    click not harsh, blips tuned and not piercing, scenes sparse
+    enough (full / groove / blips / minimal), sympathy faint but
+    present, external burst/drone input bounded. Switch back to
+    Microtonal and confirm Metal is unchanged.
