@@ -398,12 +398,14 @@ mod app {
 
     /// Output safety limiter applied to every rendered block,
     /// both firmware variants: non-finite samples become silence
-    /// and magnitude soft-limits toward 0.56 (identity below the
-    /// 0.42 knee), so no engine state can put full-scale
+    /// and magnitude soft-limits toward 0.84 (identity below the
+    /// 0.63 knee), so no engine state can put full-scale
     /// garbage on the outputs and peaks round off instead of
-    /// hard-clipping (hardware round 6, 2026-12-18). The
-    /// groovebox engine soft-limits at 0.25 upstream and never
-    /// reaches this knee; legacy peaks soften rather than clip.
+    /// hard-clipping (hardware round 6, 2026-12-18; scaled
+    /// x1.5 in round 10 with the groovebox mix gain-up). The
+    /// groovebox engine soft-limits at 0.72 upstream and never
+    /// reaches this knee in normal operation; legacy peaks
+    /// soften rather than clip.
     fn clamp_output(buffer: &mut [(f32, f32); arplus_firmware::audio::BLOCK_LENGTH]) {
         #[cfg(feature = "diag-muted")]
         {
@@ -415,8 +417,8 @@ mod app {
         #[cfg(not(feature = "diag-muted"))]
         {
             fn soft_limit(sample: f32) -> f32 {
-                const KNEE: f32 = 0.42;
-                const LIMIT: f32 = 0.56;
+                const KNEE: f32 = 0.63;
+                const LIMIT: f32 = 0.84;
                 if !sample.is_finite() {
                     return 0.0;
                 }

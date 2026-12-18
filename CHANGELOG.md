@@ -6,6 +6,17 @@ backwards compatibility.
 
 ## Unreleased
 
+* Kotekan: hardware round 10 gain-up — owner auditioned the
+  round-9 bin on hardware and asked for more level. Mix gain,
+  kit limiter knee/limit (0.30/0.48 -> 0.45/0.72), and the
+  firmware safety limiter (0.42/0.56 -> 0.63/0.84) all scale
+  x1.5 (+3.5 dB) together, preserving limiter character,
+  typical-groove-below-knee behavior, and low-end balance.
+  Host worst case (all voices full velocity every 25 ms,
+  macros maxed, sustained external excitation): Metal peak
+  0.289 -> 0.433, RMS 0.054 -> 0.082; other kits peak
+  0.23-0.37. Level-test bounds scaled x1.5 accordingly.
+
 * Kotekan: hardware round 9 (pre-emptive; round-8 bin not yet
   flashed) — CPU: inaudible-voice sleep + whole-kit exact
   silence, zero-gain mode skip, bus sleep, thunk recursive

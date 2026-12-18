@@ -43,12 +43,22 @@ const BUS_RETURN_GAIN: f32 = 1.0;
 /// level is now small (recording RMS halved vs round 6) and
 /// the remaining distortion was residual DMA repeats, not
 /// level, so the mix rises to 1.15 (+3.4 dB) with knee/limit
-/// 0.24/0.42 to restore level with headroom.
-const MIX_GAIN: f32 = 1.25;
+/// 0.24/0.42 to restore level with headroom. Round 9 raised
+/// mix/knee/limit to 1.25/0.30/0.48 with the character pass;
+/// owner auditioned it on hardware: sounds good, could be
+/// louder. Round 10 scales mix, knee, and limit by x1.5
+/// (+3.5 dB) together, so the limiter character and the
+/// typical-groove-below-knee relationship are unchanged and
+/// only the absolute level rises. Host worst case (all
+/// voices full velocity every 25 ms, macros maxed, sustained
+/// external excitation) peaked 0.289 at the old gain, i.e.
+/// ~0.43 after scaling, still below the 0.45 knee and far
+/// under the 0.72 asymptote.
+const MIX_GAIN: f32 = 1.875;
 /// Soft-limiter knee: below this the output is exact.
-const OUTPUT_KNEE: f32 = 0.30;
+const OUTPUT_KNEE: f32 = 0.45;
 /// Soft-limiter asymptote: output magnitude never reaches this.
-const OUTPUT_LIMIT: f32 = 0.48;
+const OUTPUT_LIMIT: f32 = 0.72;
 
 /// Rational soft limiter: identity below OUTPUT_KNEE, then
 /// smoothly approaching OUTPUT_LIMIT with unit slope at the
@@ -2313,7 +2323,8 @@ mod tests {
             solo_peak = solo_peak.max(left.abs());
             dc_sum += left;
         }
-        assert!((0.02..=0.1).contains(&solo_peak), "solo peak={solo_peak}");
+        // Round 10 gain-up (+3.5 dB): bounds scale x1.5 with MIX_GAIN.
+        assert!((0.03..=0.15).contains(&solo_peak), "solo peak={solo_peak}");
         assert!(
             (dc_sum / 24_000.0).abs() < 1e-5,
             "kit output DC={}",
@@ -2414,10 +2425,11 @@ mod tests {
         // Round 8 level restore (+3.4 dB mix): bounds scale
         // with MIX_GAIN; the low voice stays bounded and
         // audible, limiter inactive at solo level.
-        assert!(peak < 0.018, "low voice peak={peak}");
-        assert!(peak > 0.006, "low voice lost weight, peak={peak}");
-        assert!(rms < 0.0022, "low voice RMS={rms}");
-        assert!(rms > 0.0006, "low voice too thin, RMS={rms}");
+        // Round 10 gain-up (+3.5 dB): bounds scale x1.5.
+        assert!(peak < 0.027, "low voice peak={peak}");
+        assert!(peak > 0.009, "low voice lost weight, peak={peak}");
+        assert!(rms < 0.0033, "low voice RMS={rms}");
+        assert!(rms > 0.0009, "low voice too thin, RMS={rms}");
     }
 
     /// Shared kit measurement (Phases 9-12): solo peaks at vel 255
@@ -2461,7 +2473,7 @@ mod tests {
         }
         for (voice, peak) in solo_peaks.iter().enumerate() {
             assert!(
-                (0.006..=0.14).contains(peak), // round 9 rate compensation
+                (0.009..=0.21).contains(peak), // round 9 rate comp, round 10 +3.5 dB
                 "{} voice {voice} solo peak={peak}",
                 kit.name
             );

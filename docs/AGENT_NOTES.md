@@ -801,3 +801,18 @@ three recommended parameters as a separate batch.
   Tests dsp 114+doc2, groovebox 161, clippy/fmt clean, load
   113,148/122,880, stack OK, legacy builds. Bin 113,152 B
   SHA-256 23e790b748771a0b22d752d71e0497a8ffd19d3af7185f39be2baeea484530cf. Demos re-rendered after RNG contract change.
+
+- Hardware round 10 (2026-12-18): owner flashed round-9 bin,
+  reported it sounds very good and could be louder. Mix gain
+  1.25 -> 1.875, kit limiter knee/limit 0.30/0.48 ->
+  0.45/0.72, firmware safety limiter 0.42/0.56 -> 0.63/0.84
+  (all x1.5, +3.5 dB, character/balance unchanged). Host
+  worst-case peaks before/after: Metal 0.289/0.054 RMS ->
+  0.433/0.082, Wood 0.249/0.031 -> 0.374/0.046, Taiko
+  0.193/0.037 -> 0.290/0.056, Skin 0.155/0.031 ->
+  0.232/0.047, Tabla 0.218/0.032 -> 0.328/0.047. Typical
+  groove peaks (tour render 0.092, groove v4 0.064 pre-norm)
+  scale to ~0.14/~0.10, still well below the knee. Level
+  test bounds scaled x1.5. Tests dsp 114+doc2, control 117,
+  groovebox 161, clippy/fmt clean, size/stack gates OK.
+  Bin 113,152 B SHA-256 2edeadf2a698c3d01e2e6527285bac8241559db3f712f040fd1f95a83f100572.
