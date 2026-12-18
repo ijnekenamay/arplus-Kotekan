@@ -117,71 +117,128 @@ pub struct Pattern {
     pub velocities: [u8; VOICE_COUNT],
 }
 
-/// Euclidean pattern parameters (groove batch 2026-12-18).
+/// Euclidean-nested pattern parameters (euclidean foundation
+/// batch 2026-12-18, owner direction: break the four-on-the-floor
+/// low end by making Euclidean rhythm the base for every voice
+/// with rotated placement, and let Density morph the hit count
+/// afterwards).
 ///
-/// Patterns are generated, not stored as fixed grids: each voice
-/// role gets a Euclidean distribution (hit count over the 16-step
-/// bar, with rotation), so hits spread as evenly as possible and
-/// the gaps — where the groove breathes — fall at musically
-/// useful places instead of every voice filling its grid lane.
-/// The Kotekan pair shares one union line (its gaps are the
-/// point: the previous union was all 16 steps, a constant stream
-/// with no air in it), split complementarily between the pair.
-/// Colotomic stays anchored on steps 0 and 8.
+/// Every voice role is a Euclidean distribution over the 16-step
+/// bar with a role-specific rotation, so no role sits on plain
+/// four-on-the-floor by default — least of all the foundation:
+/// preset 0's low voice is anchored on step 1 (an anticipation
+/// after the downbeat the colotomic voice owns), and at the demo
+/// density its five hits fall on steps 1/5/8/11/13, supporting
+/// the groove from syncopated positions. The colotomic voice is
+/// the one deliberate exception to morphing: it is E(2,16) at
+/// rotation 0 (steps 0/8) with a fixed hit count, because its
+/// job is to mark the cycle boundary the other voices lean
+/// against (spec 4.4.1: boundary voices survive Density).
+///
+/// Density morphs each role's hit count k between 0 and the
+/// role's `k_max` (see `hits_for_density`). Hits appear and
+/// disappear in a fixed priority order (`EUCLIDEAN_ORDER`) whose
+/// prefixes are near-Euclidean for every k — gaps differ from
+/// the ideal 16/k by at most one step — so raising Density adds
+/// hits that keep the distribution even instead of jumping to a
+/// differently-shaped exact E(k,16) whose hits would relocate.
+/// The order's k=3 prefix is a tresillo shape (gaps 7/5/4), so
+/// sparse settings already lean syncopated. The Kotekan pair
+/// shares one union line (its gaps are the point) split
+/// complementarily between the pair, now rotated as a whole.
 #[derive(Clone, Copy)]
-struct GroovePreset {
-    foundation_hits: u8,
-    pair_hits: u8,
-    key_hits: u8,
-    key_rotation: u8,
-    shimmer_hits: u8,
-    shimmer_rotation: u8,
+struct RoleSpec {
+    /// Hit count at Density max; Density morphs k in 0..=k_max.
+    k_max: u8,
+    /// Rotation of the priority order, in steps. The first hit
+    /// to appear as Density rises lands on this step.
+    rotation: u8,
+}
+
+#[derive(Clone, Copy)]
+struct PatternSpec {
+    foundation: RoleSpec,
+    pair: RoleSpec,
+    key: RoleSpec,
+    shimmer: RoleSpec,
     velocities: [u8; VOICE_COUNT],
 }
 
-const PATTERN_PRESETS: [GroovePreset; 2] = [
-    // Preset 0: four-on-the-floor foundation, dense pair line with
-    // gaps after the downbeat (steps 1, 6, 11), key anticipations,
-    // shimmer sparkle.
-    GroovePreset {
-        foundation_hits: 4,
-        pair_hits: 13,
-        key_hits: 5,
-        key_rotation: 2,
-        shimmer_hits: 7,
-        shimmer_rotation: 3,
+const PATTERN_PRESETS: [PatternSpec; 2] = [
+    // Preset 0: foundation anchored on step 1 (never four
+    // beats: k=5 at demo density = steps 1/5/8/11/13), dense
+    // rotated pair union, key anticipations, shimmer sparkle.
+    PatternSpec {
+        foundation: RoleSpec {
+            k_max: 6,
+            rotation: 1,
+        },
+        pair: RoleSpec {
+            k_max: 14,
+            rotation: 2,
+        },
+        key: RoleSpec {
+            k_max: 6,
+            rotation: 5,
+        },
+        shimmer: RoleSpec {
+            k_max: 9,
+            rotation: 3,
+        },
         velocities: [240, 216, 184, 176, 128, 112],
     },
-    // Preset 1: syncopated foundation (E(5,16)), sparser pair
-    // line, offbeat key, denser shimmer.
-    GroovePreset {
-        foundation_hits: 5,
-        pair_hits: 11,
-        key_hits: 4,
-        key_rotation: 2,
-        shimmer_hits: 9,
-        shimmer_rotation: 1,
+    // Preset 1: foundation anchored on step 6 with downbeat and
+    // half-bar support at high k (steps 0/2/6/8/10/13 at demo
+    // density), slightly sparser pair, denser key/shimmer.
+    PatternSpec {
+        foundation: RoleSpec {
+            k_max: 7,
+            rotation: 6,
+        },
+        pair: RoleSpec {
+            k_max: 13,
+            rotation: 7,
+        },
+        key: RoleSpec {
+            k_max: 7,
+            rotation: 10,
+        },
+        shimmer: RoleSpec {
+            k_max: 10,
+            rotation: 12,
+        },
         velocities: [240, 208, 184, 176, 120, 104],
     },
 ];
 
-/// Euclidean distribution of `hits` over the 16-step bar, rotated
-/// by `rotation` steps. Hit `i` lands where `(i * hits) % 16 <
-/// hits`, which spreads hits as evenly as possible starting on
-/// the downbeat (E(13,16) gaps at steps 1, 6, 11; E(5,16) hits
-/// 0, 4, 7, 10, 13).
-fn euclidean_mask(hits: u8, rotation: u8) -> u16 {
-    let hits = hits.min(STEPS_PER_BAR) as u16;
-    if hits == 0 {
-        return 0;
-    }
+/// Hit-priority order for the Density morph: the first k entries
+/// (rotated by the role's rotation) are the voice's hits at hit
+/// count k. Chosen so every prefix is near-Euclidean — for
+/// 2 <= k <= 15 the largest gap is at most ceil(16/k) + 1 and
+/// the smallest at least floor(16/k) - 1 — while prefixes nest:
+/// raising Density only ever adds hits, lowering it removes the
+/// last-added first. Prefix shapes: k=2 gaps 7/9, k=3 tresillo
+/// 7/5/4, k=5 gaps 4/3/3/2/4, k=7 gaps 3/2/2/3/2/2/2,
+/// k=14 two gaps of 2 among 1s (exact E(14,16) distribution).
+const EUCLIDEAN_ORDER: [u8; 16] = [0, 7, 12, 4, 10, 2, 14, 8, 5, 6, 11, 1, 13, 9, 3, 15];
+
+/// Mask of the first `hits` priority-order steps, rotated.
+fn nested_mask(hits: u8, rotation: u8) -> u16 {
     let mut mask = 0_u16;
-    for step in 0..STEPS_PER_BAR as u16 {
-        if (step * hits) % (STEPS_PER_BAR as u16) < hits {
-            mask |= 1_u16 << ((step + rotation as u16) % STEPS_PER_BAR as u16);
-        }
+    for step in EUCLIDEAN_ORDER
+        .iter()
+        .take(hits.min(STEPS_PER_BAR) as usize)
+    {
+        mask |= 1_u16 << ((step + rotation) % STEPS_PER_BAR);
     }
     mask
+}
+
+/// Hit count for a role at morph density `morph` (0..=255):
+/// linear in Density, rounded, monotonic, 0 at Density 0 and
+/// `k_max` at Density max.
+fn hits_for_density(k_max: u8, morph: u8) -> u8 {
+    ((morph as u16 * k_max as u16 + 127) / 255) as u8
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -403,6 +460,11 @@ impl CandidateEvent {
 }
 
 pub struct Sequencer {
+    /// Euclidean role parameters; `pattern` is their
+    /// materialization at the current Density morph value
+    /// (full density until the first processed step), kept for
+    /// the LED pattern display.
+    spec: PatternSpec,
     pattern: Pattern,
     template: Template,
     kit: SequencerKit,
@@ -424,16 +486,10 @@ impl Sequencer {
         kit: SequencerKit,
     ) -> Result<Self, SequencerError> {
         kit.validate()?;
-        let pattern = match source {
-            PatternSource::Preset(index) => {
-                let preset = PATTERN_PRESETS
-                    .get(index as usize)
-                    .ok_or(SequencerError::InvalidPattern)?;
-                materialize_preset(*preset, &kit, seed)
-            }
-            PatternSource::Seeded => generate_pattern(&kit, seed),
-        };
+        let spec = spec_for_source(source, seed)?;
+        let pattern = build_pattern(&kit, &spec, u8::MAX);
         Ok(Self {
+            spec,
             pattern,
             template,
             kit,
@@ -445,15 +501,8 @@ impl Sequencer {
     }
 
     pub fn set_pattern(&mut self, source: PatternSource, seed: u32) -> Result<(), SequencerError> {
-        self.pattern = match source {
-            PatternSource::Preset(index) => {
-                let preset = PATTERN_PRESETS
-                    .get(index as usize)
-                    .ok_or(SequencerError::InvalidPattern)?;
-                materialize_preset(*preset, &self.kit, seed)
-            }
-            PatternSource::Seeded => generate_pattern(&self.kit, seed),
-        };
+        self.spec = spec_for_source(source, seed)?;
+        self.pattern = build_pattern(&self.kit, &self.spec, u8::MAX);
         Ok(())
     }
 
@@ -468,6 +517,7 @@ impl Sequencer {
     pub fn set_kit(&mut self, kit: SequencerKit) -> Result<(), SequencerError> {
         kit.validate()?;
         self.kit = kit;
+        self.pattern = build_pattern(&self.kit, &self.spec, u8::MAX);
         Ok(())
     }
 
@@ -516,7 +566,16 @@ impl Sequencer {
         let mut candidates = [CandidateEvent::EMPTY; MAX_EVENTS_PER_STEP];
         let mut candidate_count = 0;
         let scene_mask = self.kit.scene_masks[parameters.scene_index as usize];
-        let effective_density = effective_density(parameters.density, parameters.irama);
+        // Density morph (euclidean foundation batch): Density
+        // (scaled by Irama) sets each role's Euclidean hit count
+        // for this step. The morph commits continuously — a knob
+        // or CV change takes effect from the next processed step,
+        // hits appearing/disappearing in priority order with no
+        // pattern reset — and the phrase cycle nudges it per bar
+        // (relaxation bar sparser, fill half denser).
+        let morph = morph_density(clock_event.bar, clock_event.step, parameters);
+        let pattern = build_pattern(&self.kit, &self.spec, morph);
+        self.pattern = pattern;
         // 4-bar phrase cycle (groove batch): bars are not identical.
         // Rotations move the pair gaps and the key/shimmer lines in
         // the response bars, the last bar breathes then fills. The
@@ -533,12 +592,14 @@ impl Sequencer {
             // GrooveboxController::set_subdivisions_per_step, and this
             // path makes it audible instead of silently dropping the
             // events (review K-7).
-            if let Some(voice) = self.ornament_voice() {
-                self.push_candidate(
-                    &mut candidates,
-                    &mut candidate_count,
-                    self.candidate(voice, 32, true, false, false, clock_event.step, None),
-                )?;
+            if morph >= 128 {
+                if let Some(voice) = self.ornament_voice() {
+                    self.push_candidate(
+                        &mut candidates,
+                        &mut candidate_count,
+                        self.candidate(voice, 32, true, false, false, clock_event.step, None),
+                    )?;
+                }
             }
         } else {
             let kotekan_pair = if self.template == Template::Kotekan {
@@ -547,6 +608,7 @@ impl Sequencer {
                 None
             };
             self.add_pattern_voices(
+                &pattern,
                 clock_event.step,
                 absolute_step,
                 phrase,
@@ -558,11 +620,12 @@ impl Sequencer {
 
             // Phrase fill pickup: in the last bar of the cycle the
             // foundation anticipates the next cycle on step 14,
-            // unless it already plays there. Density/Scene gating
-            // below still applies, so turning Density down removes
-            // the pickup like any non-structural hit.
+            // unless it already plays there. It is a non-structural
+            // extra: Scene gating below still applies, and it only
+            // speaks once the morph density is musically awake.
             if phrase.foundation_pickup
                 && clock_event.step == 14
+                && morph >= 96
                 && self.template != Template::Polymeter
             {
                 if let Some(voice) = self.voice_with_role(Role::Foundation) {
@@ -570,7 +633,7 @@ impl Sequencer {
                         .iter()
                         .any(|candidate| candidate.voice as usize == voice)
                     {
-                        let velocity = self.pattern_velocity(voice, 1 << 14, 14);
+                        let velocity = self.pattern_velocity(&pattern, voice, 1 << 14, 14);
                         self.push_candidate(
                             &mut candidates,
                             &mut candidate_count,
@@ -609,6 +672,10 @@ impl Sequencer {
             } else {
                 None
             });
+            // Decoration ghosts are extras beyond the Euclidean
+            // base: they join only in the upper morph range, so
+            // sparse Density settings stay truly sparse.
+            let ornament = if morph >= 160 { ornament } else { None };
             if let (Some(velocity), Some(voice)) = (ornament, self.ornament_voice()) {
                 if !candidates[..candidate_count]
                     .iter()
@@ -637,26 +704,11 @@ impl Sequencer {
         // grid, so its offset component is suppressed there.
         let dynamics = phrase_dynamics(clock_event.bar, clock_event.step, phrase);
         for candidate in candidates.iter().take(candidate_count) {
-            if !candidate.boundary {
-                let fill_zone = phrase.fill && clock_event.step >= 12;
-                let mut threshold = density_threshold(
-                    candidate.priority,
-                    candidate.ghost,
-                    candidate.accent,
-                    clock_event.step,
-                ) as i32
-                    + phrase.threshold_shift as i32;
-                if candidate.ghost && fill_zone {
-                    threshold -= 70;
-                } else if candidate.ghost && phrase.fill {
-                    threshold += 25;
-                }
-                if (effective_density as i32) < threshold {
-                    continue;
-                }
-                if scene_mask & (1_u8 << candidate.voice) == 0 {
-                    continue;
-                }
+            // No threshold thinning any more: the Density morph
+            // already decided which Euclidean hits exist this
+            // step. Scene remains a voice-combination gate.
+            if !candidate.boundary && scene_mask & (1_u8 << candidate.voice) == 0 {
+                continue;
             }
             // Phrase velocity contour: the last bar crescendos into
             // the fill; fill ghosts speak up. Deterministic, so the
@@ -722,7 +774,6 @@ impl Sequencer {
                 clock_event,
                 absolute_step,
                 parameters,
-                effective_density,
                 scene_mask,
                 &mut output,
             )?;
@@ -791,18 +842,16 @@ impl Sequencer {
 
     /// Grace-note ornaments before the next step's accent hits
     /// (item 5). The next step's candidates are peeked
-    /// deterministically (pattern/phrase are known), filtered by
-    /// the same Density/Scene rules, and ornaments are emitted in
-    /// this step with positive offsets. Occurrence is a
-    /// deterministic hash gated by Density, Scene, and phrase
+    /// deterministically (the morph pattern and phrase for that
+    /// step are known), filtered by Scene, and ornaments are
+    /// emitted in this step with positive offsets. Occurrence is
+    /// a deterministic hash gated by Density, Scene, and phrase
     /// position (fills ornament most).
-    #[allow(clippy::too_many_arguments)]
     fn add_ornaments(
         &mut self,
         clock_event: crate::clock::ClockEvent,
         absolute_step: u64,
         parameters: SequenceParameters,
-        effective_density: u16,
         scene_mask: u8,
         output: &mut SequenceEvents,
     ) -> Result<(), SequencerError> {
@@ -819,7 +868,13 @@ impl Sequencer {
         };
         let mut next_candidates = [CandidateEvent::EMPTY; MAX_EVENTS_PER_STEP];
         let mut next_count = 0;
+        let next_pattern = build_pattern(
+            &self.kit,
+            &self.spec,
+            morph_density(next_bar, next_step, parameters),
+        );
         self.add_pattern_voices(
+            &next_pattern,
             next_step,
             absolute_step + 1,
             next_phrase,
@@ -858,20 +913,8 @@ impl Sequencer {
                 if candidate.priority != priority || !(candidate.accent || candidate.boundary) {
                     continue;
                 }
-                if !candidate.boundary {
-                    let threshold = density_threshold(
-                        candidate.priority,
-                        candidate.ghost,
-                        candidate.accent,
-                        next_step,
-                    ) as i32
-                        + next_phrase.threshold_shift as i32;
-                    if (effective_density as i32) < threshold {
-                        continue;
-                    }
-                    if scene_mask & (1_u8 << candidate.voice) == 0 {
-                        continue;
-                    }
+                if !candidate.boundary && scene_mask & (1_u8 << candidate.voice) == 0 {
+                    continue;
                 }
                 let hash = (absolute_step.wrapping_mul(2_654_435_761)
                     ^ (candidate.voice as u64).wrapping_mul(40_503)
@@ -959,6 +1002,7 @@ impl Sequencer {
     #[allow(clippy::too_many_arguments)]
     fn add_pattern_voices(
         &self,
+        pattern: &Pattern,
         step: u8,
         absolute_step: u64,
         phrase: Phrase,
@@ -973,8 +1017,8 @@ impl Sequencer {
             // step, so the alternation stays glued to the line.
             let pattern_step = (step + STEPS_PER_BAR - phrase.pair_rotation) % STEPS_PER_BAR;
             let pattern_bit = 1_u16 << pattern_step;
-            let pair_hits = self.pattern.hits[upper] & pattern_bit != 0
-                || self.pattern.hits[lower] & pattern_bit != 0;
+            let pair_hits =
+                pattern.hits[upper] & pattern_bit != 0 || pattern.hits[lower] & pattern_bit != 0;
             if pair_hits {
                 // Scene substitution (review K-9): if one pair voice is
                 // muted by the scene, the other takes the whole union
@@ -995,20 +1039,20 @@ impl Sequencer {
                     (true, false) => upper,
                     (false, true) => lower,
                 };
-                let upper_hit = self.pattern.hits[upper] & pattern_bit != 0;
-                let lower_hit = self.pattern.hits[lower] & pattern_bit != 0;
+                let upper_hit = pattern.hits[upper] & pattern_bit != 0;
+                let lower_hit = pattern.hits[lower] & pattern_bit != 0;
                 let velocity = [
-                    upper_hit.then(|| self.pattern_velocity(upper, pattern_bit, step)),
-                    lower_hit.then(|| self.pattern_velocity(lower, pattern_bit, step)),
+                    upper_hit.then(|| self.pattern_velocity(pattern, upper, pattern_bit, step)),
+                    lower_hit.then(|| self.pattern_velocity(pattern, lower, pattern_bit, step)),
                 ]
                 .into_iter()
                 .flatten()
                 .max()
                 .unwrap_or(0);
-                let ghost = (!upper_hit || self.pattern.ghosts[upper] & pattern_bit != 0)
-                    && (!lower_hit || self.pattern.ghosts[lower] & pattern_bit != 0);
-                let accent = (upper_hit && self.pattern.accents[upper] & pattern_bit != 0)
-                    || (lower_hit && self.pattern.accents[lower] & pattern_bit != 0);
+                let ghost = (!upper_hit || pattern.ghosts[upper] & pattern_bit != 0)
+                    && (!lower_hit || pattern.ghosts[lower] & pattern_bit != 0);
+                let accent = (upper_hit && pattern.accents[upper] & pattern_bit != 0)
+                    || (lower_hit && pattern.accents[lower] & pattern_bit != 0);
                 self.push_candidate(
                     candidates,
                     candidate_count,
@@ -1044,15 +1088,15 @@ impl Sequencer {
                 let pattern_step = (step + STEPS_PER_BAR - rotation) % STEPS_PER_BAR;
                 1_u16 << pattern_step
             };
-            if self.pattern.hits[voice] & voice_bit == 0 {
+            if pattern.hits[voice] & voice_bit == 0 {
                 continue;
             }
-            let ghost = self.pattern.ghosts[voice] & voice_bit != 0;
-            let accent = self.pattern.accents[voice] & voice_bit != 0;
+            let ghost = pattern.ghosts[voice] & voice_bit != 0;
+            let accent = pattern.accents[voice] & voice_bit != 0;
             // Velocity contour follows the musical position in the
             // bar (actual step), not the rotated pattern position:
             // a hit that lands on the downbeat sounds like one.
-            let velocity = self.pattern_velocity(voice, voice_bit, step);
+            let velocity = self.pattern_velocity(pattern, voice, voice_bit, step);
             self.push_candidate(
                 candidates,
                 candidate_count,
@@ -1069,13 +1113,13 @@ impl Sequencer {
     /// -8 dB under the same step's normal hit through the
     /// 1.5-power velocity curve. An accent on the same step wins
     /// over the ghost flag.
-    fn pattern_velocity(&self, voice: usize, step_bit: u16, step: u8) -> u8 {
-        let base = self.pattern.velocities[voice] as u32;
+    fn pattern_velocity(&self, pattern: &Pattern, voice: usize, step_bit: u16, step: u8) -> u8 {
+        let base = pattern.velocities[voice] as u32;
         let mut velocity = base * ACCENT_CONTOUR_MILLI[step as usize] as u32 / 1000;
-        let accent = self.pattern.accents[voice] & step_bit != 0;
+        let accent = pattern.accents[voice] & step_bit != 0;
         if accent {
             velocity += 24;
-        } else if self.pattern.ghosts[voice] & step_bit != 0 {
+        } else if pattern.ghosts[voice] & step_bit != 0 {
             velocity = velocity * 55 / 100;
         }
         velocity.clamp(1, u8::MAX as u32) as u8
@@ -1259,13 +1303,13 @@ fn phrase_dynamics(bar: u64, step: u8, phrase: Phrase) -> PhraseDynamics {
 }
 
 /// 4-bar phrase shape (groove batch). Deterministic: statement,
-/// slight thinning, response (rotated lines), breath + fill.
+/// relaxation (sparser morph, see `morph_density`), response
+/// (rotated lines), breath + fill.
 #[derive(Clone, Copy)]
 struct Phrase {
     pair_rotation: u8,
     key_rotation: u8,
     shimmer_rotation: u8,
-    threshold_shift: i16,
     /// Bar-level velocity contour (milli-units), applied to
     /// non-boundary hits so the phrase shape is audible even at
     /// Density settings where nothing thins.
@@ -1290,7 +1334,6 @@ impl Phrase {
                 pair_rotation: 0,
                 key_rotation: 0,
                 shimmer_rotation: 0,
-                threshold_shift: 0,
                 velocity_milli: 1000,
                 offset_milli_steps: 0,
                 brightness_milli: 1000,
@@ -1303,7 +1346,6 @@ impl Phrase {
                 pair_rotation: 0,
                 key_rotation: 0,
                 shimmer_rotation: 1,
-                threshold_shift: 12,
                 velocity_milli: 940,
                 offset_milli_steps: 15,
                 brightness_milli: 950,
@@ -1320,7 +1362,6 @@ impl Phrase {
                 pair_rotation: 1,
                 key_rotation: 2,
                 shimmer_rotation: 0,
-                threshold_shift: 0,
                 velocity_milli: 1030,
                 offset_milli_steps: -20,
                 brightness_milli: 1060,
@@ -1333,7 +1374,6 @@ impl Phrase {
                 pair_rotation: 0,
                 key_rotation: 2,
                 shimmer_rotation: 3,
-                threshold_shift: 10,
                 velocity_milli: 1000,
                 offset_milli_steps: 20,
                 brightness_milli: 960,
@@ -1391,48 +1431,83 @@ fn broken_milli_steps(step: u8, voice: usize) -> i16 {
     (((step as usize * 7 + voice * 5) % 9) as i16) * 35 - 140
 }
 
-/// Build a pattern from Euclidean parameters, mapped onto the
-/// kit's voice roles. The seed rotates the decorative lines a
-/// little (deterministic variation between power cycles / pattern
-/// reseeds), instead of the old probability thinning that could
-/// delete structural hits by chance.
-fn build_pattern(kit: &SequencerKit, preset: GroovePreset) -> Pattern {
+/// Morph density for one step: Density scaled by Irama
+/// (double-time pushes hit counts up, half-time pulls them
+/// down), capped at full, then nudged by the 4-bar phrase —
+/// the relaxation bar breathes sparser, the fill bar pulls
+/// back then surges denser in its second half. This replaces
+/// the old per-hit threshold shifts: phrase breathing now
+/// adds/removes whole Euclidean hits in priority order.
+fn morph_density(bar: u64, step: u8, parameters: SequenceParameters) -> u8 {
+    let base = effective_density(parameters.density, parameters.irama).min(255) as i16;
+    let phrase_offset = match bar % 4 {
+        1 => -12,
+        3 if step >= 8 => 32,
+        3 => -24,
+        _ => 0,
+    };
+    (base + phrase_offset).clamp(0, 255) as u8
+}
+
+/// Materialize the pattern at morph density `morph`: each role
+/// takes the first k priority-order steps at its rotation,
+/// where k morphs with Density. Pure and cheap (table lookup),
+/// so the sequencer rebuilds it per step and Density changes
+/// commit continuously with no pattern reset.
+fn build_pattern(kit: &SequencerKit, spec: &PatternSpec, morph: u8) -> Pattern {
     let mut pattern = Pattern {
         hits: [0; VOICE_COUNT],
         ghosts: [0; VOICE_COUNT],
         accents: [0; VOICE_COUNT],
-        velocities: preset.velocities,
+        velocities: spec.velocities,
     };
-    let pair_union = euclidean_mask(preset.pair_hits, 0);
+    let pair_union = nested_mask(hits_for_density(spec.pair.k_max, morph), spec.pair.rotation);
     for (voice, personality) in kit.definition.voices.iter().enumerate() {
         match personality.role {
-            // Structural anchor: bar head and half-bar, accented.
+            // Structural anchor: E(2,16) at rotation 0, fixed
+            // hit count — the cycle boundary the rotated voices
+            // lean against. Density never morphs it away.
             Role::Colotomic => {
                 pattern.hits[voice] = 0x0101;
                 pattern.accents[voice] = 0x0101;
             }
             Role::Foundation => {
-                pattern.hits[voice] = euclidean_mask(preset.foundation_hits, 0);
-                pattern.accents[voice] = pattern.hits[voice] & 0x0101;
+                pattern.hits[voice] = nested_mask(
+                    hits_for_density(spec.foundation.k_max, morph),
+                    spec.foundation.rotation,
+                );
+                // Accents: the anchor hit (first to appear as
+                // Density rises) plus any hit landing on the
+                // bar/half-bar boundary.
+                pattern.accents[voice] =
+                    pattern.hits[voice] & (0x0101 | (1_u16 << spec.foundation.rotation));
             }
             // The union line, split complementarily: upper takes
             // even steps, lower odd steps. In the Kotekan template
             // the routing re-derives this from the union; in other
-            // templates each side simply plays its half.
+            // templates each side simply plays its half. Boundary
+            // hits (steps 0/8) accent whichever side owns them.
             Role::KotekanUpper => {
                 pattern.hits[voice] = pair_union & 0x5555;
                 pattern.accents[voice] = pair_union & 0x0001;
             }
             Role::KotekanLower => {
                 pattern.hits[voice] = pair_union & 0xAAAA;
+                pattern.accents[voice] = pair_union & 0x0100;
             }
             Role::Key => {
-                pattern.hits[voice] = euclidean_mask(preset.key_hits, preset.key_rotation);
-                // Odd-step key hits are ghosts; even-step hits speak.
+                pattern.hits[voice] =
+                    nested_mask(hits_for_density(spec.key.k_max, morph), spec.key.rotation);
+                // Odd-step key hits are ghosts; even-step hits
+                // speak, and the anchor hit accents.
                 pattern.ghosts[voice] = pattern.hits[voice] & 0xAAAA;
+                pattern.accents[voice] = pattern.hits[voice] & (1_u16 << spec.key.rotation);
             }
             Role::Shimmer => {
-                pattern.hits[voice] = euclidean_mask(preset.shimmer_hits, preset.shimmer_rotation);
+                pattern.hits[voice] = nested_mask(
+                    hits_for_density(spec.shimmer.k_max, morph),
+                    spec.shimmer.rotation,
+                );
                 pattern.ghosts[voice] = pattern.hits[voice];
             }
         }
@@ -1440,42 +1515,53 @@ fn build_pattern(kit: &SequencerKit, preset: GroovePreset) -> Pattern {
     pattern
 }
 
-fn materialize_preset(preset: GroovePreset, kit: &SequencerKit, seed: u32) -> Pattern {
-    // Seed-derived rotation jitter for the decorative lines only;
-    // foundation and pair line stay put so the groove's skeleton
-    // is the preset's identity.
-    let mut preset = preset;
-    preset.key_rotation += (seed % 3) as u8;
-    preset.shimmer_rotation += ((seed >> 3) % 4) as u8;
-    build_pattern(kit, preset)
-}
-
-fn generate_pattern(kit: &SequencerKit, seed: u32) -> Pattern {
-    // Seeded source: Euclidean parameters drawn from musical
-    // ranges, deterministic per seed.
-    let mut random = seed.wrapping_add(0x9E37_79B9);
-    let mut draw = |span: u32| {
-        random = next_random(random);
-        (random >> 24) % span
-    };
-    let foundation_hits = 4 + draw(2) as u8; // 4..=5
-    let pair_hits = 11 + draw(4) as u8; // 11..=14
-    let key_hits = 3 + draw(4) as u8; // 3..=6
-    let key_rotation = draw(8) as u8;
-    let shimmer_hits = 5 + draw(5) as u8; // 5..=9
-    let shimmer_rotation = draw(8) as u8;
-    build_pattern(
-        kit,
-        GroovePreset {
-            foundation_hits,
-            pair_hits,
-            key_hits,
-            key_rotation,
-            shimmer_hits,
-            shimmer_rotation,
-            velocities: [240, 216, 184, 176, 128, 112],
-        },
-    )
+/// Resolve a pattern source to Euclidean role parameters. The
+/// seed rotates the decorative lines a little (deterministic
+/// variation between power cycles / pattern reseeds); the
+/// foundation and pair rotations are the preset's identity and
+/// stay put.
+fn spec_for_source(source: PatternSource, seed: u32) -> Result<PatternSpec, SequencerError> {
+    match source {
+        PatternSource::Preset(index) => {
+            let mut spec = *PATTERN_PRESETS
+                .get(index as usize)
+                .ok_or(SequencerError::InvalidPattern)?;
+            spec.key.rotation = (spec.key.rotation + (seed % 3) as u8) % STEPS_PER_BAR;
+            spec.shimmer.rotation =
+                (spec.shimmer.rotation + ((seed >> 3) % 4) as u8) % STEPS_PER_BAR;
+            Ok(spec)
+        }
+        PatternSource::Seeded => {
+            // Euclidean parameters drawn from musical ranges,
+            // deterministic per seed. Foundation anchors come
+            // from syncopated positions only, so a seeded low
+            // voice never lands on four-on-the-floor either.
+            let mut random = seed.wrapping_add(0x9E37_79B9);
+            let mut draw = |span: u32| {
+                random = next_random(random);
+                (random >> 24) % span
+            };
+            Ok(PatternSpec {
+                foundation: RoleSpec {
+                    k_max: 5 + draw(3) as u8, // 5..=7
+                    rotation: [1, 3, 6, 9, 11, 14][draw(6) as usize],
+                },
+                pair: RoleSpec {
+                    k_max: 12 + draw(3) as u8, // 12..=14
+                    rotation: draw(8) as u8,
+                },
+                key: RoleSpec {
+                    k_max: 5 + draw(3) as u8, // 5..=7
+                    rotation: draw(16) as u8,
+                },
+                shimmer: RoleSpec {
+                    k_max: 8 + draw(3) as u8, // 8..=10
+                    rotation: draw(16) as u8,
+                },
+                velocities: [240, 216, 184, 176, 128, 112],
+            })
+        }
+    }
 }
 
 fn next_random(mut value: u32) -> u32 {
@@ -1483,32 +1569,6 @@ fn next_random(mut value: u32) -> u32 {
     value ^= value >> 17;
     value ^= value << 5;
     value
-}
-
-/// Density thinning threshold: a candidate sounds when the effective
-/// density reaches its threshold. The order is musical (groove
-/// batch): accents survive longest, then normal hits, ghosts thin
-/// first at every priority (spec 6.5) — the class bases are
-/// separated so no ghost outranks any normal hit. Within a class,
-/// lower priority and weaker bar positions thin first. Maximum is
-/// 210, so Density max passes everything and the demo density
-/// (0.85 = 216) still hears the ghost layer.
-fn density_threshold(priority: u8, ghost: bool, accent: bool, step: u8) -> u16 {
-    let priority = priority.clamp(1, 6) as u16;
-    let class_base = if ghost {
-        140
-    } else if accent {
-        10
-    } else {
-        60
-    };
-    let mut threshold = class_base + (6 - priority) * 12;
-    if step % 2 != 0 {
-        threshold += 10;
-    } else if step % 4 == 2 {
-        threshold += 4;
-    }
-    threshold
 }
 
 fn polymeter_loop_length(role: Role) -> u64 {
@@ -1528,10 +1588,10 @@ fn irama_ratio_q8(irama: u8) -> u16 {
     }
 }
 
-/// Effective density in threshold units. Irama double-time can push
-/// this past 255 (up to 510); it is deliberately not capped at u8 max
-/// so the double state still thins less at high Density settings,
-/// complementing the ornament ghost added in `process`.
+/// Effective density before the morph cap. Irama double-time can
+/// push this past 255 (up to 510); `morph_density` caps it, and
+/// the double state additionally adds an ornament ghost in
+/// `process`, so it stays audible at Density max.
 fn effective_density(density: u8, irama: u8) -> u16 {
     (density as u32 * irama_ratio_q8(irama) as u32 / 256) as u16
 }
@@ -1644,32 +1704,35 @@ mod tests {
         // thinning; ghost and normal hits were 0 dB apart. Groove
         // batch: velocity also follows the bar accent contour, so
         // the same voice speaks at different weights by position.
-        // Preset 0, seed 0x1357: key hits land on steps
-        // 0/3/7/10/13 (odd ones ghost), shimmer ghosts everywhere.
+        // Euclidean foundation batch: preset 0, seed 0x1357 puts
+        // key (rotation 6) hits on steps 0/2/6/8/10/13 (13 ghost)
+        // and shimmer (rotation 5) ghosts incl. step 5, at full
+        // morph density (the pattern cache before any step).
         let mut sequencer = sequencer(PatternSource::Preset(0), 0x1357, Template::Straight);
-        let ghost = sequencer.pattern_velocity(4, 1 << 3, 3);
-        let ghost_shimmer = sequencer.pattern_velocity(5, 1 << 5, 5);
-        let normal = sequencer.pattern_velocity(2, 1 << 2, 2);
-        let accent = sequencer.pattern_velocity(2, 1 << 0, 0);
-        // 128 * 680/1000 * 55/100 = 47; 112 * 600/1000 * 55/100 = 36;
+        let pattern = *sequencer.pattern();
+        let ghost = sequencer.pattern_velocity(&pattern, 4, 1 << 13, 13);
+        let ghost_shimmer = sequencer.pattern_velocity(&pattern, 5, 1 << 5, 5);
+        let normal = sequencer.pattern_velocity(&pattern, 2, 1 << 2, 2);
+        let accent = sequencer.pattern_velocity(&pattern, 2, 1 << 0, 0);
+        // 128 * 600/1000 * 55/100 = 41; 112 * 600/1000 * 55/100 = 36;
         // 184 * 760/1000 = 139; 184 * 1000/1000 + 24 = 208.
-        assert_eq!(ghost, 47);
+        assert_eq!(ghost, 41);
         assert_eq!(ghost_shimmer, 36);
         assert_eq!(normal, 139);
         assert_eq!(accent, 208);
         assert!(ghost < normal && normal < accent);
         // Through the 1.5-power velocity curve, ghost sits roughly
-        // 15 dB under accent: (47/208)^1.5 = 0.107.
+        // 13 dB under accent: (41/208)^1.5 = 0.087.
         let ratio = (ghost as f32 / accent as f32).powf(1.5);
         assert!((0.05..0.2).contains(&ratio), "ghost/accent ratio={ratio}");
         // The emitted events carry the ghost velocity too.
-        let events = sequencer.process(event(0, 3), params(255, 0, 0)).unwrap();
+        let events = sequencer.process(event(0, 13), params(255, 0, 0)).unwrap();
         let voice4 = events
             .as_slice()
             .iter()
-            .find(|event| event.voice == 4)
-            .expect("voice 4 hits step 3");
-        assert_eq!(voice4.velocity, 47);
+            .find(|event| event.voice == 4 && event.gate_scale_milli == 1000)
+            .expect("voice 4 hits step 13");
+        assert_eq!(voice4.velocity, 41);
     }
 
     #[test]
@@ -1752,8 +1815,13 @@ mod tests {
                 params(0, 1, 255),
             )
             .unwrap();
-        assert_eq!(before_reset.as_slice().len(), 1);
-        assert_eq!(before_reset.as_slice()[0].voice, 5);
+        // Euclidean foundation batch: at Density 0 the colotomic
+        // anchor (voice 0, steps 0/8) still sounds alongside the
+        // boundary hierarchy — boundary voices survive Density
+        // (spec 4.4.1) instead of thinning away.
+        assert_eq!(before_reset.as_slice().len(), 2);
+        assert!(before_reset.as_slice().iter().any(|item| item.voice == 5));
+        assert!(before_reset.as_slice().iter().any(|item| item.voice == 0));
 
         clock.reset(60_000).unwrap();
         assert!(clock.poll(60_000).unwrap().is_none());
@@ -1981,7 +2049,7 @@ mod tests {
     fn broken_adds_odd_step_ghosts_and_polymeter_drifts() {
         let mut broken = sequencer(PatternSource::Preset(0), 0x1357, Template::Broken);
         let mut straight = sequencer(PatternSource::Preset(0), 0x1357, Template::Straight);
-        let mut count = |seq: &mut Sequencer| {
+        let count = |seq: &mut Sequencer| {
             (0..STEPS_PER_BAR)
                 .map(|step| {
                     seq.process(event(0, step), params(255, 0, 0))
@@ -2006,7 +2074,10 @@ mod tests {
                         .unwrap()
                         .as_slice()
                         .iter()
-                        .any(|item| item.voice == 4)
+                        // Main hits only: flam ornaments (shorter
+                        // gate) precede accents by hash and would
+                        // blur the loop-phase comparison.
+                        .any(|item| item.voice == 4 && item.gate_scale_milli == 1000)
                 })
                 .collect::<Vec<_>>()
         };
@@ -2044,19 +2115,85 @@ mod tests {
     }
 
     #[test]
-    fn ghosts_thin_before_normal_hits_at_every_priority() {
-        for ghost_priority in 1..=6 {
-            for normal_priority in 1..=6 {
-                for step in [0_u8, 1] {
-                    assert!(
-                        density_threshold(ghost_priority, true, false, step)
-                            > density_threshold(normal_priority, false, false, step),
-                        "ghost p{ghost_priority} vs normal p{normal_priority} step {step}"
+    fn density_morph_nests_hits_and_never_four_on_the_floor() {
+        // Euclidean foundation batch (replaces the old
+        // threshold-thinning order test): Density morphs each
+        // role's Euclidean hit count, hits nesting in priority
+        // order — raising Density only adds, lowering removes
+        // last-added first — and the foundation never covers all
+        // four beats at any density, preset, or seed.
+        for source in [
+            PatternSource::Preset(0),
+            PatternSource::Preset(1),
+            PatternSource::Seeded,
+        ] {
+            for seed in [0_u32, 0x1357, 0xABCD_EF01] {
+                let seq = sequencer(source, seed, Template::Kotekan);
+                let mut previous = build_pattern(&seq.kit, &seq.spec, 0);
+                // Density 0: only the colotomic anchor remains.
+                assert_eq!(previous.hits[0], 0x0101, "{source:?} seed={seed:#x}");
+                for voice in 1..VOICE_COUNT {
+                    assert_eq!(previous.hits[voice], 0, "{source:?} voice={voice}");
+                }
+                for morph in 1..=u8::MAX {
+                    let pattern = build_pattern(&seq.kit, &seq.spec, morph);
+                    for voice in 0..VOICE_COUNT {
+                        assert_eq!(
+                            pattern.hits[voice] & previous.hits[voice],
+                            previous.hits[voice],
+                            "{source:?} seed={seed:#x} morph={morph} voice={voice} not nested"
+                        );
+                        assert!(
+                            pattern.hits[voice].count_ones() >= previous.hits[voice].count_ones(),
+                            "{source:?} morph={morph} voice={voice} count fell"
+                        );
+                    }
+                    // Foundation (voice 1 in every kit) never
+                    // plays all four beats.
+                    assert_ne!(
+                        pattern.hits[1] & 0x1111,
+                        0x1111,
+                        "{source:?} seed={seed:#x} morph={morph} four-on-the-floor"
                     );
+                    previous = pattern;
                 }
             }
         }
-        assert!(density_threshold(1, true, false, 1) <= 255);
+        // Preset 0 at demo density (0.85 = 216): foundation k=5
+        // on steps 1/5/8/11/13 — syncopated support, half-bar
+        // anchor, no downbeat (the colotomic voice owns it).
+        let seq = sequencer(PatternSource::Preset(0), 0x1357, Template::Kotekan);
+        let demo = build_pattern(&seq.kit, &seq.spec, 216);
+        let foundation_steps: Vec<u8> = (0..16)
+            .filter(|step| demo.hits[1] & (1_u16 << step) != 0)
+            .collect();
+        assert_eq!(foundation_steps, [1, 5, 8, 11, 13]);
+        // Hit counts at the sweep densities used in the demo
+        // renders (0.15 / 0.5 / 0.85): sparse to full.
+        for (morph, expected) in [
+            (38_u8, [2_u32, 1, 2, 1, 1]),
+            (128, [2, 3, 7, 3, 5]),
+            (216, [2, 5, 12, 5, 8]),
+        ] {
+            let pattern = build_pattern(&seq.kit, &seq.spec, morph);
+            let counts = [
+                pattern.hits[0].count_ones(),
+                pattern.hits[1].count_ones(),
+                (pattern.hits[2] | pattern.hits[3]).count_ones(),
+                pattern.hits[4].count_ones(),
+                pattern.hits[5].count_ones(),
+            ];
+            assert_eq!(counts, expected, "morph={morph}");
+        }
+        // Morph commits continuously: the next processed step
+        // already reflects a Density change, no reset needed.
+        let mut seq = sequencer(PatternSource::Preset(0), 0x1357, Template::Kotekan);
+        seq.process(event(0, 0), params(0, 0, 0)).unwrap();
+        let sparse = seq.pattern().hits;
+        seq.process(event(0, 1), params(255, 0, 0)).unwrap();
+        let full = seq.pattern().hits;
+        assert!(full[1].count_ones() > sparse[1].count_ones());
+        assert_eq!(full[1] & sparse[1], sparse[1]);
     }
 
     #[test]
@@ -2085,21 +2222,69 @@ mod tests {
     }
 
     #[test]
-    fn euclidean_masks_spread_hits_and_rotate() {
-        // E(13,16): gaps at 1, 6, 11 — air after the downbeat.
-        assert_eq!(euclidean_mask(13, 0).count_ones(), 13);
-        for gap in [1_u16, 6, 11] {
-            assert_eq!(euclidean_mask(13, 0) & (1 << gap), 0, "gap {gap}");
-        }
-        assert_ne!(euclidean_mask(13, 0) & 1, 0, "downbeat hit");
-        // E(5,16) = 0, 4, 7, 10, 13; rotation moves every hit.
-        assert_eq!(euclidean_mask(5, 0), 0b0010_0100_1001_0001);
-        assert_eq!(euclidean_mask(5, 2), 0b1001_0010_0100_0100);
-        assert_eq!(euclidean_mask(4, 0), 0x1111);
-        assert_eq!(euclidean_mask(0, 0), 0);
-        assert_eq!(euclidean_mask(16, 0), 0xFFFF);
+    fn nested_masks_are_near_euclidean_for_every_hit_count() {
+        // Euclidean foundation batch (replaces exact E(k,16)
+        // masks): priority-order prefixes nest and stay
+        // near-Euclidean — largest gap at most ceil(16/k)+1,
+        // smallest at least floor(16/k)-1 — at any rotation.
+        assert_eq!(nested_mask(0, 0), 0);
+        assert_eq!(nested_mask(16, 0), 0xFFFF);
+        // k=3 is a tresillo shape (gaps 7/5/4 from the anchor).
+        assert_eq!(nested_mask(3, 0), (1 << 0) | (1 << 7) | (1 << 12));
+        // Rotation moves every hit; counts are exact.
         for hits in 0..=16_u8 {
-            assert_eq!(euclidean_mask(hits, 3).count_ones(), hits as u32);
+            for rotation in [0_u8, 1, 5, 15] {
+                assert_eq!(nested_mask(hits, rotation).count_ones(), hits as u32);
+            }
+            if hits >= 2 {
+                assert_eq!(
+                    nested_mask(hits, 3),
+                    nested_mask(hits, 0).rotate_left(3),
+                    "hits={hits}"
+                );
+            }
+        }
+        // Nesting: each prefix contains the previous one.
+        for hits in 1..16_u8 {
+            assert_eq!(
+                nested_mask(hits + 1, 2) & nested_mask(hits, 2),
+                nested_mask(hits, 2),
+                "hits={hits}"
+            );
+        }
+        // Gap bounds across the density sweep's hit counts.
+        for hits in 2..16_u8 {
+            let mask = nested_mask(hits, 0);
+            let steps: Vec<i32> = (0..16).filter(|step| mask & (1_u16 << step) != 0).collect();
+            let gaps: Vec<i32> = steps
+                .iter()
+                .enumerate()
+                .map(|(index, step)| {
+                    let next = steps[(index + 1) % steps.len()];
+                    (next - step).rem_euclid(16)
+                })
+                .collect();
+            let ideal_ceil = (16 + hits as i32 - 1) / hits as i32;
+            let ideal_floor = 16 / hits as i32;
+            assert!(
+                *gaps.iter().max().unwrap() <= ideal_ceil + 1,
+                "hits={hits} gaps={gaps:?}"
+            );
+            assert!(
+                *gaps.iter().min().unwrap() >= (ideal_floor - 1).max(1),
+                "hits={hits} gaps={gaps:?}"
+            );
+        }
+        // Density-to-k mapping is monotonic and exact at ends.
+        for k_max in [6_u8, 9, 14] {
+            assert_eq!(hits_for_density(k_max, 0), 0);
+            assert_eq!(hits_for_density(k_max, 255), k_max);
+            let mut previous = 0;
+            for morph in 0..=u8::MAX {
+                let hits = hits_for_density(k_max, morph);
+                assert!(hits >= previous, "k_max={k_max} morph={morph}");
+                previous = hits;
+            }
         }
     }
 
@@ -2110,18 +2295,30 @@ mod tests {
             PatternSource::Preset(1),
             PatternSource::Seeded,
         ] {
-            let mut seq = sequencer(source, 0x1357, Template::Kotekan);
+            let seq = sequencer(source, 0x1357, Template::Kotekan);
             let pattern = seq.pattern();
-            // Colotomic anchored, foundation on the downbeat.
+            // Colotomic anchored on steps 0/8; the foundation is
+            // rotated off the beats (euclidean foundation batch:
+            // no four-on-the-floor, anchor at its rotation).
             assert_eq!(pattern.hits[0], 0x0101, "{source:?}");
-            assert_ne!(pattern.hits[1] & 1, 0, "{source:?}");
-            // The pair union has air in it (was all 16 steps) and
-            // the two sides never collide.
+            assert_ne!(pattern.hits[1] & 0x1111, 0x1111, "{source:?}");
+            assert_ne!(
+                pattern.hits[1] & (1_u16 << seq.spec.foundation.rotation),
+                0,
+                "{source:?} foundation anchor missing"
+            );
+            // The pair union has air in it (was all 16 steps), the
+            // two sides never collide, and the union is exactly
+            // the rotated nested mask at full morph density.
             let union = pattern.hits[2] | pattern.hits[3];
             assert!(union.count_ones() < 16, "{source:?} union has no gaps");
             assert!(union.count_ones() >= 11, "{source:?} union too sparse");
             assert_eq!(pattern.hits[2] & pattern.hits[3], 0, "{source:?}");
-            assert_ne!(union & 1, 0, "{source:?} pair misses downbeat");
+            assert_eq!(
+                union,
+                nested_mask(seq.spec.pair.k_max, seq.spec.pair.rotation),
+                "{source:?} union not the rotated Euclidean line"
+            );
         }
         // Presets differ from each other; seed rotates decoration.
         let a = sequencer(PatternSource::Preset(0), 0x1357, Template::Kotekan);
@@ -2336,18 +2533,24 @@ mod tests {
         assert!(contour(4) > contour(2));
         assert!(contour(2) > contour(1));
         assert!(contour(14) > contour(13));
-        // And it reaches emitted velocities: foundation downbeat
-        // speaks louder than its beat-2 hit.
-        let mut velocity_at = |step: u8| {
+        // And it reaches emitted velocities. Euclidean
+        // foundation batch: the foundation is rotated off the
+        // beats (preset 0 hits steps 1/3/5/8/11/13 at full
+        // density, none on steps 0/4), so compare its half-bar
+        // accent against an offbeat hit, and the colotomic
+        // downbeat against its half-bar.
+        let mut velocity_at = |voice: u8, step: u8| {
             seq.process(event(0, step), params(255, 0, 0))
                 .unwrap()
                 .as_slice()
                 .iter()
-                .find(|item| item.voice == 1)
+                .find(|item| item.voice == voice && item.gate_scale_milli == 1000)
                 .map(|item| item.velocity)
         };
-        assert!(velocity_at(0) > velocity_at(4));
-        assert!(velocity_at(4) > velocity_at(12) || velocity_at(8) > velocity_at(4));
+        assert_eq!(velocity_at(1, 0), None, "foundation on downbeat");
+        assert_eq!(velocity_at(1, 4), None, "foundation on beat 2");
+        assert!(velocity_at(1, 8) > velocity_at(1, 5));
+        assert!(velocity_at(0, 0) > velocity_at(0, 8));
     }
 
     #[test]
