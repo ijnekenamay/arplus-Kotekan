@@ -365,7 +365,6 @@ impl Sequencer {
             .checked_mul(STEPS_PER_BAR as u64)
             .and_then(|bar_start| bar_start.checked_add(clock_event.step as u64))
             .ok_or(SequencerError::TimeOverflow)?;
-        let step_bit = 1_u16 << clock_event.step;
         let mut candidates = [CandidateEvent::EMPTY; MAX_EVENTS_PER_STEP];
         let mut candidate_count = 0;
         let scene_mask = self.kit.scene_masks[parameters.scene_index as usize];

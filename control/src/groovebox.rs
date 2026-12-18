@@ -435,6 +435,7 @@ impl GrooveboxController {
     /// and audible (subdivision ornament ghosts) instead of the
     /// clock code being test-only (review K-7). Takes effect at
     /// the next bar head, per the clock engine.
+    #[allow(dead_code)] // panel UI arrives with the India slice (Phase 12)
     pub fn set_subdivisions_per_step(&mut self, subdivisions: u32) -> bool {
         match self.clock.as_mut() {
             Some(clock) => clock.set_subdivisions_per_step(subdivisions).is_ok(),

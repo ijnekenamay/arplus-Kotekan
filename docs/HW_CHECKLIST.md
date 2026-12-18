@@ -75,15 +75,22 @@ with every result.
     Width; verify TONE CV calibration still works and remains stored.
 14. Verify GROUP changes only at the next bar head and SCALE still cycles
     scale groups. Note: culture linkage is not implemented yet — every
-    group plays the Metal kit. Verify ARP cycles all eight template
-    slots (slots 3/4/7/8 are stubs).
+    group plays the Metal kit. Verify ARP cycles the six implemented
+    template slots (Straight/Wobble/Broken/Polymeter/Kotekan/Colotomic;
+    reserved 7/8 are skipped) and the LED row shows the slot number for
+    about half a second after each press. Audition Broken odd-step
+    ghosts and Polymeter phase drift (Key voice realigns after 9 bars).
 15. Verify LEDs show voice activity and decaying tails, pending-switch
     blinking, confirmation flash, and the existing long-press value
     display. (LEDs are binary; no brightness levels or silhouette yet.)
-16. With Gesture selected, verify Irama density changes only at bar
-    heads, alternates between half and double, and repeated pulses
-    before a boundary do not create an immediate step or leave a stuck
-    state. Confirm non-Metal culture selections do nothing.
+16. With Gesture selected, verify Irama cycles unity -> double -> half
+    -> unity at bar heads only, double-time is audible even at Density
+    maximum (ornament ghost), and repeated pulses before a boundary
+    advance multiple states without an immediate step or stuck state.
+    Confirm non-Metal culture selections do nothing. Also verify
+    Scene/Pattern pots do not flicker near boundaries, Pattern changes
+    commit at the next bar head, and turning Tune/Material/Strike while
+    a voice rings bends it without clicks (batch 8).
 17. Compare both `OMBAK_FROM_MATERIAL` compile-time settings at matched
     macro values. Record the selected mode and listening notes before
     making it the default.
