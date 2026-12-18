@@ -641,3 +641,18 @@ three recommended parameters as a separate batch.
   (density) up, STRINGS (scene) sweep, first pulse anchors
   bar head only, sound from second pulse; LED 6 flash per
   pulse proves reception.
+
+- [fact] Hardware round 5 (2026-12-18): round-4 bin confirmed;
+  panel alive without clock (LEDs all but top two = voice
+  activity/preview, lock/window off), clock into TRIGGER froze
+  panel + loud beep, clock into BURST INPUT sounded per pulse
+  (audio-in external excitation, not clock). Jack map: TRIGGER
+  = GATE_IN_2/PG14/gates[1], RS/NX = GATE_IN_1/PG13/gates[0],
+  BURST = audio in L. Fixes: input task priority 2->4 (above
+  audio/control 3), snapshot coalescing with gate OR, fail-safe
+  ExternalExcitationGate (stable+transient+DC-block+0.5 gain),
+  sympathy/external wake thresholds, modal slew + ring-buffer
+  interpolation fast paths (host kit-6 1377->1086 ns/sample,
+  legacy 223), max 8 trigger applications/block, clamp 0.5.
+  New bin 109,688 B SHA-256 98aee7ae28e8d48663643b6604e92580dde582e38449a18c57f291f32c4d2c62. Load 109,684/122,880,
+  stack gate OK. Hardware retest pending; turn volume down.

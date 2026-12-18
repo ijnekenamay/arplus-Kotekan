@@ -6,6 +6,23 @@ backwards compatibility.
 
 ## Unreleased
 
+* Kotekan: hardware round 5 — with the round-4 image the panel
+  was alive without clock, but inserting clock froze it with a
+  loud beep; clock into BURST INPUT sounded per pulse (external
+  excitation path alive, BURST is audio in, not a clock input).
+  Fixes: input sampling task raised above audio/control so pots/
+  buttons/clock can never starve; queued input snapshots are
+  coalesced (newest pots/buttons/CVs, gate levels OR-ed) instead
+  of running the controller up to 8x per tick; BURST excitation
+  is fail-safe gated (stable patched detection + transient level
+  + DC block + reduced gain) so probe normalling / sustained
+  levels cannot ring voice 0 as a beep; sympathy/external
+  injection no longer wakes rested voices below audibility;
+  modal coefficient slew and delay interpolation fast paths
+  (host kit-6 bench ~1377 -> ~1086 ns/sample); at most 8 trigger
+  applications per audio block; output clamp tightened to 0.5.
+  New `kotekan-groovebox.bin` (109,688 bytes).
+
 * Kotekan: hardware round 4 — firmware booted but clock input
   produced no sound. Short Eurorack trigger pulses (1-2 ms) were
   swallowed twice over: the 4-sample majority gate debouncer at

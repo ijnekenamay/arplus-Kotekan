@@ -1066,6 +1066,92 @@ impl From<PercussionError> for Error {
     }
 }
 
+/// Fail-safe gate for continuous BURST INPUT excitation.
+///
+/// The panel probe decides "nothing patched" by detecting its own
+/// normalling sequence in the audio input. If that detection ever
+/// fails (audio overrun repeating stale RX halves is enough), the
+/// unpatched input carries the probe square wave, and injecting it
+/// continuously rings voice 0 as a loud sustained beep while the
+/// sympathy bus wakes every voice (2026-12-18 hardware round 5:
+/// loud beep, dead knobs/clock, clock into BURST reacted).
+/// Injection therefore requires all of: probe reporting a patched
+/// input continuously for ~50 ms, a real signal level above a
+/// noise floor, and it passes through a DC blocker at reduced
+/// gain. A sustained level alone (probe/DC) decays out of the
+/// envelope follower's transient window and stops injecting.
+pub struct ExternalExcitationGate {
+    stable_blocks: u32,
+    envelope: f32,
+    slow_envelope: f32,
+    dc: f32,
+    open: bool,
+}
+
+impl Default for ExternalExcitationGate {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ExternalExcitationGate {
+    /// Blocks (64 samples) of continuous "patched" before opening.
+    const STABLE_BLOCKS: u32 = 75;
+    /// Minimum block peak for a plausible patched signal.
+    const LEVEL_FLOOR: f32 = 0.02;
+    /// Injection gain relative to the raw input sample.
+    const GAIN: f32 = 0.5;
+
+    pub fn new() -> Self {
+        Self {
+            stable_blocks: 0,
+            envelope: 0.0,
+            slow_envelope: 0.0,
+            dc: 0.0,
+            open: false,
+        }
+    }
+
+    /// Decide injection for one audio block from its left-input
+    /// peak and the probe's patched report. Call once per block
+    /// before rendering it.
+    pub fn update_block(&mut self, input_connected: bool, block_peak: f32) -> bool {
+        if input_connected {
+            self.stable_blocks = self.stable_blocks.saturating_add(1);
+        } else {
+            self.stable_blocks = 0;
+        }
+        let peak = if block_peak.is_finite() {
+            block_peak.abs()
+        } else {
+            0.0
+        };
+        // Fast envelope tracks transients; slow envelope tracks a
+        // sustained level. Injection needs a transient above the
+        // sustained floor, so a steady probe square / DC offset
+        // cannot keep the gate open.
+        self.envelope = peak.max(self.envelope * 0.90);
+        self.slow_envelope += (peak - self.slow_envelope) * 0.01;
+        self.open = self.stable_blocks >= Self::STABLE_BLOCKS
+            && self.envelope > Self::LEVEL_FLOOR
+            && self.envelope > self.slow_envelope * 1.5;
+        self.open
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.open
+    }
+
+    /// DC-block and scale one input sample for injection.
+    pub fn process_sample(&mut self, sample: f32) -> f32 {
+        if !sample.is_finite() {
+            return 0.0;
+        }
+        self.dc += (sample - self.dc) * 0.0013;
+        (sample - self.dc) * Self::GAIN
+    }
+}
+
 /// A fixed six-voice engine. Kit changes replace data, not the public API.
 pub struct KitEngine<'a, const MODES: usize = 6> {
     voices: [Percussion<MODES>; VOICE_COUNT],
@@ -1473,21 +1559,24 @@ impl<'a, const MODES: usize> KitEngine<'a, MODES> {
             bridge_output = 0.0;
         }
         let bridge_output = bridge_output.clamp_f32(-1.0, 1.0);
-        for index in 0..VOICE_COUNT {
-            if !self.voices[index].is_receptive() {
-                continue;
+        // Bus noise floor: below this, do not wake rested voices.
+        if bridge_output.abs() >= 2.0e-5 {
+            for index in 0..VOICE_COUNT {
+                if !self.voices[index].is_receptive() {
+                    continue;
+                }
+                // Return gate: the last struck voice's harmonic
+                // relation to this receiver. Inharmonic receivers hear
+                // only the floor coupling; octave/fifth relations ring.
+                let coupling = if self.last_struck >= 0 {
+                    self.sympathy_coupling[self.last_struck as usize][index]
+                } else {
+                    1.0
+                };
+                self.voices[index].inject_sympathy(
+                    bridge_output * self.sympathy_sends[index] * BUS_RETURN_GAIN * coupling,
+                );
             }
-            // Return gate: the last struck voice's harmonic
-            // relation to this receiver. Inharmonic receivers hear
-            // only the floor coupling; octave/fifth relations ring.
-            let coupling = if self.last_struck >= 0 {
-                self.sympathy_coupling[self.last_struck as usize][index]
-            } else {
-                1.0
-            };
-            self.voices[index].inject_sympathy(
-                bridge_output * self.sympathy_sends[index] * BUS_RETURN_GAIN * coupling,
-            );
         }
 
         let mid = (left + right) * 0.5;
@@ -1905,6 +1994,36 @@ mod tests {
             }),
             Err(Error::InvalidTuning)
         );
+    }
+
+    #[test]
+    fn external_gate_rejects_unpatched_and_sustained_levels() {
+        // Unpatched (probe detected): never opens, any level.
+        let mut gate = ExternalExcitationGate::new();
+        for _ in 0..200 {
+            assert!(!gate.update_block(false, 0.9));
+        }
+        // Patched but sustained steady level (probe square / DC
+        // misdetection): transient window closes it again.
+        let mut gate = ExternalExcitationGate::new();
+        let mut opened = false;
+        for _ in 0..400 {
+            opened = gate.update_block(true, 0.5);
+        }
+        assert!(!opened, "sustained level must not keep gate open");
+        // Patched with percussive transients: opens on hits.
+        let mut gate = ExternalExcitationGate::new();
+        for _ in 0..100 {
+            gate.update_block(true, 0.0);
+        }
+        assert!(gate.update_block(true, 0.8));
+        // DC is blocked and gain is reduced.
+        let mut gate = ExternalExcitationGate::new();
+        let mut out = 0.0;
+        for _ in 0..20_000 {
+            out = gate.process_sample(0.8);
+        }
+        assert!(out.abs() < 0.01);
     }
 
     #[test]

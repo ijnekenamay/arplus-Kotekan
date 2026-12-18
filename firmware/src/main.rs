@@ -29,7 +29,7 @@ mod app {
     #[cfg(feature = "groovebox")]
     use arplus_control::{GrooveboxControlOutput, ScheduledTrigger, TriggerSnapshot};
     #[cfg(feature = "groovebox")]
-    use arplus_dsp::kit::{KitEngine, MacroValues, METAL_KIT};
+    use arplus_dsp::kit::{ExternalExcitationGate, KitEngine, MacroValues, METAL_KIT};
     use arplus_dsp::Attributes as DspAttributes;
     #[cfg(feature = "groovebox")]
     use arplus_dsp::ClampF32;
@@ -137,6 +137,7 @@ mod app {
         engine: KitEngine<'static, 6>,
         pending: [PendingTrigger; MAX_PENDING_TRIGGERS],
         pending_len: usize,
+        external_gate: ExternalExcitationGate,
         sample_cursor: u64,
         last_activity_tick: u64,
     }
@@ -218,9 +219,27 @@ mod app {
             random: &mut RandomGenerator,
             input_connected: bool,
         ) {
+            // Fail-safe external excitation gate (see
+            // ExternalExcitationGate): never inject the probe
+            // normalling signal or a sustained DC/square level.
+            let block_peak = buffer
+                .iter()
+                .map(|sample| sample.0.abs())
+                .fold(0.0_f32, f32::max);
+            let external_open = self.external_gate.update_block(input_connected, block_peak);
+            // Degradation guard: applying a trigger runs kit/
+            // tuning/macro setters plus exciter fill; cap how many
+            // land in one block so a trigger flood can never blow
+            // the block budget and freeze the panel (excess stays
+            // queued for the next block, ~0.67 ms later).
+            let mut applied_triggers = 0_usize;
             for (offset, sample) in buffer.iter_mut().enumerate() {
                 let current_sample = self.sample_cursor + offset as u64;
-                while self.pending_len > 0 && self.pending[0].trigger.sample <= current_sample {
+                while applied_triggers < 8
+                    && self.pending_len > 0
+                    && self.pending[0].trigger.sample <= current_sample
+                {
+                    applied_triggers += 1;
                     let pending = self.pending[0];
                     let trigger = pending.trigger;
                     let snapshot = pending.snapshot;
@@ -263,8 +282,9 @@ mod app {
                 // wave at boot (and stale RX halves under overrun
                 // can re-trigger misdetection). Only inject after
                 // the first half second.
-                if input_connected && self.sample_cursor > (SAMPLE_RATE / 2) as u64 {
-                    self.engine.inject_external_excitation(sample.0);
+                if external_open && self.sample_cursor > (SAMPLE_RATE / 2) as u64 {
+                    let excitation = self.external_gate.process_sample(sample.0);
+                    self.engine.inject_external_excitation(excitation);
                 }
                 *sample = self.engine.next_sample();
             }
@@ -327,7 +347,7 @@ mod app {
         }
         #[cfg(not(feature = "diag-muted"))]
         {
-            const LIMIT: f32 = 0.7;
+            const LIMIT: f32 = 0.5;
             for sample in buffer.iter_mut() {
                 sample.0 = if sample.0.is_finite() {
                     sample.0.clamp(-LIMIT, LIMIT)
@@ -455,6 +475,10 @@ mod app {
                 );
             }
             core::ptr::write(core::ptr::addr_of_mut!((*slot).pending_len), 0);
+            core::ptr::write(
+                core::ptr::addr_of_mut!((*slot).external_gate),
+                ExternalExcitationGate::new(),
+            );
             core::ptr::write(core::ptr::addr_of_mut!((*slot).sample_cursor), 0);
             core::ptr::write(core::ptr::addr_of_mut!((*slot).last_activity_tick), 0);
         }
@@ -657,7 +681,11 @@ mod app {
             control_input_interface,
             control_input_snapshot_producer,
         ],
-        priority = 2,
+        // Above audio/control (3): sampling is cheap (1 kHz ADC +
+        // gate reads) and must never starve, or pots/buttons/clock
+        // all appear dead while audio keeps running (2026-12-18
+        // hardware round 5).
+        priority = 4,
     )]
     fn input_collection_loop(cx: input_collection_loop::Context) {
         let control_input_interface = cx.local.control_input_interface;
@@ -708,12 +736,28 @@ mod app {
         {
             controller.set_voice_activity(activity);
         }
-        // Process every queued snapshot, not just the latest:
-        // gate edges live in individual snapshots, and
-        // dequeue_last would discard a short clock pulse that
-        // rose and fell between two control ticks
-        // (2026-12-18 hardware: clock in, no sound).
+        // Coalesce queued snapshots into one application: pots/
+        // buttons/CVs from the newest, gate levels OR-ed across
+        // the backlog so a short clock pulse that rose and fell
+        // between control ticks still registers its edge
+        // (2026-12-18 hardware: clock in, no sound), without
+        // running the full controller up to 8x per tick under
+        // backlog (which starved input sampling, round 5).
+        let mut merged_snapshot = None;
         while let Some(snapshot) = control_input_snapshot_consumer.dequeue() {
+            match &mut merged_snapshot {
+                None => merged_snapshot = Some(snapshot),
+                Some(merged) => {
+                    let gates = [
+                        merged.gates[0] || snapshot.gates[0],
+                        merged.gates[1] || snapshot.gates[1],
+                    ];
+                    *merged = snapshot;
+                    merged.gates = gates;
+                }
+            }
+        }
+        if let Some(snapshot) = merged_snapshot {
             let result = controller.apply_input_snapshot(snapshot, audio_sample_cursor());
             if let Some(save) = result.save {
                 let _ = save_producer.enqueue(save);

@@ -57,6 +57,19 @@ impl RingBuffer {
     }
 
     pub fn peek_interpolated(&self, relative_index: f32) -> f32 {
+        // Fast path for the audio hot loop: delay positions are
+        // always positive, and three libm calls per voice per
+        // sample (floor/ceil/modf) were a measurable ISR cost.
+        if relative_index >= 0.0 && relative_index.is_finite() {
+            let index_a = relative_index as usize;
+            let fract = relative_index - index_a as f32;
+            let a = self.peek(index_a);
+            if fract == 0.0 {
+                return a;
+            }
+            let b = self.peek(index_a + 1);
+            return a + (b - a) * fract;
+        }
         let index_a = libm::floorf(relative_index) as usize;
         let a = self.peek(index_a);
 

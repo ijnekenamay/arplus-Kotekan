@@ -373,6 +373,19 @@ impl ModalMode {
         // keeps the stability margin of the target pair.
         const SLEW: f32 = 0.002;
         const SNAP: f32 = 0.000_06;
+        // Settled fast path (the steady state while ringing):
+        // coefficients already at targets, which satisfy the
+        // stability invariant by construction.
+        if self.coefficient == self.target_coefficient
+            && self.radius_squared == self.target_radius_squared
+            && self.input_gain == self.target_input_gain
+        {
+            let output = self.coefficient * self.y1 - self.radius_squared * self.y2
+                + self.input_gain * input;
+            self.y2 = self.y1;
+            self.y1 = output;
+            return output;
+        }
         if (self.target_coefficient - self.coefficient).abs() <= SNAP
             && (self.target_radius_squared - self.radius_squared).abs() <= SNAP
         {
@@ -1243,12 +1256,14 @@ impl<const MODES: usize> Percussion<MODES> {
             .write(loop_sample + excitation + self.excitation_lp * 1.9);
         self.previous_delayed = delayed;
 
-        for (gain, target) in self
-            .mode_gains
-            .iter_mut()
-            .zip(self.mode_gain_targets.iter())
-        {
-            *gain += (*target - *gain) * 0.002;
+        if self.mode_gains != self.mode_gain_targets {
+            for (gain, target) in self
+                .mode_gains
+                .iter_mut()
+                .zip(self.mode_gain_targets.iter())
+            {
+                *gain += (*target - *gain) * 0.002;
+            }
         }
         let modal = self
             .modes
@@ -1280,12 +1295,14 @@ impl<const MODES: usize> Percussion<MODES> {
         // Fixed per-kit lowpass: the kit's spectral fingerprint.
         // Coefficients slew (~5 ms) so kit switches glide instead
         // of clicking.
-        for (coeff, target) in self
-            .filter_coeffs
-            .iter_mut()
-            .zip(self.filter_coeff_targets.iter())
-        {
-            *coeff += (*target - *coeff) * 0.002;
+        if self.filter_coeffs != self.filter_coeff_targets {
+            for (coeff, target) in self
+                .filter_coeffs
+                .iter_mut()
+                .zip(self.filter_coeff_targets.iter())
+            {
+                *coeff += (*target - *coeff) * 0.002;
+            }
         }
         let [b0, b1, b2, a1, a2] = self.filter_coeffs;
         let output = b0 * unfiltered + b1 * self.filter_state[0] + b2 * self.filter_state[1]
@@ -1432,9 +1449,13 @@ impl<const MODES: usize> Percussion<MODES> {
         // Clamp is a safety net against loop-gain surprises, not the
         // level-setting mechanism (that is `sympathy_scale`).
         let injection = (sample * self.sympathy_scale).clamp_f32(-0.05, 0.05);
-        if injection != 0.0 {
-            self.rested = false;
+        // Below audibility, do not wake a rested voice: waking all
+        // six voices on bus noise defeats the idle fast path and
+        // can saturate the audio ISR (2026-12-18 hardware).
+        if injection.abs() < 2.0e-6 {
+            return;
         }
+        self.rested = false;
         self.excitation[self.excitation_index] += injection;
     }
 
@@ -1452,9 +1473,10 @@ impl<const MODES: usize> Percussion<MODES> {
             injection *= self.external_budget / self.external_budget_state;
         }
         self.external_budget_state += injection.abs();
-        if injection != 0.0 {
-            self.rested = false;
+        if injection.abs() < 2.0e-6 {
+            return;
         }
+        self.rested = false;
         self.excitation[self.excitation_index] += injection;
     }
 

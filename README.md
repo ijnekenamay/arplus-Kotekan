@@ -64,9 +64,9 @@ make flash-dfu-groovebox   # flash groovebox firmware via DFU
 
 A prebuilt groovebox image for the Daisy Patch SM is committed at the
 repository root: [`kotekan-groovebox.bin`](kotekan-groovebox.bin)
-(109,600 bytes, built 2026-12-18 with the `groovebox` feature only;
+(109,688 bytes, built 2026-12-18 with the `groovebox` feature only;
 SHA-256
-`2c4cb3b3d993a4e0be5c8a46b72607ff68aeb834fb4b284db78cc667f81929aa`).
+`98aee7ae28e8d48663643b6604e92580dde582e38449a18c57f291f32c4d2c62`).
 Flash it to internal flash at `0x08000000`, e.g. via DFU:
 `dfu-util -a 0 -s 0x08000000:leave -D kotekan-groovebox.bin -d ,0483:df11`,
 or rebuild and flash in one step with `make flash-groovebox` /
@@ -85,6 +85,14 @@ The sequencer itself needs an external click on the TRIGGER jack
 clock). Each received pulse flashes the second-from-right panel
 LED briefly, so clock reception is visible before any sound. A USER LED stuck on means init died; repeating double
 flash = panic, triple flash = HardFault.
+
+Jack mapping (panel label -> Patch SM pin -> function):
+TRIGGER -> GATE_IN_2 (PG14) -> sequencer click (PPQN);
+RS/NX -> GATE_IN_1 (PG13) -> reset/next or gesture;
+BURST INPUT -> audio in L -> external excitation (percussive
+input only, fail-safe gated; it is not a clock input).
+The six left panel LEDs are voice activity / pattern preview;
+the top two are phrase-lock and click-flash/window indicators.
 
 With the Daisy Web Programmer (flash.daisy.audio), use the
 **File Upload** tab and put the Patch SM into STM32 ROM DFU mode
