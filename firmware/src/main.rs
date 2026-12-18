@@ -708,7 +708,12 @@ mod app {
         {
             controller.set_voice_activity(activity);
         }
-        if let Some(snapshot) = queue_utils::dequeue_last(control_input_snapshot_consumer) {
+        // Process every queued snapshot, not just the latest:
+        // gate edges live in individual snapshots, and
+        // dequeue_last would discard a short clock pulse that
+        // rose and fell between two control ticks
+        // (2026-12-18 hardware: clock in, no sound).
+        while let Some(snapshot) = control_input_snapshot_consumer.dequeue() {
             let result = controller.apply_input_snapshot(snapshot, audio_sample_cursor());
             if let Some(save) = result.save {
                 let _ = save_producer.enqueue(save);

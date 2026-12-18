@@ -64,9 +64,9 @@ make flash-dfu-groovebox   # flash groovebox firmware via DFU
 
 A prebuilt groovebox image for the Daisy Patch SM is committed at the
 repository root: [`kotekan-groovebox.bin`](kotekan-groovebox.bin)
-(109,592 bytes, built 2026-12-18 with the `groovebox` feature only;
+(109,600 bytes, built 2026-12-18 with the `groovebox` feature only;
 SHA-256
-`212a35aa98aebd19a40a5cd52bfb2150807b6006e10863eb1c25c79e46cd8935`).
+`2c4cb3b3d993a4e0be5c8a46b72607ff68aeb834fb4b284db78cc667f81929aa`).
 Flash it to internal flash at `0x08000000`, e.g. via DFU:
 `dfu-util -a 0 -s 0x08000000:leave -D kotekan-groovebox.bin -d ,0483:df11`,
 or rebuild and flash in one step with `make flash-groovebox` /
@@ -80,8 +80,10 @@ then objcopy `target/thumbv7em-none-eabihf/release/main` to binary.)
 On power-up the USER LED lights immediately (raw GPIO in
 `pre_init`, before RTIC init), then the version blink takes over
 and the panel LEDs show the pattern preview even without a click.
-The sequencer itself needs an external click on TRIGGER (PPQN 4 by
-default). A USER LED stuck on means init died; repeating double
+The sequencer itself needs an external click on the TRIGGER jack
+(PPQN 4 = 16th notes by default; set PPQN 1 for a quarter-note
+clock). Each received pulse flashes the second-from-right panel
+LED briefly, so clock reception is visible before any sound. A USER LED stuck on means init died; repeating double
 flash = panic, triple flash = HardFault.
 
 With the Daisy Web Programmer (flash.daisy.audio), use the

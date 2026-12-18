@@ -355,6 +355,9 @@ pub struct GrooveboxController {
     /// (silhouette or binary scale index, spec 4.4.4).
     switch_display: Option<([bool; 8], u16)>,
     activity: [u8; 6],
+    /// Ticks left to flash the click-reception LED (diagnostic:
+    /// owner can see clock pulses arriving on TRIGGER).
+    click_flash_ticks: u16,
     tick: u32,
     settings_mode: bool,
     reset_long_press_handled: bool,
@@ -491,6 +494,7 @@ impl GrooveboxController {
             core::ptr::write(core::ptr::addr_of_mut!((*controller).pending_scale), None);
             core::ptr::write(core::ptr::addr_of_mut!((*controller).switch_display), None);
             core::ptr::write(core::ptr::addr_of_mut!((*controller).activity), [0; 6]);
+            core::ptr::write(core::ptr::addr_of_mut!((*controller).click_flash_ticks), 0);
             core::ptr::write(core::ptr::addr_of_mut!((*controller).tick), 0);
             core::ptr::write(core::ptr::addr_of_mut!((*controller).settings_mode), false);
             core::ptr::write(
@@ -594,6 +598,7 @@ impl GrooveboxController {
         }
         if let Some(clock) = self.clock.as_mut() {
             if inputs.gates.trigger.triggered() {
+                self.click_flash_ticks = 60;
                 self.fault |= clock.on_external_pulse(self.sample).is_err();
             }
         }
@@ -1189,6 +1194,8 @@ impl GrooveboxController {
     /// Binary LED row (spec 10.1 decision; the shift-register
     /// hardware has no PWM path, review F-4).
     fn led_state(&mut self) -> [bool; 8] {
+        let click_flash = self.click_flash_ticks > 0;
+        self.click_flash_ticks = self.click_flash_ticks.saturating_sub(1);
         if self.settings_mode {
             // Settings display: leftmost LED marks the selected
             // item (position = item index 0..=4: PPQN / RS/NX /
@@ -1289,11 +1296,12 @@ impl GrooveboxController {
         // Top two LEDs are standing indicators: LED 7 = phrase
         // locked, LED 6 = loop window narrowed.
         leds[7] = self.is_locked();
-        leds[6] = self
-            .sequencer
-            .as_ref()
-            .map(|sequencer| !sequencer.window().is_full())
-            .unwrap_or(false);
+        leds[6] = click_flash
+            || self
+                .sequencer
+                .as_ref()
+                .map(|sequencer| !sequencer.window().is_full())
+                .unwrap_or(false);
         leds
     }
 }
@@ -1494,6 +1502,24 @@ mod tests {
             cvs: [None; 6],
             gates: [false; 2],
         }
+    }
+
+    #[test]
+    fn click_pulse_flashes_reception_led() {
+        // Diagnostic (2026-12-18 hardware round 4): each TRIGGER
+        // pulse flashes LED 6 briefly so the owner can see the
+        // clock arriving even before the sequencer sounds.
+        let mut controller = GrooveboxController::with_settings(1, GrooveboxSettings::default());
+        let mut inputs = inputs();
+        inputs.apply_input_snapshot(snapshot([0.5; 10], [false; 7]));
+        let output = controller.update(&inputs, CvAssignment::Tonic, 0);
+        assert!(!output.leds[6], "no click yet, no flash");
+
+        let mut click = snapshot([0.5; 10], [false; 7]);
+        click.gates[1] = true;
+        inputs.apply_input_snapshot(click);
+        let output = controller.update(&inputs, CvAssignment::Tonic, 96);
+        assert!(output.leds[6], "click pulse must flash LED 6");
     }
 
     #[test]

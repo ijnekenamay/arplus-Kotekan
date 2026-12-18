@@ -94,7 +94,7 @@ impl ControlInputInterface {
         self.probe.tick();
     }
 
-    pub fn snapshot(&self) -> ControlInputSnapshot {
+    pub fn snapshot(&mut self) -> ControlInputSnapshot {
         ControlInputSnapshot {
             pots: self.pots.values(),
             buttons: self.buttons.values(),

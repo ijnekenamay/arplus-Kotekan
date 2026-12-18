@@ -625,3 +625,19 @@ three recommended parameters as a separate batch.
   configure_idle tolerance-based cache, recursive mechanical
   noise envelope, external excitation suppressed for the first
   0.5 s until the probe detector locks.
+
+- [fact] Hardware round 4 (2026-12-18): booted, clock in, no
+  sound. Audit: pin mapping/polarity/PPQN defaults/settings
+  decode/mute-fade all correct; two pulse-swallowing paths
+  found — Debouncer<4> majority at 1 kHz needs ~3 ms high, and
+  control_loop dequeue_last discarded snapshots containing a
+  short pulse. Fix: raw gate edge latch OR-ed into next
+  snapshot (gates.rs), control loop processes every queued
+  snapshot, click pulse flashes LED 6 for 60 ticks
+  (groovebox.rs, regression test). New bin 109,600 B SHA-256
+  2c4cb3b3d993a4e0be5c8a46b72607ff68aeb834fb4b284db78cc667f81929aa. Load 109,596/122,880, stack gate OK.
+  Owner procedure: TRIGGER jack (not button), PPQN 4 default
+  = 16ths (PPQN 1 for quarter clock via settings), SIZE
+  (density) up, STRINGS (scene) sweep, first pulse anchors
+  bar head only, sound from second pulse; LED 6 flash per
+  pulse proves reception.

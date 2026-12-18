@@ -6,6 +6,17 @@ backwards compatibility.
 
 ## Unreleased
 
+* Kotekan: hardware round 4 — firmware booted but clock input
+  produced no sound. Short Eurorack trigger pulses (1-2 ms) were
+  swallowed twice over: the 4-sample majority gate debouncer at
+  1 kHz needs ~3 ms of high, and the control loop consumed only
+  the latest input snapshot, discarding a pulse that rose and
+  fell between ticks. Gate raw edges are now latched into the
+  next snapshot and every queued snapshot is processed. Each
+  TRIGGER pulse also flashes the second-from-right panel LED
+  for ~60 ms as a clock-reception diagnostic. New
+  `kotekan-groovebox.bin` (109,600 bytes).
+
 * Kotekan: hardware round 3 — the stack-fix image booted with a
   solid USER LED, dead panel, and continuous full-scale output
   noise. Audio ISR saturation/fault after DMA start starved
