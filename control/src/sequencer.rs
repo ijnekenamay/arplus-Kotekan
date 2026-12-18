@@ -2,12 +2,16 @@
 //! Fixed-capacity, host-testable sequencing transforms for the groovebox.
 
 use arplus_dsp::kit::{
-    KitDefinition, Role, METAL_KIT, SKIN_KIT, TABLA_KIT, TAIKO_KANE_KIT, VOICE_COUNT, WOOD_BLIP_KIT,
+    Articulation, KitDefinition, Role, METAL_KIT, SKIN_KIT, TABLA_KIT, TAIKO_KANE_KIT, VOICE_COUNT,
+    WOOD_BLIP_KIT,
 };
+use arplus_dsp::ClampF32;
 
 pub const STEPS_PER_BAR: u8 = 16;
 pub const MAX_SCENES: usize = 8;
-pub const MAX_EVENTS_PER_STEP: usize = VOICE_COUNT + 4;
+/// Main hits (at most one per voice after merging) plus flam/drag
+/// ornaments generated for the next step's accents.
+pub const MAX_EVENTS_PER_STEP: usize = VOICE_COUNT + 10;
 
 const VOICE_MASK: u8 = (1_u8 << VOICE_COUNT) - 1;
 /// Pocket offset design range, in milli-steps (groove batch
@@ -323,14 +327,31 @@ impl Default for SequenceParameters {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SequenceEvent {
     pub voice: u8,
     pub velocity: u8,
     pub time_offset_samples: i32,
+    /// Context articulation (item 2): repetition softening, trend
+    /// brightness, interval/phrase decay shaping.
+    pub articulation: Articulation,
+    /// Gate length scale in milli-units (ornaments ring shorter).
+    pub gate_scale_milli: u16,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+impl Default for SequenceEvent {
+    fn default() -> Self {
+        Self {
+            voice: 0,
+            velocity: 0,
+            time_offset_samples: 0,
+            articulation: Articulation::default(),
+            gate_scale_milli: 1000,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SequenceEvents {
     events: [SequenceEvent; MAX_EVENTS_PER_STEP],
     len: u8,
@@ -385,6 +406,14 @@ pub struct Sequencer {
     pattern: Pattern,
     template: Template,
     kit: SequencerKit,
+    /// Context-articulation state (item 2): last emitted hit step
+    /// and repetition count per voice, plus a slow velocity EMA
+    /// for trend (crescendo/decrescendo) detection. Deterministic:
+    /// driven only by emitted events, reset with the pattern.
+    last_hit_step: [Option<u64>; VOICE_COUNT],
+    repeat_count: [u8; VOICE_COUNT],
+    velocity_ema_milli: u32,
+    velocity_trend_milli: i32,
 }
 
 impl Sequencer {
@@ -408,6 +437,10 @@ impl Sequencer {
             pattern,
             template,
             kit,
+            last_hit_step: [None; VOICE_COUNT],
+            repeat_count: [0; VOICE_COUNT],
+            velocity_ema_milli: 0,
+            velocity_trend_milli: 0,
         })
     }
 
@@ -460,7 +493,7 @@ impl Sequencer {
     }
 
     pub fn process(
-        &self,
+        &mut self,
         clock_event: crate::clock::ClockEvent,
         parameters: SequenceParameters,
     ) -> Result<SequenceEvents, SequencerError> {
@@ -598,12 +631,13 @@ impl Sequencer {
             }
         }
 
+        // Phrase dynamics (item 4): apex anticipation pushes and
+        // brightens toward the response/fill peak; post-apex bars
+        // lay back, soften, and ring longer. Straight stays on
+        // grid, so its offset component is suppressed there.
+        let dynamics = phrase_dynamics(clock_event.bar, clock_event.step, phrase);
         for candidate in candidates.iter().take(candidate_count) {
             if !candidate.boundary {
-                // Phrase density contour: response bars thin a
-                // little, the last bar breathes (ghosts thin before
-                // the fill) and then fills (ghosts survive and
-                // speak up in the last quarter).
                 let fill_zone = phrase.fill && clock_event.step >= 12;
                 let mut threshold = density_threshold(
                     candidate.priority,
@@ -624,11 +658,6 @@ impl Sequencer {
                     continue;
                 }
             }
-            let offset = offset_samples(
-                candidate.offset_milli_steps,
-                parameters.step_length_samples,
-                parameters.pocket,
-            )?;
             // Phrase velocity contour: the last bar crescendos into
             // the fill; fill ghosts speak up. Deterministic, so the
             // ear learns the 4-bar shape.
@@ -642,13 +671,273 @@ impl Sequencer {
             if candidate.ghost && phrase.fill && clock_event.step >= 12 {
                 velocity = velocity * 115 / 100;
             }
+            let velocity = velocity.min(u8::MAX as u32) as u8;
+            let (articulation, trend_offset) = if candidate.boundary || clock_event.subdivision != 0
+            {
+                (Articulation::default(), 0)
+            } else {
+                self.articulation_for(
+                    candidate.voice as usize,
+                    absolute_step,
+                    velocity,
+                    candidate.ghost,
+                    dynamics,
+                    true,
+                )
+            };
+            let phrase_offset = if candidate.boundary
+                || matches!(
+                    self.template,
+                    Template::Straight | Template::Reserved7 | Template::Reserved8
+                ) {
+                0
+            } else {
+                dynamics.offset_milli_steps + trend_offset
+            };
+            let offset_milli = (candidate.offset_milli_steps + phrase_offset).clamp(
+                -MAX_NEGATIVE_OFFSET_MILLI_STEPS,
+                MAX_POSITIVE_OFFSET_MILLI_STEPS,
+            );
+            let offset = offset_samples(
+                offset_milli,
+                parameters.step_length_samples,
+                parameters.pocket,
+            )?;
             output.push(SequenceEvent {
                 voice: candidate.voice,
-                velocity: velocity.min(u8::MAX as u32) as u8,
+                velocity,
                 time_offset_samples: offset,
+                articulation,
+                gate_scale_milli: 1000,
             })?;
         }
+
+        // Flam/drag/ruff ornaments (item 5) for the *next* step's
+        // accents, generated one step early so they land before
+        // the accent without extending the scheduler lookahead:
+        // their offsets are positive within this step, so they can
+        // never be scheduled in the past at any tempo/Pocket.
+        if clock_event.subdivision == 0 {
+            self.add_ornaments(
+                clock_event,
+                absolute_step,
+                parameters,
+                effective_density,
+                scene_mask,
+                &mut output,
+            )?;
+        }
         Ok(output)
+    }
+
+    /// Context articulation for one emitted hit (item 2).
+    /// Repetition: same-voice hits within two steps progressively
+    /// soften attack/brightness (max -28%), recovering after a
+    /// gap. Trend: a slow velocity EMA distinguishes crescendo
+    /// (brighter, pushing) from decrescendo (darker, laid back).
+    /// Decay: short intervals choke the ring, long gaps let it
+    /// bloom. Returns the articulation and a trend timing lean in
+    /// milli-steps.
+    fn articulation_for(
+        &mut self,
+        voice: usize,
+        hit_step: u64,
+        velocity: u8,
+        ghost: bool,
+        dynamics: PhraseDynamics,
+        update_trend: bool,
+    ) -> (Articulation, i16) {
+        let interval = self.last_hit_step[voice].map(|last| hit_step.saturating_sub(last));
+        match interval {
+            Some(0..=2) => self.repeat_count[voice] = (self.repeat_count[voice] + 1).min(4),
+            Some(3..=6) => self.repeat_count[voice] = self.repeat_count[voice].saturating_sub(1),
+            _ => self.repeat_count[voice] = 0,
+        }
+        self.last_hit_step[voice] = Some(hit_step);
+        let softening = (self.repeat_count[voice] as f32 * 0.07).min(0.28);
+
+        if update_trend && !ghost {
+            let velocity_milli = velocity as u32 * 1000;
+            if self.velocity_ema_milli == 0 {
+                self.velocity_ema_milli = velocity_milli;
+                self.velocity_trend_milli = 0;
+            } else {
+                let diff = velocity_milli as i32 - self.velocity_ema_milli as i32;
+                self.velocity_ema_milli =
+                    (self.velocity_ema_milli as i32 + diff / 10).max(0) as u32;
+                self.velocity_trend_milli = (diff / 4).clamp(-30_000, 30_000);
+            }
+        }
+        // Trend factor -1..=1: +/-80 velocity units of sustained
+        // deviation is a full crescendo/decrescendo lean.
+        let trend = (self.velocity_trend_milli as f32 / 80_000.0).clamp_f32(-1.0, 1.0);
+        let interval_decay = match interval {
+            Some(0..=1) => 0.84,
+            Some(2) => 0.90,
+            Some(8..=15) => 1.06,
+            Some(16..) => 1.12,
+            _ => 1.0,
+        };
+        let articulation = Articulation {
+            attack: (1.0 - softening) * dynamics.attack_milli as f32 / 1000.0,
+            brightness: (1.0 - 0.8 * softening) * dynamics.brightness_milli as f32 / 1000.0
+                * (1.0 + 0.10 * trend),
+            decay: interval_decay * dynamics.decay_milli as f32 / 1000.0,
+        }
+        .clamped();
+        let trend_offset = (-20.0 * trend) as i16;
+        (articulation, trend_offset)
+    }
+
+    /// Grace-note ornaments before the next step's accent hits
+    /// (item 5). The next step's candidates are peeked
+    /// deterministically (pattern/phrase are known), filtered by
+    /// the same Density/Scene rules, and ornaments are emitted in
+    /// this step with positive offsets. Occurrence is a
+    /// deterministic hash gated by Density, Scene, and phrase
+    /// position (fills ornament most).
+    #[allow(clippy::too_many_arguments)]
+    fn add_ornaments(
+        &mut self,
+        clock_event: crate::clock::ClockEvent,
+        absolute_step: u64,
+        parameters: SequenceParameters,
+        effective_density: u16,
+        scene_mask: u8,
+        output: &mut SequenceEvents,
+    ) -> Result<(), SequencerError> {
+        if parameters.density < 64 {
+            return Ok(());
+        }
+        let next_step = (clock_event.step + 1) % STEPS_PER_BAR;
+        let next_bar = clock_event.bar + u64::from(clock_event.step == STEPS_PER_BAR - 1);
+        let next_phrase = Phrase::for_bar(next_bar);
+        let kotekan_pair = if self.template == Template::Kotekan {
+            self.kit.kotekan_pair()
+        } else {
+            None
+        };
+        let mut next_candidates = [CandidateEvent::EMPTY; MAX_EVENTS_PER_STEP];
+        let mut next_count = 0;
+        self.add_pattern_voices(
+            next_step,
+            absolute_step + 1,
+            next_phrase,
+            kotekan_pair,
+            scene_mask,
+            &mut next_candidates,
+            &mut next_count,
+        )?;
+        if self.template == Template::ColotomicCycle {
+            self.add_colotomic_boundaries(
+                absolute_step + 1,
+                &mut next_candidates,
+                &mut next_count,
+            )?;
+        }
+
+        let base_probability_milli: u32 = match next_bar % 4 {
+            0 => 300,
+            1 => 200,
+            2 => 450,
+            _ => 750,
+        };
+        let mut probability = base_probability_milli * parameters.density as u32 / 255;
+        if parameters.scene_index > 0 {
+            probability = probability * 7 / 10;
+        }
+
+        let mut ornaments_emitted = 0;
+        // Highest-priority accents first, at most two voices.
+        let mut selected = 0;
+        for priority in (0..=6_u8).rev() {
+            for candidate in next_candidates.iter().take(next_count) {
+                if selected >= 2 || ornaments_emitted >= 4 {
+                    return Ok(());
+                }
+                if candidate.priority != priority || !(candidate.accent || candidate.boundary) {
+                    continue;
+                }
+                if !candidate.boundary {
+                    let threshold = density_threshold(
+                        candidate.priority,
+                        candidate.ghost,
+                        candidate.accent,
+                        next_step,
+                    ) as i32
+                        + next_phrase.threshold_shift as i32;
+                    if (effective_density as i32) < threshold {
+                        continue;
+                    }
+                    if scene_mask & (1_u8 << candidate.voice) == 0 {
+                        continue;
+                    }
+                }
+                let hash = (absolute_step.wrapping_mul(2_654_435_761)
+                    ^ (candidate.voice as u64).wrapping_mul(40_503)
+                    ^ next_bar.wrapping_mul(97))
+                    % 1000;
+                if hash >= probability as u64 {
+                    continue;
+                }
+                selected += 1;
+                let mut count: usize = if next_phrase.fill {
+                    2 + (hash % 2) as usize
+                } else {
+                    1 + ((hash >> 3) % 2) as usize
+                };
+                count = count.min(4 - ornaments_emitted);
+                // Spacing ~38 ms at 120 BPM (32% of a step), capped
+                // so the whole ornament group fits inside this step
+                // at any tempo: lead <= 85% of the step.
+                let step_length = parameters.step_length_samples as i32;
+                let spacing = (step_length * 32 / 100).max(1);
+                while count > 1 && spacing * count as i32 > step_length * 85 / 100 {
+                    count -= 1;
+                }
+                let dynamics = phrase_dynamics(next_bar, next_step, next_phrase);
+                let main_offset_milli =
+                    (candidate.offset_milli_steps + dynamics.offset_milli_steps).clamp(
+                        -MAX_NEGATIVE_OFFSET_MILLI_STEPS,
+                        MAX_POSITIVE_OFFSET_MILLI_STEPS,
+                    );
+                let main_offset = offset_samples(
+                    main_offset_milli,
+                    parameters.step_length_samples,
+                    parameters.pocket,
+                )?;
+                let ratios: &[u32] = match count {
+                    1 => &[500],
+                    2 => &[420, 560],
+                    _ => &[400, 500, 600],
+                };
+                for (index, ratio) in ratios.iter().enumerate() {
+                    let velocity = (candidate.velocity as u32 * ratio / 1000).clamp(1, 255) as u8;
+                    let (mut articulation, _) = self.articulation_for(
+                        candidate.voice as usize,
+                        absolute_step + 1,
+                        velocity,
+                        true,
+                        PhraseDynamics::NEUTRAL,
+                        false,
+                    );
+                    articulation.attack *= 0.88;
+                    articulation.brightness *= 0.85;
+                    articulation.decay *= 0.72;
+                    let lead = spacing * (count - index) as i32;
+                    let offset = (step_length + main_offset - lead).max(0);
+                    output.push(SequenceEvent {
+                        voice: candidate.voice,
+                        velocity,
+                        time_offset_samples: offset,
+                        articulation: articulation.clamped(),
+                        gate_scale_milli: 450,
+                    })?;
+                    ornaments_emitted += 1;
+                }
+            }
+        }
+        Ok(())
     }
 
     fn voice_with_role(&self, role: Role) -> Option<usize> {
@@ -923,6 +1212,52 @@ const ACCENT_CONTOUR_MILLI: [u16; 16] = [
     880, 600, 800, 720, // beat 4 (14/15 anticipate the next bar)
 ];
 
+/// Per-step phrase dynamics (item 4), derived from the bar's
+/// phrase shape plus position within the bar.
+#[derive(Clone, Copy)]
+struct PhraseDynamics {
+    offset_milli_steps: i16,
+    brightness_milli: u32,
+    decay_milli: u32,
+    attack_milli: u32,
+}
+
+impl PhraseDynamics {
+    const NEUTRAL: Self = Self {
+        offset_milli_steps: 0,
+        brightness_milli: 1000,
+        decay_milli: 1000,
+        attack_milli: 1000,
+    };
+}
+
+fn phrase_dynamics(bar: u64, step: u8, phrase: Phrase) -> PhraseDynamics {
+    let mut dynamics = PhraseDynamics {
+        offset_milli_steps: phrase.offset_milli_steps,
+        brightness_milli: phrase.brightness_milli,
+        decay_milli: phrase.decay_milli,
+        attack_milli: phrase.attack_milli,
+    };
+    match bar % 4 {
+        // Apex approach: the second half of the response bar
+        // pushes harder and brightens toward the fill.
+        2 if step >= 8 => {
+            dynamics.offset_milli_steps -= 15;
+            dynamics.brightness_milli = 1080;
+        }
+        // Fill: post-apex relaxation gives way to the fill's
+        // forward lean in the second half.
+        3 if step >= 8 => {
+            dynamics.offset_milli_steps = -25;
+            dynamics.brightness_milli = 1040;
+            dynamics.decay_milli = 950;
+            dynamics.attack_milli = 1020;
+        }
+        _ => {}
+    }
+    dynamics
+}
+
 /// 4-bar phrase shape (groove batch). Deterministic: statement,
 /// slight thinning, response (rotated lines), breath + fill.
 #[derive(Clone, Copy)]
@@ -935,6 +1270,15 @@ struct Phrase {
     /// non-boundary hits so the phrase shape is audible even at
     /// Density settings where nothing thins.
     velocity_milli: u32,
+    /// Phrase dynamics (item 4): timing lean, brightness, decay,
+    /// and attack shaping for this bar of the cycle. Apex bars
+    /// push and brighten; relaxation bars lay back, soften, and
+    /// ring longer. Offsets are milli-steps at full Pocket and
+    /// ride inside the pocket bounds.
+    offset_milli_steps: i16,
+    brightness_milli: u32,
+    decay_milli: u32,
+    attack_milli: u32,
     fill: bool,
     foundation_pickup: bool,
 }
@@ -948,6 +1292,10 @@ impl Phrase {
                 shimmer_rotation: 0,
                 threshold_shift: 0,
                 velocity_milli: 1000,
+                offset_milli_steps: 0,
+                brightness_milli: 1000,
+                decay_milli: 1000,
+                attack_milli: 1000,
                 fill: false,
                 foundation_pickup: false,
             },
@@ -957,6 +1305,10 @@ impl Phrase {
                 shimmer_rotation: 1,
                 threshold_shift: 12,
                 velocity_milli: 940,
+                offset_milli_steps: 15,
+                brightness_milli: 950,
+                decay_milli: 1050,
+                attack_milli: 970,
                 fill: false,
                 foundation_pickup: false,
             },
@@ -970,6 +1322,10 @@ impl Phrase {
                 shimmer_rotation: 0,
                 threshold_shift: 0,
                 velocity_milli: 1030,
+                offset_milli_steps: -20,
+                brightness_milli: 1060,
+                decay_milli: 980,
+                attack_milli: 1020,
                 fill: false,
                 foundation_pickup: false,
             },
@@ -979,6 +1335,10 @@ impl Phrase {
                 shimmer_rotation: 3,
                 threshold_shift: 10,
                 velocity_milli: 1000,
+                offset_milli_steps: 20,
+                brightness_milli: 960,
+                decay_milli: 1100,
+                attack_milli: 950,
                 fill: true,
                 foundation_pickup: true,
             },
@@ -1259,12 +1619,12 @@ mod tests {
 
     #[test]
     fn identical_seed_produces_identical_pattern_and_events() {
-        let first = sequencer(
+        let mut first = sequencer(
             PatternSource::Seeded,
             0x1234_5678,
             Template::RominimalWobble,
         );
-        let second = sequencer(
+        let mut second = sequencer(
             PatternSource::Seeded,
             0x1234_5678,
             Template::RominimalWobble,
@@ -1286,7 +1646,7 @@ mod tests {
         // the same voice speaks at different weights by position.
         // Preset 0, seed 0x1357: key hits land on steps
         // 0/3/7/10/13 (odd ones ghost), shimmer ghosts everywhere.
-        let sequencer = sequencer(PatternSource::Preset(0), 0x1357, Template::Straight);
+        let mut sequencer = sequencer(PatternSource::Preset(0), 0x1357, Template::Straight);
         let ghost = sequencer.pattern_velocity(4, 1 << 3, 3);
         let ghost_shimmer = sequencer.pattern_velocity(5, 1 << 5, 5);
         let normal = sequencer.pattern_velocity(2, 1 << 2, 2);
@@ -1314,7 +1674,7 @@ mod tests {
 
     #[test]
     fn kotekan_partitions_pair_hits_without_losing_their_union() {
-        let sequencer = sequencer(PatternSource::Preset(0), 0x1357, Template::Kotekan);
+        let mut sequencer = sequencer(PatternSource::Preset(0), 0x1357, Template::Kotekan);
         let pair = sequencer.kit.kotekan_pair().unwrap();
         let mut source_union = 0_u16;
         let mut output_union = 0_u16;
@@ -1353,7 +1713,7 @@ mod tests {
         let mut kit = METAL_SEQUENCER_KIT;
         kit.definition.voices[2].role = Role::Key;
         kit.definition.voices[3].role = Role::Key;
-        let sequencer =
+        let mut sequencer =
             Sequencer::new(PatternSource::Preset(0), 0x1357, Template::Kotekan, kit).unwrap();
         assert_eq!(sequencer.kit.kotekan_pair(), None);
         let step = 3;
@@ -1376,7 +1736,7 @@ mod tests {
 
     #[test]
     fn colotomic_hierarchy_realigns_at_reset_bar_head() {
-        let sequencer = sequencer(PatternSource::Preset(1), 0xCAFE, Template::ColotomicCycle);
+        let mut sequencer = sequencer(PatternSource::Preset(1), 0xCAFE, Template::ColotomicCycle);
         let mut clock = crate::clock::ClockEngine::new(48_000).unwrap();
         clock.set_ppqn(1).unwrap();
         clock.on_external_pulse(0).unwrap();
@@ -1418,7 +1778,7 @@ mod tests {
 
     #[test]
     fn density_is_monotonic_and_keeps_boundary_voices() {
-        let sequencer = sequencer(PatternSource::Preset(0), 0xABCD, Template::ColotomicCycle);
+        let mut sequencer = sequencer(PatternSource::Preset(0), 0xABCD, Template::ColotomicCycle);
         let mut previous_count = 0;
         for density in 0..=u8::MAX {
             let mut count = 0;
@@ -1437,7 +1797,7 @@ mod tests {
 
     #[test]
     fn pocket_zero_is_exactly_on_grid() {
-        let sequencer = sequencer(PatternSource::Preset(0), 0xAA55, Template::RominimalWobble);
+        let mut sequencer = sequencer(PatternSource::Preset(0), 0xAA55, Template::RominimalWobble);
         let output = sequencer
             .process(event(0, 3), params(u8::MAX, 0, 0))
             .unwrap();
@@ -1481,7 +1841,7 @@ mod tests {
             Template::Kotekan,
             Template::ColotomicCycle,
         ] {
-            let seq = sequencer(PatternSource::Preset(0), 0x1357, template);
+            let mut seq = sequencer(PatternSource::Preset(0), 0x1357, template);
             for pocket in [0_u8, 64, 140, 200, 255] {
                 let bound = max_pocket_offset_samples(3_000) as i32;
                 for bar in 0..8 {
@@ -1529,7 +1889,7 @@ mod tests {
         // pushes (negative on beats), laid-back layers exceed the
         // negative bound on the positive side, Pocket 0 stays
         // grid-exact, and nothing crosses the lookahead bound.
-        let poly = sequencer(PatternSource::Preset(0), 0x1357, Template::Polymeter);
+        let mut poly = sequencer(PatternSource::Preset(0), 0x1357, Template::Polymeter);
         let step_length = params(255, 0, 255).step_length_samples;
         let bound = max_pocket_offset_samples(step_length) as i32;
         let mut saw_push = false;
@@ -1556,7 +1916,7 @@ mod tests {
                 assert!(on_grid
                     .as_slice()
                     .iter()
-                    .all(|item| item.time_offset_samples == 0));
+                    .all(|item| { item.gate_scale_milli < 1000 || item.time_offset_samples == 0 }));
             }
         }
         assert!(saw_push, "kotekan upper never pushes");
@@ -1580,7 +1940,7 @@ mod tests {
 
     #[test]
     fn invalid_scene_and_nonzero_subdivisions_are_handled_explicitly() {
-        let sequencer = sequencer(PatternSource::Preset(0), 7, Template::Straight);
+        let mut sequencer = sequencer(PatternSource::Preset(0), 7, Template::Straight);
         assert_eq!(
             sequencer.process(event(0, 0), params(255, 4, 0)),
             Err(SequencerError::InvalidScene)
@@ -1619,9 +1979,9 @@ mod tests {
 
     #[test]
     fn broken_adds_odd_step_ghosts_and_polymeter_drifts() {
-        let broken = sequencer(PatternSource::Preset(0), 0x1357, Template::Broken);
-        let straight = sequencer(PatternSource::Preset(0), 0x1357, Template::Straight);
-        let count = |seq: &Sequencer| {
+        let mut broken = sequencer(PatternSource::Preset(0), 0x1357, Template::Broken);
+        let mut straight = sequencer(PatternSource::Preset(0), 0x1357, Template::Straight);
+        let mut count = |seq: &mut Sequencer| {
             (0..STEPS_PER_BAR)
                 .map(|step| {
                     seq.process(event(0, step), params(255, 0, 0))
@@ -1631,12 +1991,15 @@ mod tests {
                 })
                 .sum::<usize>()
         };
-        assert!(count(&broken) > count(&straight), "broken ghosts missing");
+        assert!(
+            count(&mut broken) > count(&mut straight),
+            "broken ghosts missing"
+        );
 
         // Polymeter: the Key voice (loop 9) pattern phase at bar 1
         // differs from bar 0, while the 16-step voices repeat.
-        let poly = sequencer(PatternSource::Preset(0), 0x1357, Template::Polymeter);
-        let key_steps = |bar: u64| {
+        let mut poly = sequencer(PatternSource::Preset(0), 0x1357, Template::Polymeter);
+        let mut key_steps = |bar: u64| {
             (0..STEPS_PER_BAR)
                 .filter(|step| {
                     poly.process(event(bar, *step), params(255, 0, 0))
@@ -1659,7 +2022,7 @@ mod tests {
         let mut kit = METAL_SEQUENCER_KIT;
         kit.scene_masks[1] = 0b11_1011; // voice 2 muted
         kit.scene_masks[2] = 0b11_0111; // voice 3 muted
-        let sequencer =
+        let mut sequencer =
             Sequencer::new(PatternSource::Preset(0), 0x1357, Template::Kotekan, kit).unwrap();
         for (scene, expected_voice) in [(1_u8, 3_u8), (2, 2)] {
             let mut union = 0_u16;
@@ -1698,8 +2061,8 @@ mod tests {
 
     #[test]
     fn irama_double_adds_ornament_at_density_max_and_half_thins() {
-        let sequencer = sequencer(PatternSource::Preset(0), 0x1357, Template::Straight);
-        let count = |density: u8, irama: u8| {
+        let mut sequencer = sequencer(PatternSource::Preset(0), 0x1357, Template::Straight);
+        let mut count = |density: u8, irama: u8| {
             (0..STEPS_PER_BAR)
                 .map(|step| {
                     let mut p = params(density, 0, 0);
@@ -1747,7 +2110,7 @@ mod tests {
             PatternSource::Preset(1),
             PatternSource::Seeded,
         ] {
-            let seq = sequencer(source, 0x1357, Template::Kotekan);
+            let mut seq = sequencer(source, 0x1357, Template::Kotekan);
             let pattern = seq.pattern();
             // Colotomic anchored, foundation on the downbeat.
             assert_eq!(pattern.hits[0], 0x0101, "{source:?}");
@@ -1767,8 +2130,160 @@ mod tests {
     }
 
     #[test]
+    fn repetition_softens_and_recovers_with_gap() {
+        // Item 2: same-voice hits within two steps progressively
+        // soften attack/brightness (max -28%); a long gap recovers.
+        let mut seq = sequencer(PatternSource::Preset(0), 0x1357, Template::Kotekan);
+        let mut attacks = std::vec::Vec::new();
+        for step in 0..6_u64 {
+            let (articulation, _) =
+                seq.articulation_for(2, step, 160, false, PhraseDynamics::NEUTRAL, true);
+            attacks.push(articulation.attack);
+        }
+        assert!(attacks[0] > 0.99, "first hit {attacks:?}");
+        for pair in attacks.windows(2) {
+            assert!(pair[1] <= pair[0], "softening {attacks:?}");
+        }
+        assert!(attacks[5] <= 0.73, "max softening {attacks:?}");
+        let (recovered, _) = seq.articulation_for(2, 40, 160, false, PhraseDynamics::NEUTRAL, true);
+        assert!(recovered.attack > 0.99, "recovery {}", recovered.attack);
+        // Interval decay: immediate repeat chokes, long gap blooms.
+        let mut seq = sequencer(PatternSource::Preset(0), 0x1357, Template::Kotekan);
+        seq.articulation_for(1, 0, 160, false, PhraseDynamics::NEUTRAL, true);
+        let (choked, _) = seq.articulation_for(1, 1, 160, false, PhraseDynamics::NEUTRAL, true);
+        let (bloomed, _) = seq.articulation_for(1, 40, 160, false, PhraseDynamics::NEUTRAL, true);
+        assert!(choked.decay < 0.9, "choked decay {}", choked.decay);
+        assert!(bloomed.decay > 1.05, "bloomed decay {}", bloomed.decay);
+    }
+
+    #[test]
+    fn velocity_trend_leans_brightness_and_timing() {
+        // Item 2: crescendo brightens and pushes; decrescendo
+        // darkens and lays back.
+        let mut seq = sequencer(PatternSource::Preset(0), 0x1357, Template::Kotekan);
+        let mut last = (Articulation::default(), 0_i16);
+        for (index, velocity) in [60_u8, 90, 120, 150, 180, 210].iter().enumerate() {
+            last = seq.articulation_for(
+                index % VOICE_COUNT,
+                (index * 4) as u64,
+                *velocity,
+                false,
+                PhraseDynamics::NEUTRAL,
+                true,
+            );
+        }
+        assert!(
+            last.0.brightness > 1.0,
+            "crescendo brightness {}",
+            last.0.brightness
+        );
+        assert!(last.1 < 0, "crescendo offset {}", last.1);
+        for (index, velocity) in [180_u8, 150, 120, 90, 60, 40].iter().enumerate() {
+            last = seq.articulation_for(
+                index % VOICE_COUNT,
+                100 + (index * 4) as u64,
+                *velocity,
+                false,
+                PhraseDynamics::NEUTRAL,
+                true,
+            );
+        }
+        assert!(
+            last.0.brightness < 1.0,
+            "decrescendo brightness {}",
+            last.0.brightness
+        );
+        assert!(last.1 > 0, "decrescendo offset {}", last.1);
+    }
+
+    #[test]
+    fn phrase_dynamics_contour_across_four_bars() {
+        // Item 4: statement neutral, relaxation laid back and
+        // longer, apex approach pushing/bright, fill relax then
+        // forward lean.
+        let statement = phrase_dynamics(0, 8, Phrase::for_bar(0));
+        assert_eq!(statement.offset_milli_steps, 0);
+        let relax = phrase_dynamics(1, 8, Phrase::for_bar(1));
+        assert!(relax.offset_milli_steps > 0 && relax.decay_milli > 1000);
+        assert!(relax.brightness_milli < 1000 && relax.attack_milli < 1000);
+        let apex = phrase_dynamics(2, 12, Phrase::for_bar(2));
+        assert!(
+            apex.offset_milli_steps <= -30,
+            "apex offset {}",
+            apex.offset_milli_steps
+        );
+        assert!(apex.brightness_milli > 1000);
+        let post_apex = phrase_dynamics(3, 2, Phrase::for_bar(3));
+        assert!(post_apex.offset_milli_steps > 0 && post_apex.decay_milli > 1000);
+        let fill = phrase_dynamics(3, 13, Phrase::for_bar(3));
+        assert!(fill.offset_milli_steps < 0 && fill.brightness_milli > 1000);
+    }
+
+    #[test]
+    fn ornaments_precede_accents_and_never_schedule_in_past() {
+        // Item 5: grace ghosts land inside the step before their
+        // accent (positive offset, shorter gate, softer velocity),
+        // at every tempo/Pocket combination; fill bars ornament
+        // more than relaxation bars.
+        let mut fill_ornaments = 0;
+        let mut relax_ornaments = 0;
+        for step_length in [3_000_u32, 6_000, 11_948, 23_897] {
+            for pocket in [0_u8, 140, 255] {
+                let mut seq = sequencer(PatternSource::Preset(0), 0x1357, Template::Kotekan);
+                for bar in 0..8_u64 {
+                    for step in 0..STEPS_PER_BAR {
+                        let mut parameters = params(255, 0, pocket);
+                        parameters.step_length_samples = step_length;
+                        let output = seq.process(event(bar, step), parameters).unwrap();
+                        for item in output.as_slice() {
+                            if item.gate_scale_milli < 1000 {
+                                assert!(
+                                    item.time_offset_samples >= 0,
+                                    "ornament in past: {}",
+                                    item.time_offset_samples
+                                );
+                                assert!(
+                                    item.time_offset_samples <= step_length as i32,
+                                    "ornament beyond step: {}",
+                                    item.time_offset_samples
+                                );
+                                assert!(item.velocity >= 1);
+                                if bar % 4 == 3 {
+                                    fill_ornaments += 1;
+                                }
+                                if bar % 4 == 1 {
+                                    relax_ornaments += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(fill_ornaments > 0, "no fill ornaments");
+        assert!(
+            fill_ornaments > relax_ornaments,
+            "fill {fill_ornaments} vs relax {relax_ornaments}"
+        );
+        // Density low: no ornaments.
+        let mut seq = sequencer(PatternSource::Preset(0), 0x1357, Template::Kotekan);
+        let mut count = 0;
+        for bar in 0..4_u64 {
+            for step in 0..STEPS_PER_BAR {
+                let output = seq.process(event(bar, step), params(32, 0, 140)).unwrap();
+                count += output
+                    .as_slice()
+                    .iter()
+                    .filter(|item| item.gate_scale_milli < 1000)
+                    .count();
+            }
+        }
+        assert_eq!(count, 0);
+    }
+
+    #[test]
     fn phrase_cycle_varies_bars_and_repeats_every_four() {
-        let seq = sequencer(PatternSource::Preset(0), 0x1357, Template::Kotekan);
+        let mut seq = sequencer(PatternSource::Preset(0), 0x1357, Template::Kotekan);
         let bar_events = |bar: u64| {
             (0..STEPS_PER_BAR)
                 .map(|step| {
@@ -1786,9 +2301,18 @@ mod tests {
         for pair in bars.windows(2) {
             assert_ne!(pair[0], pair[1]);
         }
-        assert_eq!(bars[0], bars[4]);
+        // The cycle repeats in voices/velocities; offsets may
+        // lean a few samples with the velocity-trend state
+        // (item 2), which is context, not pattern.
+        for (first, repeat) in bars[0].iter().zip(bars[4].iter()) {
+            assert_eq!(first.len(), repeat.len());
+            for (a, b) in first.iter().zip(repeat.iter()) {
+                assert_eq!((a.0, a.1), (b.0, b.1));
+                assert!((a.2 - b.2).abs() <= 16, "offset drift {} vs {}", a.2, b.2);
+            }
+        }
         // Foundation pickup only in the fill bar (bar 3), step 14.
-        let foundation_at = |bar: u64, step: u8| {
+        let mut foundation_at = |bar: u64, step: u8| {
             seq.process(event(bar, step), params(255, 0, 0))
                 .unwrap()
                 .as_slice()
@@ -1801,7 +2325,7 @@ mod tests {
 
     #[test]
     fn accent_hierarchy_orders_bar_positions() {
-        let seq = sequencer(PatternSource::Preset(0), 0x1357, Template::Straight);
+        let mut seq = sequencer(PatternSource::Preset(0), 0x1357, Template::Straight);
         // Same voice, same base: downbeat > half-bar > beat >
         // offbeat 8th > 16th, anticipation lifted over plain 16th.
         // Use a bit with no ghost/accent flags (voice 2, step 0
@@ -1814,7 +2338,7 @@ mod tests {
         assert!(contour(14) > contour(13));
         // And it reaches emitted velocities: foundation downbeat
         // speaks louder than its beat-2 hit.
-        let velocity_at = |step: u8| {
+        let mut velocity_at = |step: u8| {
             seq.process(event(0, step), params(255, 0, 0))
                 .unwrap()
                 .as_slice()
@@ -1831,8 +2355,8 @@ mod tests {
         // Offsets are a deterministic function of template/role/
         // step: identical bars give identical offsets, offbeats
         // lay back, the kotekan upper pushes against the lower.
-        let seq = sequencer(PatternSource::Preset(0), 0x1357, Template::Kotekan);
-        let offsets = |bar: u64| {
+        let mut seq = sequencer(PatternSource::Preset(0), 0x1357, Template::Kotekan);
+        let mut offsets = |bar: u64| {
             (0..STEPS_PER_BAR)
                 .map(|step| {
                     seq.process(event(bar, step), params(255, 0, 255))
@@ -1844,7 +2368,17 @@ mod tests {
                 })
                 .collect::<Vec<_>>()
         };
-        assert_eq!(offsets(0), offsets(4));
+        // Correlated offsets repeat each cycle up to the small
+        // velocity-trend lean (item 2).
+        let first = offsets(0);
+        let repeat = offsets(4);
+        for (a_step, b_step) in first.iter().zip(repeat.iter()) {
+            assert_eq!(a_step.len(), b_step.len());
+            for (a, b) in a_step.iter().zip(b_step.iter()) {
+                assert_eq!(a.0, b.0);
+                assert!((a.1 - b.1).abs() <= 16, "offset drift {} vs {}", a.1, b.1);
+            }
+        }
         // At full Pocket the pair skew is wide: upper on an even
         // step pushes or sits near grid, lower on an odd step
         // drags deep.

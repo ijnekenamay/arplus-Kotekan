@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-use arplus_dsp::kit::{KitDefinition, MacroValues, Role, Tuning};
+use arplus_dsp::kit::{Articulation, KitDefinition, MacroValues, Role, Tuning};
 use arplus_dsp::ClampF32;
 
 use crate::clock::{ClockEngine, ClockEvent, PPQN_OPTIONS};
@@ -17,7 +17,9 @@ use crate::sequencer::{
 };
 
 const SAMPLE_RATE: u32 = 95_586;
-const MAX_TICK_EVENTS: usize = MAX_EVENTS_PER_STEP;
+/// One tick can emit several steps when the lookahead horizon
+/// crosses step boundaries at fast tempos, each with ornaments.
+const MAX_TICK_EVENTS: usize = MAX_EVENTS_PER_STEP * 2 + 8;
 const DEFAULT_TEMPO_MILLI_BPM: u64 = 120_000;
 const SETTINGS_HOLD_TICKS: usize = 1_000;
 /// Poll horizon margin beyond the grid delay: one control tick plus one
@@ -120,6 +122,10 @@ pub struct ScheduledTrigger {
     /// step length and voice role (see `gate_seconds`). A tempo change
     /// after emission does not retime an already-ringing voice.
     pub gate_seconds: f32,
+    /// Context articulation from the sequencer (item 2).
+    pub articulation: Articulation,
+    /// Flam/drag grace note preceding its accent (item 5).
+    pub ornament: bool,
     pub macros: MacroValues,
     pub width: f32,
     /// Kit/tuning snapshot at emission, like `macros`: a culture
@@ -137,6 +143,8 @@ impl Default for ScheduledTrigger {
             voice: 0,
             velocity: 0,
             gate_seconds: 0.1,
+            articulation: Articulation::default(),
+            ornament: false,
             macros: MacroValues::default(),
             width: 0.0,
             kit: &CULTURES[STARTUP_CULTURE].kit.definition,
@@ -958,7 +966,9 @@ fn push_trigger(
         sample: audible_sample,
         voice: event.voice,
         velocity: event.velocity,
-        gate_seconds,
+        gate_seconds: gate_seconds * event.gate_scale_milli as f32 / 1000.0,
+        articulation: event.articulation,
+        ornament: event.gate_scale_milli < 1000,
         macros,
         width,
         kit,
@@ -1018,7 +1028,7 @@ fn apply_bar_head_gesture(
 
 #[allow(clippy::too_many_arguments)]
 fn append_sequence_events(
-    sequencer: &Sequencer,
+    sequencer: &mut Sequencer,
     output: &mut GrooveboxOutput,
     event: ClockEvent,
     parameters: SequenceParameters,
@@ -1620,6 +1630,8 @@ mod tests {
                     voice: 1,
                     velocity: 100,
                     time_offset_samples: offset,
+                    articulation: Articulation::default(),
+                    gate_scale_milli: 1000,
                 },
                 MacroValues::default(),
                 0.5,
@@ -1711,6 +1723,8 @@ mod tests {
             voice: 2,
             velocity: 100,
             time_offset_samples: 0,
+            articulation: Articulation::default(),
+            gate_scale_milli: 1000,
         };
         let slow_gate = gate_seconds(Role::KotekanUpper, STEP_60_BPM);
         let fast_gate = gate_seconds(Role::KotekanUpper, STEP_240_BPM);
@@ -1761,6 +1775,10 @@ mod tests {
             TEST_QUARTER + 4_000 * 96,
             &mut |output, _sample| {
                 for trigger in output.triggers.iter().take(output.trigger_count as usize) {
+                    // Ornaments ring at a scaled gate by design.
+                    if trigger.ornament {
+                        continue;
+                    }
                     gates[gate_count] = (trigger.voice, trigger.gate_seconds);
                     gate_count += 1;
                 }
@@ -1806,6 +1824,12 @@ mod tests {
                         "trigger at {} emitted at {sample}",
                         trigger.sample
                     );
+                    if trigger.ornament {
+                        // Grace notes precede their accent by
+                        // design; the no-past assertion above is
+                        // their scheduling guarantee.
+                        continue;
+                    }
                     let offset = grid_offset(trigger.sample);
                     assert!(
                         offset >= -(TEST_GRID_DELAY as i64),
@@ -1836,6 +1860,9 @@ mod tests {
             TEST_QUARTER + 4_000 * 96,
             &mut |output, _sample| {
                 for trigger in output.triggers.iter().take(output.trigger_count as usize) {
+                    if trigger.ornament {
+                        continue;
+                    }
                     // Exactly grid + grid delay: relative timing unchanged.
                     assert_eq!(grid_offset(trigger.sample), 0);
                     triggers += 1;
@@ -1865,6 +1892,9 @@ mod tests {
                 inputs.apply_input_snapshot(snap);
                 let output = controller.update(&inputs, CvAssignment::Tonic, next_pulse);
                 for trigger in output.triggers.iter().take(output.trigger_count as usize) {
+                    if trigger.ornament {
+                        continue;
+                    }
                     assert_eq!(grid_offset(trigger.sample), 0);
                     triggers += 1;
                 }
@@ -1874,6 +1904,9 @@ mod tests {
             let output = controller.update(&inputs, CvAssignment::Tonic, sample);
             last_injected = sample;
             for trigger in output.triggers.iter().take(output.trigger_count as usize) {
+                if trigger.ornament {
+                    continue;
+                }
                 assert_eq!(grid_offset(trigger.sample), 0);
                 triggers += 1;
             }

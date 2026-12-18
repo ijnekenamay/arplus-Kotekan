@@ -168,10 +168,11 @@ mod app {
                     }
                     if self
                         .engine
-                        .trigger_voice_with_velocity(
+                        .trigger_voice_articulated(
                             trigger.voice as usize,
                             trigger.velocity,
                             trigger.gate_seconds,
+                            trigger.articulation,
                             random,
                         )
                         .is_err()
