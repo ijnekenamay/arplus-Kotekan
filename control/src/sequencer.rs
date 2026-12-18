@@ -678,6 +678,21 @@ fn offset_samples(
     i32::try_from(offset).map_err(|_| SequencerError::TimeOverflow)
 }
 
+/// Largest magnitude, in samples, of a Pocket time offset for a step of
+/// `step_length_samples`.
+///
+/// Wobble voices carry ±`max_offset_milli_steps` (80 milli-steps = 8% of a
+/// step), scaled by the Pocket knob (0..=255), so the bound is
+/// `floor(step_length * 80 * 255 / 255_000) = floor(step_length * 2 / 25)`.
+/// The Kotekan pair offset (24 milli-steps) and boundary voices (0) are
+/// smaller, so this bounds every negative offset the sequencer can emit.
+/// The groovebox delays the audible grid by exactly this amount — the
+/// minimum that lets negative offsets sound early relative to the grid
+/// without ever being scheduled in the past.
+pub fn max_pocket_offset_samples(step_length_samples: u32) -> u32 {
+    (step_length_samples as u64 * 2 / 25) as u32
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -858,6 +873,48 @@ mod tests {
             .as_slice()
             .iter()
             .all(|item| item.time_offset_samples == 0));
+    }
+
+    #[test]
+    fn max_pocket_offset_bounds_every_template_offset() {
+        for step_length in [1_u32, 100, 6_000, 11_948, 47_793, 1_000_000] {
+            let bound = max_pocket_offset_samples(step_length) as i32;
+            // Wobble at full Pocket attains the bound exactly.
+            assert_eq!(
+                offset_samples(
+                    -TEMPLATE_PARAMETERS.max_offset_milli_steps,
+                    step_length,
+                    u8::MAX
+                )
+                .unwrap(),
+                -bound,
+                "step_length={step_length}"
+            );
+            assert_eq!(
+                offset_samples(
+                    TEMPLATE_PARAMETERS.max_offset_milli_steps,
+                    step_length,
+                    u8::MAX
+                )
+                .unwrap(),
+                bound,
+                "step_length={step_length}"
+            );
+            // The Kotekan pair offset never exceeds it.
+            assert!(
+                offset_samples(
+                    -TEMPLATE_PARAMETERS.kotekan_pair_offset_milli_steps,
+                    step_length,
+                    u8::MAX
+                )
+                .unwrap()
+                    >= -bound,
+                "step_length={step_length}"
+            );
+        }
+        // 120 BPM at 48 kHz: a 16th-note step is 6,000 samples, so the
+        // largest Pocket offset is 480 samples (10 ms).
+        assert_eq!(max_pocket_offset_samples(6_000), 480);
     }
 
     #[test]
