@@ -178,7 +178,20 @@ impl Controller {
         self.apply_display_request(display_request);
 
         #[cfg(feature = "groovebox")]
-        let needs_save = calibration_needs_save;
+        let needs_save = {
+            // The CV assignment is a groovebox control (it routes the
+            // assignable jack), so unlike the frozen legacy parameters
+            // it must persist: fold it into the preserved config and
+            // save on change. Previously groovebox only saved on
+            // calibration, so the assignment silently reverted.
+            let cv_mapping = self.parameters.cv_assignment.copy_config();
+            if cv_mapping != self.preserved_parameters.cv_mapping {
+                self.preserved_parameters.cv_mapping = cv_mapping;
+                true
+            } else {
+                calibration_needs_save
+            }
+        };
         let save = if needs_save {
             Some(self.generate_save())
         } else {
