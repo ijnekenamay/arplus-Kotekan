@@ -2,6 +2,7 @@
 name = "arplus-dsp"
 version = "1.0.1" # hack/release.sh
 edition = "2021"
+rust-version = "1.86"
 authors = ["Petr Horáček <petr@zlosynth.com>"]
 license = "GPL-3.0-or-later"
 publish = false
@@ -24,6 +25,7 @@ name = "bench"
 heapless = "0.8"
 approx = "0.4"
 test-case = "1.2"
-proptest = "1"
+# Pinned: proptest 1.12 requires Rust 1.88, the toolchain is pinned to 1.86.
+proptest = "=1.11.0"
 sirena = { git = "https://github.com/zlosynth/sirena", rev = "0ba4c32" }
 rand = "0.9.1"
