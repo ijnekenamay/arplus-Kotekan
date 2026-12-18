@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Calculate and store calibration settings.
 
 /// Use to manage calibration of a control input.

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 use crate::chords::{Chords, GroupId};
 
 use super::primitives::discrete::{Discrete, PersistentConfig as DiscretePersistentConfig};

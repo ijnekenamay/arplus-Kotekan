@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 use stm32h7xx_hal::rng::{ErrorKind, Rng};
 
 pub struct RandomGenerator {

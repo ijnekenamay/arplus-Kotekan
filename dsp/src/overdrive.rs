@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 use super::sigmoid_lookup::SIGMOID;
 
 /// Basic sigmoid approximation overdrive.

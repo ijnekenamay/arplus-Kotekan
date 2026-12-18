@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 use crate::ClampF32;
 use core::f32::consts::PI;
 

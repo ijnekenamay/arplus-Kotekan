@@ -1,0 +1,35 @@
+Kotekan — alternative firmware for the zlosynth arplus module
+================================================================
+
+Kotekan is a derivative work of arplus by Petr Horáček (Zlosynth
+Instruments), a quantizer, arpeggiator, and string synthesizer eurorack
+module based on the Electro-Smith Daisy Patch SM platform.
+
+  Upstream project: https://zlosynth.com/arplus
+  Upstream author:  Petr Horáček <petr@zlosynth.com>
+
+The hardware design (schematics, PCB layout), the legacy firmware, and
+large parts of the control/DSP code base originate from arplus. The
+groovebox firmware (sequencer, clock engine, percussion kit engine, and
+related code) was developed in this repository on top of that base.
+
+Licenses
+--------
+
+* Software: GNU General Public License version 3 or later
+  (SPDX-License-Identifier: GPL-3.0-or-later).
+  See LICENSE-SOFTWARE for the full text.
+* Hardware (schematics and PCB layout): Creative Commons
+  Attribution-ShareAlike 4.0 International (CC BY-SA 4.0).
+  See LICENSE-HARDWARE.
+* Manual: Creative Commons Attribution-ShareAlike 4.0 International
+  (CC BY-SA 4.0). See LICENSE-MANUAL.
+
+Naming
+------
+
+Per the upstream author's guidance: if you sell your own build, do not
+use the name "Zlosynth" on the panel, and clearly state in the
+description that it is a clone. "Kotekan" is the name of a Balinese
+gamelan complementary-playing technique; it is used here as the product
+name for this derivative firmware.

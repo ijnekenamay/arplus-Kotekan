@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 #![no_std]
 #![allow(clippy::new_without_default)]
 

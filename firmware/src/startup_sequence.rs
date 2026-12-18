@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 use arplus_control::Save;
 
 use crate::control_input::ControlInputInterface;

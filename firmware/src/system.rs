@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 pub use stm32h7xx_hal as hal;
 
 use daisy::led::LedUser;

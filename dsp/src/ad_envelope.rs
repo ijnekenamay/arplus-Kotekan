@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 use crate::ClampF32;
 // Thanks to Nigel Redmon for his series about ADSR
 // http://www.earlevel.com/main/category/envelope-generators/

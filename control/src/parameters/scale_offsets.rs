@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 pub const MAX_STEPS: usize = 7;
 const MAX_SCALES: usize = 8;
 const MAX_GROUPS: usize = 5;

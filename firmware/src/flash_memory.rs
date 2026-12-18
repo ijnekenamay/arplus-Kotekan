@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 pub use daisy::flash::Flash;
 
 use arplus_control::{newest_groovebox_settings, GrooveboxSettings, Save, WrappedSave};

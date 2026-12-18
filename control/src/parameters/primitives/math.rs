@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 use arplus_dsp::ClampF32;
 pub fn linear_sum(pot: f32, cv: Option<f32>) -> f32 {
     let offset_cv = cv.unwrap_or(0.0) / 5.0;

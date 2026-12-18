@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // >>> for v in range(0, 256):
 // ...     x = -1 + 2 * v / 255
 // ...     y = (3.0 / 2.0) * (x - x ** 3.0 / 3.0)

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 use crate::arpeggiator::Mode as ArpMode;
 use crate::chords::Chord;
 use crate::parameters::CvAssignment;

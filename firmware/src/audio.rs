@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 use daisy::audio::{self, Interface};
 
 pub const BLOCK_LENGTH: usize = audio::BLOCK_LENGTH;

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // ./hack/phase_delay.py lookup > dsp/src/phase_delay_lookup.rs && rustfmt dsp/src/phase_delay_lookup.rs
 pub const TABLE_1_C: usize = 64;
 pub const TABLE_1_C_MIN: f32 = 1.3;

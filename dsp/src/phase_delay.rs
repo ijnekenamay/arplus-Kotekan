@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Phase delay approximation for state variable filter.
 //!
 //! When a signal passes through SVF, it is delayed. How much it is delayed

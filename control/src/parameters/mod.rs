@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 mod arp_mode;
 mod chord;
 mod contour;

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 #[derive(Debug, Eq, PartialEq, defmt::Format)]
 pub struct Debouncer<const N: usize> {
     debounce_filter: DebounceBuffer<N>,

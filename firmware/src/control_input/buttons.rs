@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 use super::debouncer::Debouncer;
 use crate::system::hal::gpio;
 

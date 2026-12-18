@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 use crate::scales::{
     GroupId, ProjectedScale, QuarterTone, ScaleNote, Scales, SelectedScalePerGroup, Tonic,
 };

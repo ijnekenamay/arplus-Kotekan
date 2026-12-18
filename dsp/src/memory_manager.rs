@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Primitive static memory allocator.
 //!
 //! This can be used as a wrapper over a static chunk of memory to let

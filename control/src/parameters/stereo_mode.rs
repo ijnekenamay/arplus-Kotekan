@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 use super::primitives::toggle::{PersistentConfig as TogglePersistentConfig, Toggle};
 use arplus_dsp as dsp;
 

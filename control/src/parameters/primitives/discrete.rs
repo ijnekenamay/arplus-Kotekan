@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 use arplus_dsp::ClampF32;
 pub struct Discrete {
     block_width: f32,

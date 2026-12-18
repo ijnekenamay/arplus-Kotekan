@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // ALLOW: Any of the invariants may be constructed using `try_from_u8`.
 #[allow(dead_code)]
 #[repr(u8)]

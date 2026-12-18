@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 use crate::ad_envelope::{Ad, Config};
 use crate::envelope_follower::EnvelopeFollower;
 use crate::memory_manager::MemoryManager;

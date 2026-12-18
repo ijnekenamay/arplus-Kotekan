@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 pub fn upper_power_of_two(mut n: usize) -> usize {
     if n == 0 {
         return 0;

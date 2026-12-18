@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 use crate::system::hal::gpio;
 
 // XXX: If the length of this changes, it must be reflected in `mod_32`.

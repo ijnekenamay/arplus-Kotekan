@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Envelope follower.
 //!
 //! Based on <https://kferg.dev/posts/2020/audio-reactive-programming-envelope-followers/>.

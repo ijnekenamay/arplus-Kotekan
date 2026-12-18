@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Smoothening of control data and travel distance measurement.
 
 /// Buffer meant for smoothening and history tracking.

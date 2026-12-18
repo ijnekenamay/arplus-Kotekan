@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 const LOG: [f32; 22] = [
     0.0,
     0.005,

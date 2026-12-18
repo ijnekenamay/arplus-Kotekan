@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 use daisy::led::LedUser;
 use fugit::{Duration, ExtU64};
 use stm32h7xx_hal::gpio::PinState;

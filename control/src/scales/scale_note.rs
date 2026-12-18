@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 use super::quarter_tones::QuarterTone;
 
 #[derive(Clone, Copy, Debug, PartialEq, defmt::Format)]

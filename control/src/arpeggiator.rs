@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 use crate::chords::Chord;
 use crate::parameters::SCALE_OFFSET_MAX_STEPS;
 use crate::random::Random;

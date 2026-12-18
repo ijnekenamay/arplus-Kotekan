@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 use crate::calibration::Calibration;
 use arplus_dsp::ClampF32;
 

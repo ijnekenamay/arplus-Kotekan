@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Simple one-pole low-pass filter.
 //!
 //! Based on <https://www.earlevel.com/main/2012/12/15/a-one-pole-filter/>,

@@ -1,34 +1,75 @@
-# Arplus
+# Kotekan
 
-Quantizer, arpeggiator, and string synthesizer in a single module. 
+Alternative firmware for the [zlosynth arplus](https://zlosynth.com/arplus)
+module: a 6-voice physical-modeling ethnic percussion groovebox. Instead of
+the original quantizer/arpeggiator/string synthesizer, Kotekan turns the
+module into a rhythm instrument built around complementary interlocking
+(kotekan), colotomic cycle structure, and microtiming (Pocket).
 
 <p align="center">
-   <img src="modules.jpg" alt="Photo of the module" />
+   <img src="modules.jpg" alt="Photo of the arplus module hardware" />
 </p>
 
-* Karplus-Strong string synthesis with 6-voice polyphony
-* External audio input for custom excitation sources
-* 31 different scales and chords of up to 8 notes
-* Configurable scales
-* CV-controllable arpeggiator patterns
-* Quantized 1V/oct output
-* Three different stereo output modes
+* 6 percussion voices: Karplus-Strong string + modal resonator bank + body,
+  with sympathetic resonance between voices
+* External click required: the sequencer runs only while a clock is present
+  on TRIGGER (1/2/4/8/24 PPQN, persisted). No tap tempo, no internal clock
+* Groove templates (straight, kotekan complementary splitting, colotomic
+  cycle, ...), pattern presets, density thinning, mute scenes, Pocket
+  microtiming with lookahead scheduling
+* External audio input (BURST INPUT) as a custom excitation source
+* QUANT. output: voice-1 trigger out
 * Based around Electro-Smith's [Daisy Patch SM](https://www.electro-smith.com/daisy/patch-sm) platform
 * Programmed in Rust
 
-Find more details about the module, including a feature overview video and a
-user manual, on its [website](https://zlosynth.com/arplus).
+## Current state
+
+The Metal (microtonal) kit vertical slice is implemented: one kit, the
+sequencer/clock engine, settings menu, and persistence. The remaining
+culture kits (Western, Japanese, Arab, Indian), GROUP culture-sphere
+linkage (kit + scale switching together), and Phase 7 tuning connection
+(`scale_degree`) are not implemented yet — GROUP currently cycles a number
+and every group plays the Metal kit. See the roadmap and status annotations
+in [docs/groovebox-spec.md](docs/groovebox-spec.md) (§12) and the interim
+review in [docs/review-2026-12-18.md](docs/review-2026-12-18.md).
+
+The original arplus firmware is still in the tree and builds when the
+`groovebox` Cargo feature is off.
+
+## Build, test, flash
+
+See [DEVELOPMENT.md](DEVELOPMENT.md). In short:
+
+```sh
+make test-groovebox        # groovebox control tests
+make check-groovebox-size  # groovebox build + 120 KiB flash load gate
+make flash-groovebox       # flash groovebox firmware via ST-Link
+make flash-dfu-groovebox   # flash groovebox firmware via DFU
+```
+
+> **Warning:** plain `make flash` / `make flash-dfu` write the **legacy**
+> arplus firmware, not Kotekan.
+
+Documentation: [specification](docs/groovebox-spec.md) (Japanese),
+[quick manual](docs/quick-manual.md) (Japanese, draft),
+[agent notes](docs/AGENT_NOTES.md),
+[hardware checklist](docs/HW_CHECKLIST.md),
+[repository map](docs/REPO_MAP.md).
 
 # License
 
-Software of Kaseta is distributed under the terms of the General Public License
-version 3. See [LICENSE-SOFTWARE](LICENSE-SOFTWARE) for details.
+Software of Kotekan is distributed under the terms of the General Public
+License version 3 or later. See [LICENSE-SOFTWARE](LICENSE-SOFTWARE) for
+details.
 
 Schematics and PCB layout are distributed under the terms of Creative Commons
 BY-SA. See [LICENSE-HARDWARE](LICENSE-HARDWARE) for details.
 
 The manual is also distributed under the terms of Creative Commons BY-SA. See
 [LICENSE-MANUAL](LICENSE-MANUAL) for details.
+
+See [NOTICE](NOTICE) for attribution of the upstream arplus project this
+firmware is derived from.
 
 # Derivative work
 
@@ -54,4 +95,6 @@ of the project and compatability between its software and hardware.
 
 See [DEVELOPMENT.md](DEVELOPMENT.md) to find some basic commands to interact
 with the project. To learn more, read the code. A good place to start would be
-[firmware/src/main.rs](firmware/src/main.rs).
+[firmware/src/main.rs](firmware/src/main.rs),
+[control/src/groovebox.rs](control/src/groovebox.rs), and
+[dsp/src/kit.rs](dsp/src/kit.rs).

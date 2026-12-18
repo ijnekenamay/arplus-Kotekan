@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Write to and read from a ring buffer, keeping data in a static slice.
 
 use core::fmt;
