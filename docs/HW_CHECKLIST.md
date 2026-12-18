@@ -1,7 +1,7 @@
 # Hardware Validation Checklist
 
 Run these checks manually on a Patch SM. No hardware was flashed during
-implementation (batches 1–7 included). Flash the groovebox firmware with
+implementation (batches 1–9 included). Flash the groovebox firmware with
 `make flash-groovebox` (ST-Link) or `make flash-dfu-groovebox` (DFU) —
 plain `make flash` writes the legacy firmware. Record the firmware commit
 with every result.
@@ -110,3 +110,22 @@ with every result.
     before batch 6). Likewise change RS/NX to Gesture, wait 10 seconds,
     power-cycle, and confirm the mode is restored and legacy calibration
     data remains intact.
+
+## Culture spheres and tuning (batch 9)
+
+21. GROUP cycles the five culture spheres: while the click runs the
+    incoming silhouette blinks at ~2 Hz and the switch lands on the
+    next bar head (scale resets to the culture default); with the
+    click stopped it applies immediately. Non-Metal cultures keep
+    the Metal kit for now — verify the tuning change is audible
+    (e.g. microtonal/slendro vs Japanese/Hirajoshi) and that ringing
+    voices ring out across the switch without clicks or pitch jumps.
+22. SCALE cycles all 33 scales across groups (binary index blinks
+    while pending); kit/culture must not change. Spot-check
+    microtonal scales (Hijaz neutral notes, slendro/pelog
+    approximations) against a tuner at Tune center: voice 0 tonic
+    55 Hz, voice 4 440 Hz in slendro. Tune knob bends the whole
+    kit ±12 semitones continuously, including ringing voices.
+23. Select a culture/scale, wait at least 10 seconds, power-cycle:
+    the selection must be restored. With settings erased, startup
+    must be microtonal/Metal in slendro approximation.

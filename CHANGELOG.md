@@ -11,8 +11,11 @@ backwards compatibility.
   feature; not yet released or hardware-verified). Metal kit vertical
   slice: 6-voice physical-modeling percussion, click-driven sequencer
   (external clock required, no tap tempo / internal clock), groove
-  templates, Pocket microtiming, settings menu with persisted PPQN.
-  Fix batches 1-8 (2026-12-18, see docs/AGENT_NOTES.md): CI with
+  templates, Pocket microtiming, settings menu with persisted PPQN,
+  GROUP culture-sphere linkage (kit + scale group) and Phase 7
+  tuning connection (scale degrees, slendro/pelog approximations;
+  non-Metal kits pending Phases 9-12).
+  Fix batches 1-9 (2026-12-18, see docs/AGENT_NOTES.md): CI with
   groovebox build and 120 KiB size gate; lookahead timing and single
   time source; external-clock robustness; gain normalization, gate
   hand-mute, velocity curve, role-based gate lengths; flash size
