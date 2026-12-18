@@ -27,7 +27,9 @@ mod scales;
 #[cfg(not(feature = "groovebox"))]
 use arplus_dsp::{Attributes as DSPAttributes, TriggerAttributes as DSPTriggerAttributes};
 
-pub use crate::groovebox_settings::{GrooveboxSettings, RsnxJackMode};
+pub use crate::groovebox_settings::{
+    newest as newest_groovebox_settings, GrooveboxSettings, RsnxJackMode,
+};
 pub use crate::inputs::ControlInputSnapshot;
 pub use crate::save::{Save, WrappedSave};
 

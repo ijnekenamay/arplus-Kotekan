@@ -200,10 +200,16 @@ pub struct GrooveboxController {
 
 impl GrooveboxController {
     pub fn with_settings(seed: u64, settings: GrooveboxSettings) -> Self {
-        let (clock, clock_failed) = match ClockEngine::new(SAMPLE_RATE) {
+        let (mut clock, clock_failed) = match ClockEngine::new(SAMPLE_RATE) {
             Ok(clock) => (Some(clock), false),
             Err(_) => (None, true),
         };
+        // Restore the persisted external-clock division. Settings
+        // decoding already validated the value; ignore failure anyway
+        // so a bad record can never wedge startup.
+        if let Some(clock) = clock.as_mut() {
+            let _ = clock.set_ppqn(settings.ppqn);
+        }
         let (sequencer, sequencer_failed) = match Sequencer::new(
             PatternSource::Preset(0),
             seed as u32,
@@ -528,6 +534,8 @@ impl GrooveboxController {
                     .unwrap_or(2);
                 let next = PPQN_OPTIONS[(index + 1) % PPQN_OPTIONS.len()];
                 self.fault |= clock.set_ppqn(next).is_err();
+                self.settings.ppqn = next;
+                self.settings_dirty = true;
             }
         } else {
             self.settings.rsnx_jack_mode = match self.settings.rsnx_jack_mode {
@@ -805,7 +813,7 @@ mod tests {
     }
 
     #[test]
-    fn reset_long_press_opens_volatile_settings_and_cycles_ppqn() {
+    fn reset_long_press_opens_settings_and_cycles_ppqn() {
         let mut controller = GrooveboxController::with_settings(1, GrooveboxSettings::default());
         let mut inputs = inputs();
         let mut buttons = [false; 7];
@@ -828,6 +836,27 @@ mod tests {
 
         assert_eq!(controller.clock.as_ref().unwrap().ppqn(), 8);
         assert!(controller.settings_mode);
+        // The new division is marked for persistence.
+        assert_eq!(
+            controller.take_settings_update(),
+            Some(GrooveboxSettings {
+                ppqn: 8,
+                ..GrooveboxSettings::default()
+            })
+        );
+    }
+
+    #[test]
+    fn persisted_ppqn_is_restored_at_startup() {
+        let settings = GrooveboxSettings {
+            ppqn: 24,
+            ..GrooveboxSettings::default()
+        };
+        let controller = GrooveboxController::with_settings(1, settings);
+        assert_eq!(controller.clock.as_ref().unwrap().ppqn(), 24);
+        // Restoring does not itself dirty the settings.
+        let mut controller = controller;
+        assert_eq!(controller.take_settings_update(), None);
     }
 
     #[test]
@@ -889,7 +918,8 @@ mod tests {
         assert_eq!(
             controller.take_settings_update(),
             Some(GrooveboxSettings {
-                rsnx_jack_mode: RsnxJackMode::Gesture
+                rsnx_jack_mode: RsnxJackMode::Gesture,
+                ..GrooveboxSettings::default()
             })
         );
     }
