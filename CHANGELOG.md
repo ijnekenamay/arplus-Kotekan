@@ -6,6 +6,26 @@ backwards compatibility.
 
 ## Unreleased
 
+* Kotekan: advanced experimental batch (2026-12-19) — owner
+  memo evaluated in `docs/advanced-experimental.md`
+  (adopt/integrate/reject). INTERACTION macro (assignable CV
+  appended after Probability; settings sixth TONE zone;
+  persisted GBST v5 byte 37, default 128, v4 migrates to
+  default; 0 = previous behavior exactly) scales: Directed
+  Sympathy (affinity matrix learned from co-ringing strikes,
+  effective coupling = static x bounded [0.65, 1.35] factor,
+  clamp 1.2), Ghost Memory (per-voice heat thins hot voices
+  via Probability, neglected recover; resets at locked cycle
+  head), Tihai Engine (armed INTERACTION >= 96; 3 statements
+  in final cycle span, landing hit exactly on cycle head,
+  structural priority, scene-respecting). QUANT audit: path
+  verified end-to-end (voice 0 -> 0/+5 V DAC pulse, step/4
+  clamped 10-25 ms, audible timing); voice 0 now exempt from
+  Probability/Ghost Memory thinning so the jack pulses
+  whenever the foundation speaks. Load 118,444/122,880
+  (headroom 4,436), stack gate OK. New
+  `kotekan-groovebox.bin` (118,448 bytes).
+
 * Kotekan: character peakiness + extreme width (2026-12-19) —
   owner feedback: voices too similar, no depth. Per-voice
   spread now covers filter cutoff/resonance, shell size, modal

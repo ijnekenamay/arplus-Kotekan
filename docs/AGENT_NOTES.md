@@ -881,3 +881,56 @@ three recommended parameters as a separate batch.
   SHA-256 d1e1e4795490f2e320e0f7d93cc90042d1f12308ad7f991966c5ca3c017079b7.
   Hardware retest pending: voice individuality/depth, width
   max extremity vs phaseyness, level/distortion unchanged.
+
+## Advanced experimental batch (2026-12-19)
+- Design/evaluation: docs/advanced-experimental.md (adopt
+  Directed Sympathy/Ghost Memory/Tihai; integrate Living
+  Tuning/Moire/Decay Cascade/Harmonic Collision later; defer
+  Shadow Rhythm; reject Gravity/Debt/Chaos/Asymmetric Loop).
+- INTERACTION: CvAssignment::Interaction appended (index 11);
+  settings sixth TONE zone, options [0,64,128,166,204,255];
+  GBST v5 byte 37, default 128, v4/v3 migrate to default;
+  live = clamp(base + CV/5); feeds MacroValues::interaction
+  and SequenceParameters::interaction. 0 = previous exact.
+- Directed Sympathy: sympathy_affinity[6][6] learned at
+  strike (co-ringing activity, decay 0.995/strike, rise
+  0.18*ringing); effective coupling static*(1-0.35i+0.70i*a)
+  clamp 1.2; send weights + return gate use effective;
+  trigger-time O(36) only when i>0. Test: affinity learns,
+  extremes (sympathy/decay/interaction max, 40 strikes)
+  finite peak <1, coupling <=1.2.
+- Ghost Memory: memory_heat[6] velocity-weighted (ghost 0.4,
+  boundary excluded, cap 6), decay 0.97/step; probability
+  factor 1+i*(0.25(1-h)-0.55h), h=heat/3 clamp; resets with
+  articulation (locked cycle head/RESET). Test: thins vs
+  plain at prob 200, deterministic, i=0 exact.
+- Tihai: armed interaction>=96, width>=8; statement_len=
+  width/4, 3 statements in final span, motif roles
+  Key/Upper/Shimmer rotated per rep, ghost-memory tie-break,
+  velocity density/rep scaled; landing structural accent
+  vel 240 exactly cycle step 0 only if statements sounded
+  (tihai_pending). Structural bypasses Probability, respects
+  Scene, merges candidates. Test widths/bars
+  (16,4)(12,4)(8,4)(16,1)(12,2) landing on head; disarmed
+  at 95 adds nothing.
+- QUANT audit: voice0 trigger -> quant_queue (audible sample,
+  width step/4 clamp 10-25ms) -> quant_gate -> ControlOutput
+  cv 5.0/0.0 -> DAC PIN_C10 f32_cv_to_u16. Host test
+  quant_gate_pulses_on_voice_zero_hits passes. Fix: voice 0
+  exempt from Probability/Ghost Memory (skeleton), so jack
+  pulses whenever foundation speaks; sparse density = sparse
+  pulses by design; +5V max may not trigger >5V-threshold
+  modules. Manual updated with exact behavior.
+- Demo kotekan-advanced-2026-12-19.wav 33.00s, 465 triggers,
+  peak before norm 0.1997, sections 4 bars each:
+  0-8s interaction 0, 8-16s 0.5, 16-24s 1.0+prob 200
+  (memory thinning), 24-32s 1.0 (tihai landings), ring-out.
+- Tests dsp 117 passed/8 ignored (release; debug suite very
+  slow on shared CPU), control 119, groovebox 164, clippy
+  dsp lib -D warnings clean, control 24 pre-existing
+  warnings, fmt clean, load 118,444/122,880 headroom 4,436,
+  stack gate OK (worst nesting 19,240). Bin 118,448 B
+  SHA-256 cc04cd4db8c0dfc0cc0bf1a4978a0c9744a2007dcb80f2bb49c98779e3896753.
+  Hardware listening pending: interaction sweep feel, tihai
+  landing audibility, memory thinning over minutes, QUANT
+  pulse on owner's receiving module.

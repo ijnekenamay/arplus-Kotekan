@@ -64,9 +64,15 @@ make flash-dfu-groovebox   # flash groovebox firmware via DFU
 
 A prebuilt groovebox image for the Daisy Patch SM is committed at the
 repository root: [`kotekan-groovebox.bin`](kotekan-groovebox.bin)
-(115,656 bytes, built 2026-12-19 with the `groovebox` feature only;
+(118,448 bytes, built 2026-12-19 with the `groovebox` feature only;
 SHA-256
-`d1e1e4795490f2e320e0f7d93cc90042d1f12308ad7f991966c5ca3c017079b7`).
+`cc04cd4db8c0dfc0cc0bf1a4978a0c9744a2007dcb80f2bb49c98779e3896753`).
+Advanced batch: INTERACTION macro (assignable CV + settings
+base, GBST v5) scaling Directed Sympathy (learned affinity
+network), Ghost Memory (history-thinned probability), and
+Tihai (3-statement landing on the cycle head); QUANT audit:
+voice 0 exempt from probability/memory thinning so the jack
+pulses reliably (0->+5 V, 10-25 ms, audible timing).
 Hardware rounds 7-8: owner recordings showed DMA-buffer
 repeats from audio ISR overrun (round 6: 72% of energy in
 500-1000 Hz; round 7 half-rate engine: 27%, repeats mostly
