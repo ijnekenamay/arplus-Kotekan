@@ -1079,6 +1079,12 @@ pub struct KitEngine<'a, const MODES: usize = 6> {
     sample_rate: f32,
     macros: MacroValues,
     sympathy_sends: [f32; VOICE_COUNT],
+    /// Cached per-voice bus send weights (harmonic agreement with
+    /// the receptive receivers), recomputed only when the
+    /// receptive mask or the coupling matrix changes instead of
+    /// per sample.
+    send_weights: [f32; VOICE_COUNT],
+    send_weight_mask: u8,
     /// Harmonic-gated sympathy coupling (item 1): coupling[source]
     /// [receiver] from the pitch ratio between the two voices.
     /// Near-integer ratios couple strongly; inharmonic relations
@@ -1178,6 +1184,11 @@ impl<'a, const MODES: usize> KitEngine<'a, MODES> {
                 core::ptr::addr_of_mut!((*engine).sympathy_sends),
                 [0.0; VOICE_COUNT],
             );
+            core::ptr::write(
+                core::ptr::addr_of_mut!((*engine).send_weights),
+                [0.0; VOICE_COUNT],
+            );
+            core::ptr::write(core::ptr::addr_of_mut!((*engine).send_weight_mask), 0xFF);
             core::ptr::write(
                 core::ptr::addr_of_mut!((*engine).sympathy_coupling),
                 [[1.0; VOICE_COUNT]; VOICE_COUNT],
@@ -1406,29 +1417,42 @@ impl<'a, const MODES: usize> KitEngine<'a, MODES> {
         {
             self.routing_dirty = true;
         }
+        // Refresh cached send weights when the receptive set
+        // changes (gate open/close), not per sample.
+        let mut receptive_mask = 0u8;
+        for index in 0..VOICE_COUNT {
+            if self.voices[index].is_receptive() {
+                receptive_mask |= 1 << index;
+            }
+        }
+        if receptive_mask != self.send_weight_mask {
+            self.send_weight_mask = receptive_mask;
+            for index in 0..VOICE_COUNT {
+                // Send weight: how harmonically this voice agrees
+                // with the currently receptive receivers.
+                let mut weight = 0.0;
+                let mut receivers = 0.0;
+                for receiver in 0..VOICE_COUNT {
+                    if receiver != index && receptive_mask & (1 << receiver) != 0 {
+                        weight += self.sympathy_coupling[index][receiver];
+                        receivers += 1.0;
+                    }
+                }
+                self.send_weights[index] = if receivers > 0.0 {
+                    weight / receivers
+                } else {
+                    0.0
+                };
+            }
+        }
         let mut left = 0.0;
         let mut right = 0.0;
         let mut bridge_input = 0.0;
         for index in 0..VOICE_COUNT {
             let sample = self.voices[index].next_sample();
             self.activity[index] = sample.abs().max(self.activity[index] * 0.9999);
-            if self.voices[index].is_receptive() {
-                // Send weight: how harmonically this voice agrees
-                // with the currently receptive receivers.
-                let mut weight = 0.0;
-                let mut receivers = 0.0;
-                for receiver in 0..VOICE_COUNT {
-                    if receiver != index && self.voices[receiver].is_receptive() {
-                        weight += self.sympathy_coupling[index][receiver];
-                        receivers += 1.0;
-                    }
-                }
-                let weight = if receivers > 0.0 {
-                    weight / receivers
-                } else {
-                    0.0
-                };
-                bridge_input += sample * self.sympathy_sends[index] * weight;
+            if sample != 0.0 && receptive_mask & (1 << index) != 0 {
+                bridge_input += sample * self.sympathy_sends[index] * self.send_weights[index];
             }
             left += sample * self.pan_gains[index][0];
             right += sample * self.pan_gains[index][1];
@@ -1490,6 +1514,7 @@ impl<'a, const MODES: usize> KitEngine<'a, MODES> {
             self.routing_update_count += 1;
         }
         self.routing_dirty = false;
+        self.send_weight_mask = 0xFF;
         for index in 0..VOICE_COUNT {
             self.routing_idle_state[index] = self.voices[index].is_idle();
             // Idle voices follow the current kit/tuning; ringing

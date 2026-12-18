@@ -567,3 +567,49 @@ three recommended parameters as a separate batch.
   idle-measuring,groovebox + diag-blink builds pass; size gate
   and stack gate pass for groovebox and legacy. Hardware retest
   pending.
+
+## Hardware round 3: loud beep, solid USER LED (2026-12-18)
+
+- [fact] Owner flashed the stack-fix groovebox bin (104,960 B):
+  USER LED solid on, panel LEDs none, knobs/switches/clock dead,
+  stereo output continuous extremely loud beep/noise. Audio DMA
+  evidently started (codec PCM3060 + SAI/DMA start only in
+  audio_interface.spawn() near end of RTIC init), so init got
+  past QSPI Save/settings load, controller/engine construction.
+  QSPI/clock/calibration hang before spawn cannot explain DMA
+  noise. Logic-panic audit found no smoking gun (groovebox paths
+  guarded; init_in_place field-complete 12/12, 46/46, 22/22,
+  5/5). Most consistent: audio ISR (priority 4) saturating /
+  faulting after spawn, starving control (3) and version (1)
+  tasks; fault_blink disabled interrupts leaving DMA looping
+  the unzeroed NOLOAD TX buffer (.sram1_bss) at full scale.
+  Fault blink delays were ~17 ms at 480 MHz, reading as solid.
+- [fact] Host bench (opt-z): KitEngine idle 83 ms and ringing
+  97 ms per audio-second; idle voices cost nearly as much as
+  ringing because configure_idle cleared `rested`, so no idle
+  fast path ever engaged. Fixes: Percussion idle fast path
+  (rested + no thunk/noise queued -> exact silence, slew states
+  snapped, excitation phase advanced), configure_idle preserves
+  `rested`, cached sympathy send weights, dsp back to opt-level
+  3 (size headroom existed), dsp_loop priority 4 -> 3 (equal to
+  control; worst case dropout, never dead panel). Host idle
+  after: ~10 ms per audio-second.
+- [fact] Safety: hard output clamp +/-0.7 with NaN -> silence on
+  every block (both variants), groovebox startup mute 0.25 s +
+  0.25 s fade, panic/HardFault handlers stop DMA1 streams and
+  SAI1 via raw registers before blinking (DMA1 0x4002_0000
+  S0CR/S1CR EN bit; SAI1 0x4001_5800 CHA/CHB CR1 SAIEN bit 16),
+  fault flashes slowed to ~100 ms. update_buffer no longer
+  panics on DMA Err (spurious IRQ skips one clamped block).
+- [fact] New bins: kotekan-groovebox.bin 109,200 B, SHA-256
+  5cb9baba2b6ffd8f8ab76d93efbd2bb70e60dffe093b8f8d7f7d474cd1d9ea50;
+  kotekan-diag-muted.bin 109,064 B (groovebox,diag-muted: output
+  hard-muted, control/LED/clock alive), SHA-256
+  26c94b0b4c7cdb2a32ea51e0b407db90a595ec8aa51e639933ebd0f47e291a0b.
+  SP 0x2001f410 both. Load size 109,196 / 122,880.
+- [fact] Retest: volume fully down first. Expected: USER LED on
+  at power-up, version blink, panel pattern preview without
+  click, silence for ~0.5 s then fade-in, click into TRIG
+  (PPQN 4) starts sequencer. If panel still dead, try
+  diag-muted to split audio vs control; note USER LED pattern
+  (solid / 2-flash panic / 3-flash HardFault, now ~100 ms).

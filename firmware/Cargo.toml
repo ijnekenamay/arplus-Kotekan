@@ -15,6 +15,9 @@ default-members = ["."]
 idle-measuring = []
 profiling = []
 groovebox = ["arplus-control/groovebox"]
+# Diagnostic: hard-mute audio output while keeping control/LED/clock
+# alive, to isolate control-path faults from audio-path faults.
+diag-muted = []
 
 [lib]
 harness = false
@@ -74,15 +77,15 @@ lto = "fat"
 opt-level = "z"
 panic = "abort"
 
-# Sound-variation batch: dsp at opt-level "z" (was 3; "s" still
-# left the image 508 bytes over the 120 KiB gate). The kit
-# character tables + fixed filter pushed the image over; "z"
-# recovers ~8.7 KiB. The per-sample work is simple
-# multiply-add and no transcendentals were added, but CPU
-# headroom on hardware (idle-measuring) must be confirmed
-# before flashing.
+# dsp back at opt-level 3 (2026-12-18 hardware bring-up): the
+# sound-variation batch had dropped it to "z" for size, but the
+# stack-fix image has ~17 KiB of headroom under the 120 KiB gate,
+# and the groovebox engine at "z" plausibly overran the 0.67 ms
+# audio block on hardware (solid USER LED, dead panel, DMA
+# looping unwritten buffer garbage). Audio CPU headroom wins
+# over size while the gate passes.
 [profile.release.package.arplus-dsp]
-opt-level = "z"
+opt-level = 3
 
 # Phrase lock / loop window batch: control code is 1 kHz
 # housekeeping, not the audio hot path, so it optimizes for

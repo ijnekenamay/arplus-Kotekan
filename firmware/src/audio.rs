@@ -34,21 +34,25 @@ impl AudioInterface {
 
     /// Process audio buffer.
     ///
+    /// A DMA error (interrupt with neither half-transfer nor
+    /// transfer-complete flag set, e.g. a spurious/early first
+    /// IRQ) is ignored rather than panicking: panicking here
+    /// disables interrupts in the fault handler and leaves DMA
+    /// looping the unzeroed TX buffer as full-scale noise
+    /// (observed on hardware 2026-12-18). Skipping one block
+    /// repeats the previous, clamped, block instead.
+    ///
     /// # Panics
     ///
-    /// This can panic if executed outside of `DMA1_STR1` interrupt or if it
-    /// took too long to process.
+    /// Panics only if called before spawn.
     pub fn update_buffer(&mut self, callback: impl FnMut(&mut [(f32, f32); BLOCK_LENGTH])) {
-        self.interface
+        let _ = self
+            .interface
             .as_mut()
             // PANIC: This won't panic unless this method is called before
             // spawn. That would be a serious bug impossible to recover from
             // so this is ok to keep.
             .unwrap()
-            .handle_interrupt_dma1_str1(callback)
-            // PANIC: This would fail if timing is bad, or if the method is
-            // not used correctly. Both are unlikely, and if they happened,
-            // they are a serious bug that should not be ignored.
-            .unwrap();
+            .handle_interrupt_dma1_str1(callback);
     }
 }

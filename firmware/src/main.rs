@@ -252,6 +252,17 @@ mod app {
                 }
                 *sample = self.engine.next_sample();
             }
+            // Startup mute + fade-in: the first ~0.25 s after audio
+            // start is silent, then gain ramps over ~0.25 s, so a
+            // misbehaving engine state at boot cannot blast the
+            // outputs before control has run.
+            let gain = startup_gain(self.sample_cursor);
+            if gain < 1.0 {
+                for sample in buffer.iter_mut() {
+                    sample.0 *= gain;
+                    sample.1 *= gain;
+                }
+            }
             self.sample_cursor += buffer.len() as u64;
         }
 
@@ -266,6 +277,53 @@ mod app {
                     .voice_activity()
                     .map(|level| (level * 250.0).clamp_f32(0.0, 15.0) as u8),
             )
+        }
+    }
+
+    /// Startup mute/fade gain from the audio sample cursor:
+    /// silent for the first quarter second, linear ramp over the
+    /// next quarter second, then unity.
+    #[cfg(feature = "groovebox")]
+    fn startup_gain(sample_cursor: u64) -> f32 {
+        let mute = (SAMPLE_RATE / 4) as u64;
+        let ramp = (SAMPLE_RATE / 4) as u64;
+        if sample_cursor < mute {
+            0.0
+        } else if sample_cursor >= mute + ramp {
+            1.0
+        } else {
+            (sample_cursor - mute) as f32 / ramp as f32
+        }
+    }
+
+    /// Hard output safety clamp applied to every rendered block,
+    /// both firmware variants: non-finite samples become silence
+    /// and magnitude is capped well below full scale (musical
+    /// worst-case peaks measure around -8 dBFS), so no engine
+    /// state can put full-scale garbage on the outputs.
+    fn clamp_output(buffer: &mut [(f32, f32); arplus_firmware::audio::BLOCK_LENGTH]) {
+        #[cfg(feature = "diag-muted")]
+        {
+            for sample in buffer.iter_mut() {
+                *sample = (0.0, 0.0);
+            }
+            return;
+        }
+        #[cfg(not(feature = "diag-muted"))]
+        {
+            const LIMIT: f32 = 0.7;
+            for sample in buffer.iter_mut() {
+                sample.0 = if sample.0.is_finite() {
+                    sample.0.clamp(-LIMIT, LIMIT)
+                } else {
+                    0.0
+                };
+                sample.1 = if sample.1.is_finite() {
+                    sample.1.clamp(-LIMIT, LIMIT)
+                } else {
+                    0.0
+                };
+            }
         }
     }
 
@@ -669,6 +727,13 @@ mod app {
         control_output_interface.set_groovebox_state(&desired_output_state);
     }
 
+    // Priority 3, equal to control_loop, not above it: the
+    // groovebox engine is far heavier than the legacy DSP, and at
+    // priority 4 an overrunning audio ISR starved control/version
+    // tasks entirely (2026-12-18 hardware: solid USER LED, dead
+    // panel/knobs/clock, DMA looping unwritten buffer garbage at
+    // full scale). Equal priority serializes audio and control:
+    // worst case is an audio dropout, never a dead panel.
     #[task(
         binds = DMA1_STR1,
         local = [
@@ -679,7 +744,7 @@ mod app {
             dsp_attributes_consumer,
             groovebox_audio_endpoint,
         ],
-        priority = 4,
+        priority = 3,
     )]
     fn dsp_loop(cx: dsp_loop::Context) {
         let audio_interface = cx.local.audio_interface;
@@ -727,6 +792,7 @@ mod app {
                     *sample = (0.0, 0.0);
                 }
             }
+            clamp_output(buffer);
         });
         #[cfg(feature = "groovebox")]
         if let Some(audio) = dsp.as_deref_mut() {

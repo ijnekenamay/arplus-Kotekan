@@ -6,6 +6,22 @@ backwards compatibility.
 
 ## Unreleased
 
+* Kotekan: hardware round 3 — the stack-fix image booted with a
+  solid USER LED, dead panel, and continuous full-scale output
+  noise. Audio ISR saturation/fault after DMA start starved
+  control/version tasks and left DMA looping the unzeroed TX
+  buffer. Fixes: idle-voice fast path in the DSP (idle engine
+  host cost 83 -> ~10 ms per audio-second; `configure_idle` no
+  longer clears `rested`), cached sympathy send weights, dsp
+  back to opt-level 3, audio task priority equal to control
+  (dropout instead of dead panel), hard output clamp and
+  startup mute/fade, panic/HardFault handlers stop DMA/SAI
+  before blinking (~100 ms flashes), DMA error no longer
+  panics. New `kotekan-groovebox.bin` (109,200 bytes) and
+  diagnostic `kotekan-diag-muted.bin` (output hard-muted,
+  control/LED/clock alive) at the repository root. Turn volume
+  fully down before first power-up with any new image.
+
 * Kotekan: fix first-hardware-boot failure (no LED/sound/clock).
   Root cause was stack overflow in RTIC init: the init frame was
   82,880 bytes against a 47,728-byte flip-link stack, so the first

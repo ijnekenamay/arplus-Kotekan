@@ -53,11 +53,20 @@ make flash-dfu-groovebox   # flash groovebox firmware via DFU
 > **Warning:** plain `make flash` / `make flash-dfu` write the **legacy**
 > arplus firmware, not Kotekan.
 
+> **Warning:** the previous prebuilt image (104,960 bytes, SHA-256
+> `64515dc8…`) booted on hardware with a solid USER LED, dead panel,
+> and **continuous full-scale noise on the stereo output** — turn
+> mixer/headphone volume fully down before first power-up with any
+> new image. The current image adds a hard output clamp, startup
+> mute/fade, and fault handlers that stop the audio DMA before
+> blinking, so a fault can no longer leave DMA looping the
+> unzeroed TX buffer.
+
 A prebuilt groovebox image for the Daisy Patch SM is committed at the
 repository root: [`kotekan-groovebox.bin`](kotekan-groovebox.bin)
-(104,960 bytes, built 2026-12-18 with the `groovebox` feature only;
+(109,200 bytes, built 2026-12-18 with the `groovebox` feature only;
 SHA-256
-`64515dc80e778838bd267f576f76a77a3ac4ff83a806d78d60552c47af5a3869`).
+`5cb9baba2b6ffd8f8ab76d93efbd2bb70e60dffe093b8f8d7f7d474cd1d9ea50`).
 Flash it to internal flash at `0x08000000`, e.g. via DFU:
 `dfu-util -a 0 -s 0x08000000:leave -D kotekan-groovebox.bin -d ,0483:df11`,
 or rebuild and flash in one step with `make flash-groovebox` /
@@ -110,6 +119,13 @@ Test order when a board shows nothing:
 3. `kotekan-groovebox.bin` above. If legacy works but groovebox
    does not, the groovebox image is at fault; note the USER LED
    state (stuck on / double / triple flash) when reporting.
+4. [`kotekan-diag-muted.bin`](kotekan-diag-muted.bin) (109,064
+   bytes, SHA-256
+   `26c94b0b4c7cdb2a32ea51e0b407db90a595ec8aa51e639933ebd0f47e291a0b`):
+   groovebox with audio output hard-muted (`diag-muted` feature),
+   control/LED/clock alive. If the panel preview and clock work
+   here but not in the normal image, the audio path is at fault;
+   if the panel is still dead, control/init is at fault.
 
 Documentation: [specification](docs/groovebox-spec.md) (Japanese),
 [quick manual](docs/quick-manual.md) (Japanese, draft),

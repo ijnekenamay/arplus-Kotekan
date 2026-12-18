@@ -935,7 +935,12 @@ impl<const MODES: usize> Percussion<MODES> {
         self.gate_remaining = usize::MAX;
         self.gain_phase = 1.0;
         self.damp_scale = 1.0;
-        self.rested = false;
+        // `rested` is preserved: configuring coefficients on a
+        // zeroed voice creates no sound, and clearing it here made
+        // every idle voice run the full per-sample path forever
+        // (the idle fast path in `next_sample` never engaged).
+        // A voice with ringing sympathy state is not rested and
+        // stays that way until its mute completes.
     }
 
     /// True while the voice is receptive (never struck, or hand mute
@@ -1097,7 +1102,48 @@ impl<const MODES: usize> Percussion<MODES> {
     /// voice is hand-muted (spec 4.3.3): the output fades over
     /// `MUTE_FADE_SECONDS` and the internal resonance is damped to rest,
     /// so re-triggering does not resurrect the old ring.
+    /// True while the voice is at exact rest (state zeroed after
+    /// hand mute, or never struck) with nothing queued to sound.
+    pub(crate) fn is_rested(&self) -> bool {
+        // `rested` implies the excitation queue is zero: every
+        // path that queues excitation (strike, sympathy, external)
+        // clears `rested`, and mute completion / reset zero the
+        // queue before setting it.
+        self.rested && self.thunk_remaining == 0 && self.mechanical_noise_remaining == 0
+    }
+
     pub fn next_sample(&mut self) -> f32 {
+        // Idle fast path: a rested voice with no queued excitation
+        // is exactly silent, so skip the modal bank / string /
+        // body / filter work. This matters on hardware: six idle
+        // voices at 95.6 kHz otherwise cost nearly as much as six
+        // ringing ones, and the audio ISR (priority above control)
+        // can starve control/LED tasks before the first click
+        // (observed 2026-12-18: solid USER LED, dead panel, DMA
+        // looping unwritten buffer garbage). Slew states simply
+        // pause while rested; configure() snaps them for a silent
+        // voice, and any injection clears `rested` before the
+        // next sample, so nothing audible is skipped.
+        if self.is_rested() {
+            // Keep the excitation queue phase advancing so a later
+            // strike queues its burst at the same relative offset
+            // as it would have without the fast path, and snap the
+            // slew states to their targets (silent, so no click)
+            // so a retrigger after a mute starts from the same
+            // state as a fresh voice.
+            self.excitation_index = (self.excitation_index + 1) % EXCITER_QUEUE;
+            self.feedback = self.feedback_target;
+            self.body_amount = self.body_amount_target;
+            self.low_trim = self.low_trim_target;
+            self.mode_gains = self.mode_gain_targets;
+            self.filter_coeffs = self.filter_coeff_targets;
+            self.write_delay = self.target_delay;
+            self.glide_remaining = 0;
+            self.tension_env = 0.0;
+            self.tension_applied = 0.0;
+            self.external_budget_state = 0.0;
+            return 0.0;
+        }
         // Desired delay follows the strike-glide trajectory; the
         // actual read position slews toward it with a bounded step
         // so a retrigger with changed Tune/glide never jumps the

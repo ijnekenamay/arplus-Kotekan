@@ -45,18 +45,46 @@ fn delay(cycles: u32) {
     cortex_m::asm::delay(cycles);
 }
 
+/// Stop the audio DMA streams and SAI1 via raw registers.
+///
+/// Safety: the DMA TX buffer lives in a NOLOAD section that is
+/// never zeroed, so if firmware dies after audio start with
+/// interrupts disabled, DMA keeps looping whatever garbage was in
+/// RAM as full-scale noise (observed on hardware 2026-12-18:
+/// continuous loud beep, dangerous to mixer/headphones). Killing
+/// the streams and the SAI blocks silences the output regardless
+/// of buffer contents. Addresses: DMA1 0x4002_0000 (S0CR +0x10,
+/// S1CR +0x28, EN = bit 0), SAI1 0x4001_5800 (CHA CR1 +0x04,
+/// CHB CR1 +0x24, SAIEN = bit 16) on STM32H750.
+pub fn stop_audio() {
+    const DMA1_S0CR: *mut u32 = 0x4002_0010 as *mut u32;
+    const DMA1_S1CR: *mut u32 = 0x4002_0028 as *mut u32;
+    const SAI1_CHA_CR1: *mut u32 = 0x4001_5804 as *mut u32;
+    const SAI1_CHB_CR1: *mut u32 = 0x4001_5824 as *mut u32;
+    unsafe {
+        DMA1_S0CR.write_volatile(DMA1_S0CR.read_volatile() & !1);
+        DMA1_S1CR.write_volatile(DMA1_S1CR.read_volatile() & !1);
+        SAI1_CHA_CR1.write_volatile(SAI1_CHA_CR1.read_volatile() & !(1 << 16));
+        SAI1_CHB_CR1.write_volatile(SAI1_CHB_CR1.read_volatile() & !(1 << 16));
+    }
+}
+
 /// Fault pattern, never returns: `blinks` short flashes, a pause,
 /// repeat. Panic uses 2, HardFault uses 3, so the two are
-/// distinguishable on the bench without a probe.
+/// distinguishable on the bench without a probe. Audio is stopped
+/// first so a fault can never leave DMA looping garbage at full
+/// scale. Delays assume the 480 MHz run clock (~100 ms flashes);
+/// the previous 8M-cycle flashes were ~17 ms and read as solid.
 pub fn fault_blink(blinks: u32) -> ! {
     cortex_m::interrupt::disable();
+    stop_audio();
     loop {
         for _ in 0..blinks {
             user_led_on();
-            delay(8_000_000);
+            delay(48_000_000);
             user_led_off();
-            delay(8_000_000);
+            delay(48_000_000);
         }
-        delay(48_000_000);
+        delay(240_000_000);
     }
 }
