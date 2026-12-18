@@ -428,8 +428,9 @@ impl<'a, const MODES: usize> KitEngine<'a, MODES> {
                 libm::sqrtf((1.0 - pan) * 0.5),
                 libm::sqrtf((1.0 + pan) * 0.5),
             ];
-            // Voices never triggered yet are configured idle so they can
-            // ring sympathetically from the first hit (spec 4.3.4).
+            // Idle voices (never triggered, or hand mute completed) are
+            // configured so they ring sympathetically (spec 4.3.4);
+            // unchanged parameters skip the reconfiguration.
             let (parameters, tune_semitones) = self.macros.resolve(personality);
             let voice = &mut self.voices[index];
             voice.set_pair_side(match personality.role {
@@ -828,15 +829,315 @@ mod tests {
             rms(&quiet) / rms(&full)
         );
         // Same seed: velocity scales amplitude without changing timbre,
-        // so the waveform is an exact scalar multiple.
+        // so the waveform is a scalar multiple up to the voice soft
+        // limiter's slight compression near peaks (<1% here).
         let half = render_velocity(128);
         let expected = (128.0f32 / 255.0) * libm::sqrtf(128.0 / 255.0);
         for (scaled, reference) in half.iter().zip(full.iter()) {
             assert!(
-                (scaled - reference * expected).abs() < 1e-6,
+                (scaled - reference * expected).abs() < 0.001,
                 "velocity changed the waveform shape: {scaled} vs {}",
                 reference * expected
             );
         }
+    }
+
+    #[test]
+    fn external_resonant_input_does_not_clip_and_burst_still_speaks() {
+        // Batch 6.5 audit: external excitation had no Q compensation, so
+        // a sustained resonant tone clipped immediately (69 Hz sine at
+        // amplitude 0.1 reached 0 dBFS at default macros, 95,586 Hz).
+        // The envelope-bounded excitation must keep sustained input
+        // bounded at any level/decay while a percussive burst still
+        // excites the voice audibly.
+        let mut worst = 0.0f32;
+        for sample_rate in [48_000.0, 95_586.0] {
+            for decay in [0.0, 0.5, 1.0] {
+                for sympathy_body in [0.5, 1.0] {
+                    for frequency in [68.7, 110.0, 190.0] {
+                        for amplitude in [0.1, 1.0] {
+                            let mut memory = memory();
+                            let mut engine =
+                                KitEngine::<6>::new(sample_rate, &mut memory, &METAL_KIT).unwrap();
+                            engine
+                                .set_macros(MacroValues {
+                                    decay,
+                                    sympathy_body,
+                                    ..MacroValues::default()
+                                })
+                                .unwrap();
+                            let mut peak = 0.0f32;
+                            let total = sample_rate as usize;
+                            for index in 0..total {
+                                let input = amplitude
+                                    * libm::sinf(
+                                        2.0 * core::f32::consts::PI * frequency * index as f32
+                                            / sample_rate,
+                                    );
+                                engine.inject_external_excitation(input);
+                                let (left, right) = engine.next_sample();
+                                assert!(left.is_finite() && right.is_finite());
+                                peak = peak.max(left.abs()).max(right.abs());
+                            }
+                            worst = worst.max(peak);
+                        }
+                    }
+                }
+            }
+        }
+        assert!(worst < 0.9, "worst sustained peak={worst}");
+
+        // Percussive burst: 5 ms decaying noise at amplitude 0.8, then
+        // silence. The voice must ring audibly (well above the bounded
+        // sustained level is not required; above -40 dBFS is).
+        let mut memory = memory();
+        let mut engine = KitEngine::<6>::new(95_586.0, &mut memory, &METAL_KIT).unwrap();
+        let mut random = TestRandom::new(0xB01257);
+        let burst_samples = (95_586.0 * 0.005) as usize;
+        let mut peak = 0.0f32;
+        for index in 0..95_586 {
+            if index < burst_samples {
+                let envelope = libm::expf(-3.0 * index as f32 / burst_samples as f32);
+                engine.inject_external_excitation(0.8 * envelope * random.normal() * 0.577);
+            }
+            let (left, right) = engine.next_sample();
+            peak = peak.max(left.abs()).max(right.abs());
+        }
+        assert!(peak > 0.01, "burst excitation inaudible: peak={peak}");
+        assert!(peak < 0.9, "burst excitation clipped: peak={peak}");
+    }
+
+    #[test]
+    fn sympathy_returns_after_hand_mute() {
+        // Batch 6.5 audit: sympathy only worked until each voice's
+        // first strike; once gated and muted, voices never returned to
+        // idle, so spec 4.3.4 did not hold in steady playing. After
+        // the hand mute completes the voice must be receptive again.
+        let mut memory = memory();
+        let mut engine = KitEngine::<6>::new(48_000.0, &mut memory, &METAL_KIT).unwrap();
+        engine
+            .set_macros(MacroValues {
+                sympathy_body: 1.0,
+                decay: 1.0,
+                ..MacroValues::default()
+            })
+            .unwrap();
+        let mut random = TestRandom::new(7);
+        engine.trigger_all(0.05, &mut random).unwrap();
+        // Let every gate expire and every hand mute complete (and the
+        // activity followers forget the initial hits).
+        for _ in 0..96_000 {
+            engine.next_sample();
+        }
+        let baseline = engine.voice_activity();
+        engine
+            .trigger_voice_with_velocity(2, 255, 2.0, &mut random)
+            .unwrap();
+        let mut peak_activity = [0.0f32; VOICE_COUNT];
+        for index in 0..96_000 {
+            engine.next_sample();
+            if index % 480 == 0 {
+                for (peak, level) in peak_activity.iter_mut().zip(engine.voice_activity()) {
+                    *peak = peak.max(level);
+                }
+            }
+        }
+        assert!(peak_activity[2] > 0.01, "struck activity={peak_activity:?}");
+        for voice in [0, 1, 3, 4, 5] {
+            assert!(
+                peak_activity[voice] > baseline[voice] * 10.0
+                    && peak_activity[voice] > 0.00005,
+                "voice {voice} did not ring after mute: baseline={baseline:?} peak={peak_activity:?}"
+            );
+            assert!(
+                peak_activity[voice] < peak_activity[2] * 0.25,
+                "voice {voice} sympathy too loud: {peak_activity:?}"
+            );
+        }
+        // The loop must decay, not sustain, once hits stop.
+        for _ in 0..48_000 {
+            engine.next_sample();
+        }
+        let mut tail_energy = 0.0f32;
+        for _ in 0..48_000 {
+            let (left, _) = engine.next_sample();
+            tail_energy += left * left;
+        }
+        let tail_rms = libm::sqrtf(tail_energy / 48_000.0);
+        assert!(tail_rms < 0.0005, "sympathy tail sustains: RMS={tail_rms}");
+    }
+
+    #[test]
+    fn decay_ramp_while_ringing_keeps_sympathy_bounded() {
+        // Batch 6.5 audit: sympathy Q compensation was computed at
+        // trigger-time Decay only, so raising Decay mid-ring raised
+        // modal Q uncompensated (loop gain up to ~7x, eating the
+        // oscillation margin). Compensation now tracks set_decay.
+        let mut memory = memory();
+        let mut engine = KitEngine::<6>::new(48_000.0, &mut memory, &METAL_KIT).unwrap();
+        engine
+            .set_macros(MacroValues {
+                sympathy_body: 1.0,
+                decay: 0.0,
+                ..MacroValues::default()
+            })
+            .unwrap();
+        let mut random = TestRandom::new(0xDEC0DE);
+        engine.trigger_all(10.0, &mut random).unwrap();
+        let mut peak = 0.0f32;
+        // Ramp Decay 0 -> 1 over 0.5 s while ringing, retriggering to
+        // keep energy in the loop, then hold at maximum for 2 s.
+        for step in 0..=50 {
+            engine
+                .set_macros(MacroValues {
+                    sympathy_body: 1.0,
+                    decay: step as f32 / 50.0,
+                    ..MacroValues::default()
+                })
+                .unwrap();
+            if step % 10 == 0 {
+                engine.trigger_all(10.0, &mut random).unwrap();
+            }
+            for _ in 0..480 {
+                let (left, right) = engine.next_sample();
+                assert!(left.is_finite() && right.is_finite());
+                peak = peak.max(left.abs()).max(right.abs());
+            }
+        }
+        for index in 0..96_000 {
+            if index % 24_000 == 0 {
+                engine.trigger_all(10.0, &mut random).unwrap();
+            }
+            let (left, right) = engine.next_sample();
+            assert!(left.is_finite() && right.is_finite());
+            peak = peak.max(left.abs()).max(right.abs());
+        }
+        assert!(peak < 0.9, "decay ramp peak={peak}");
+        // After hits stop the loop decays instead of sustaining.
+        for _ in 0..48_000 {
+            engine.next_sample();
+        }
+        let mut tail_energy = 0.0f32;
+        for _ in 0..48_000 {
+            let (left, _) = engine.next_sample();
+            tail_energy += left * left;
+        }
+        let tail_rms = libm::sqrtf(tail_energy / 48_000.0);
+        assert!(tail_rms < 0.0005, "sympathy tail sustains: RMS={tail_rms}");
+    }
+
+    #[test]
+    fn maximum_sympathy_is_stable_across_decay_range() {
+        // Batch 6.5 audit: at Decay 0 / maximum Sympathy the loop
+        // self-oscillated to clipping (batch 4 measured margin only at
+        // long decay). One strike, gate held open, no retriggers: the
+        // tail must decay at every decay setting.
+        for decay in [0.0, 0.25, 0.5, 1.0] {
+            let mut memory = memory();
+            let mut engine = KitEngine::<6>::new(48_000.0, &mut memory, &METAL_KIT).unwrap();
+            engine
+                .set_macros(MacroValues {
+                    sympathy_body: 1.0,
+                    decay,
+                    ..MacroValues::default()
+                })
+                .unwrap();
+            let mut random = TestRandom::new(7);
+            engine
+                .trigger_voice_with_velocity(0, 255, 10.0, &mut random)
+                .unwrap();
+            let mut peak = 0.0f32;
+            for _ in 0..96_000 {
+                let (left, right) = engine.next_sample();
+                peak = peak.max(left.abs()).max(right.abs());
+            }
+            let mut tail_energy = 0.0f32;
+            for _ in 0..24_000 {
+                let (left, _) = engine.next_sample();
+                tail_energy += left * left;
+            }
+            let tail_rms = libm::sqrtf(tail_energy / 24_000.0);
+            assert!(peak < 0.9, "decay={decay}: peak={peak}");
+            assert!(
+                tail_rms < 0.001,
+                "decay={decay}: sympathy tail sustains, RMS={tail_rms}"
+            );
+        }
+    }
+
+    #[test]
+    fn idle_voices_skip_reconfigure_when_macros_unchanged() {
+        // Batch 6.5 audit: configure_idle ran the full mode
+        // configuration on every 1 kHz macro update while any voice
+        // was untriggered, inside the audio interrupt.
+        let mut memory = memory();
+        let mut engine = KitEngine::<6>::new(48_000.0, &mut memory, &METAL_KIT).unwrap();
+        let counts = |engine: &KitEngine<6>| {
+            let mut counts = [0; VOICE_COUNT];
+            for (count, voice) in counts.iter_mut().zip(engine.voices.iter()) {
+                *count = voice.idle_configure_count();
+            }
+            counts
+        };
+        let initial = counts(&engine);
+        assert!(initial.iter().all(|count| *count == 1), "{initial:?}");
+        for _ in 0..100 {
+            engine.set_macros(MacroValues::default()).unwrap();
+        }
+        assert_eq!(counts(&engine), initial);
+        // Decay/body-only moves act continuously and must not trigger
+        // the full reconfiguration either.
+        engine
+            .set_macros(MacroValues {
+                decay: 0.9,
+                sympathy_body: 0.9,
+                ..MacroValues::default()
+            })
+            .unwrap();
+        assert_eq!(counts(&engine), initial);
+        // A tuning change reconfigures each idle voice exactly once.
+        engine
+            .set_macros(MacroValues {
+                tune: 0.75,
+                decay: 0.9,
+                sympathy_body: 0.9,
+                ..MacroValues::default()
+            })
+            .unwrap();
+        let tuned = counts(&engine);
+        assert!(
+            tuned
+                .iter()
+                .zip(initial.iter())
+                .all(|(after, before)| *after == before + 1),
+            "{tuned:?} vs {initial:?}"
+        );
+        // After a strike and completed hand mute, the voice returns to
+        // idle and reconfigures once (zero-jitter tuning), then caches.
+        let mut random = TestRandom::new(3);
+        engine.trigger_voice(0, 0.05, &mut random).unwrap();
+        for _ in 0..24_000 {
+            engine.next_sample();
+        }
+        engine
+            .set_macros(MacroValues {
+                tune: 0.75,
+                decay: 0.9,
+                sympathy_body: 0.9,
+                ..MacroValues::default()
+            })
+            .unwrap();
+        let returned = counts(&engine);
+        assert_eq!(returned[0], tuned[0] + 1, "{returned:?} vs {tuned:?}");
+        assert_eq!(&returned[1..], &tuned[1..]);
+        engine
+            .set_macros(MacroValues {
+                tune: 0.75,
+                decay: 0.9,
+                sympathy_body: 0.9,
+                ..MacroValues::default()
+            })
+            .unwrap();
+        assert_eq!(counts(&engine), returned);
     }
 }

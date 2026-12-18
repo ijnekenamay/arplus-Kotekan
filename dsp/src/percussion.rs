@@ -30,6 +30,27 @@ const BODY_PEAK_GAIN: f32 = 3.0;
 /// clicked and left the resonance running inaudibly.
 const MUTE_FADE_SECONDS: f32 = 0.003;
 const MUTE_DAMP_SECONDS: f32 = 0.04;
+/// External excitation (BURST INPUT) base gain for percussive input.
+/// The modal bank's steady-state gain is ~0.2/(1-r) (about 1000x for
+/// the colotomic voice at default decay), so sustained resonant input
+/// at base gain clips immediately. Instead of plain Q compensation
+/// (which would make percussive bursts inaudible on high-Q voices),
+/// injected excitation energy is budget-limited: a leaky integrator
+/// of |excitation| with the resonator buildup time constant
+/// (decay_seconds / LN_1000) caps the coherent buildup, and the budget
+/// itself scales with (1-r) so the bounded steady-state level is
+/// decay-independent. A short burst still passes largely at base
+/// gain; a sustained tone settles to a bounded ring. Constants are
+/// set from measurement (batch 6.5): resonant sine at amplitude 1.0
+/// peaks under 0.9 at any decay/sympathy, and a 5 ms noise burst
+/// still rings audibly. A cubic soft limiter on the voice output is
+/// the final safety net (also bounds the sympathy loop).
+const EXTERNAL_BASE_GAIN: f32 = 0.1;
+const EXTERNAL_BUDGET_COEF: f32 = 120.0;
+/// Voice-output soft limiter threshold: output saturates smoothly at
+/// 2/3 of this. Solo hits peak near 0.1, so normal playing is
+/// untouched; only external-drive/sympathy extremes compress.
+const VOICE_SOFT_LIMIT: f32 = 0.7;
 const LN_1000: f32 = 6.907_755;
 const LN_2: f32 = core::f32::consts::LN_2;
 const TWO_PI: f32 = 2.0 * core::f32::consts::PI;
@@ -59,7 +80,7 @@ pub enum PairSide {
     Lower,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Parameters {
     pub size: f32,
     pub material: f32,
@@ -245,8 +266,21 @@ pub struct Percussion<const MODES: usize = 6> {
     body_amount_target: f32,
     macro_smooth: f32,
     sympathy_scale: f32,
+    external_budget: f32,
+    external_budget_state: f32,
+    external_budget_leak: f32,
     gate_remaining: usize,
-    triggered: bool,
+    /// True while the voice is not under a gate: never triggered yet, or
+    /// hand mute has completed and the voice is sympathy-receptive
+    /// again (spec 4.3.4). Idle voices follow macro changes via
+    /// `configure_idle`; gated voices keep trigger-time parameters.
+    idle: bool,
+    /// Last parameters applied by `configure_idle`, so the 1 kHz macro
+    /// update does not re-run the full mode configuration (dozens of
+    /// transcendentals) inside the audio interrupt when nothing changed.
+    idle_config: Option<(Parameters, f32, f32)>,
+    #[cfg(test)]
+    idle_configure_count: usize,
     /// 0 = muted, 1 = gate open; output gain is sin^2(pi/2 * phase) so
     /// both ends of the fade have zero slope.
     gain_phase: f32,
@@ -298,8 +332,14 @@ impl<const MODES: usize> Percussion<MODES> {
             body_amount_target: 0.0,
             macro_smooth: 1.0 - libm::expf(-1.0 / (0.005 * sample_rate)),
             sympathy_scale: 0.0,
+            external_budget: 0.0,
+            external_budget_state: 0.0,
+            external_budget_leak: 0.0,
             gate_remaining: 0,
-            triggered: false,
+            idle: true,
+            idle_config: None,
+            #[cfg(test)]
+            idle_configure_count: 0,
             gain_phase: 0.0,
             gain_step: 1.0 / (MUTE_FADE_SECONDS * sample_rate),
             damp_factor: libm::expf(-LN_1000 / (MUTE_DAMP_SECONDS * sample_rate)),
@@ -415,8 +455,18 @@ impl<const MODES: usize> Percussion<MODES> {
             let slot = (self.excitation_index + index) % EXCITER_QUEUE;
             self.excitation[slot] += sample;
         }
-        self.gate_remaining = libm::roundf(gate_seconds * self.sample_rate) as usize;
-        self.triggered = true;
+        // Re-triggers extend the gate (spec 4.3.1 energy addition): a
+        // shorter new gate (e.g. after a tempo increase) must not cut
+        // the ring an earlier hit already promised. An idle voice's
+        // open-ended gate becomes the finite hit gate.
+        let new_gate = libm::roundf(gate_seconds * self.sample_rate) as usize;
+        self.gate_remaining = if self.gate_remaining == usize::MAX {
+            new_gate
+        } else {
+            self.gate_remaining.max(new_gate)
+        };
+        self.idle = false;
+        self.idle_config = None;
         if self.rested && gate_seconds > 0.0 {
             // State is at rest, so opening the gate instantly cannot
             // click; this keeps the attack of a hit after a mute intact.
@@ -428,19 +478,44 @@ impl<const MODES: usize> Percussion<MODES> {
         Ok(())
     }
 
-    /// Configure pitch/decay/modes without striking, so a voice that has
-    /// never been triggered can still ring sympathetically (spec 4.3.4).
-    /// The gate is left open indefinitely: an untouched string is free to
-    /// resonate. No-op once the voice has been triggered, so macro changes
-    /// keep their trigger-time semantics for played voices.
+    /// Configure pitch/decay/modes without striking, so an idle voice
+    /// can ring sympathetically (spec 4.3.4). The gate is left open
+    /// indefinitely: an untouched string is free to resonate. No-op
+    /// while the voice is gated/muting (macro changes keep their
+    /// trigger-time semantics for played voices) and when the
+    /// parameters are unchanged since the last idle configuration, so
+    /// the 1 kHz macro update stays cheap in the audio interrupt.
     pub(crate) fn configure_idle(
         &mut self,
         parameters: Parameters,
         tune_semitones: f32,
         mode_ratio_offset: f32,
     ) {
-        if self.triggered || !parameters.is_valid() {
+        if !self.idle || !parameters.is_valid() {
             return;
+        }
+        let config = (parameters, tune_semitones, mode_ratio_offset);
+        if let Some((cached, cached_tune, cached_offset)) = self.idle_config {
+            // Decay and Body are excluded: they act continuously via
+            // `set_decay`/`set_body_amount`, which the caller applies
+            // right after this, so a decay/body-only macro move does
+            // not need the full reconfiguration either.
+            let unchanged = cached.size == parameters.size
+                && cached.material == parameters.material
+                && cached.strike == parameters.strike
+                && cached.glide == parameters.glide
+                && cached.ombak == parameters.ombak
+                && cached_tune == tune_semitones
+                && cached_offset == mode_ratio_offset;
+            if unchanged {
+                self.idle_config = Some(config);
+                return;
+            }
+        }
+        self.idle_config = Some(config);
+        #[cfg(test)]
+        {
+            self.idle_configure_count += 1;
         }
         self.configure(parameters, tune_semitones, mode_ratio_offset, 0.0, 0.0);
         self.glide_remaining = 0;
@@ -449,6 +524,11 @@ impl<const MODES: usize> Percussion<MODES> {
         self.gain_phase = 1.0;
         self.damp_scale = 1.0;
         self.rested = false;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn idle_configure_count(&self) -> usize {
+        self.idle_configure_count
     }
 
     fn configure(
@@ -504,16 +584,33 @@ impl<const MODES: usize> Percussion<MODES> {
 
         self.body_amount = parameters.body;
         self.body_amount_target = parameters.body;
-        // Sympathy injection is continuous drive into the modal bank, whose
-        // steady-state gain grows with Q (~1/(1-r)). Scaling the injection
-        // by (1-r) keeps the sympathy loop gain bounded and roughly
-        // decay-independent. The constant is set from measurement: at 320
-        // the loudest sympathetic ring peaks about 22 dB under the struck
-        // voice, and the full-kit loop stays stable with roughly 2.5x
-        // margin (sustained oscillation appears near 800; see AGENT_NOTES
-        // batch 4).
-        self.sympathy_scale =
-            320.0 * (1.0 - libm::expf(-LN_1000 / (self.sample_rate * decay_seconds)));
+        self.update_decay_compensation(decay_seconds);
+    }
+
+    /// Q compensation for continuous-drive injections (sympathy and
+    /// external excitation). Both drive the modal bank continuously,
+    /// whose steady-state gain grows with Q (~1/(1-r)); scaling by
+    /// (1-r) keeps loop/excitation gain bounded and roughly
+    /// decay-independent. This must track the *current* decay: it is
+    /// refreshed from `set_decay` as well as `configure`, otherwise
+    /// raising Decay while ringing raises modal Q without compensation
+    /// and eats the sympathy loop's oscillation margin.
+    ///
+    /// The sympathy constant is set from measurement: batch 4 used
+    /// 320 (loudest ring about 22 dB under the struck voice), but the
+    /// batch 6.5 audit found the loop self-oscillating at Decay 0 /
+    /// maximum Sympathy, a corner batch 4 had not measured. At 160
+    /// the ring sits about 28 dB under the struck voice and the loop
+    /// is stable across the decay range (host test).
+    fn update_decay_compensation(&mut self, decay_seconds: f32) {
+        let one_minus_r = 1.0 - libm::expf(-LN_1000 / (self.sample_rate * decay_seconds));
+        self.sympathy_scale = 160.0 * one_minus_r;
+        self.external_budget = EXTERNAL_BUDGET_COEF * one_minus_r;
+        // External-excitation budget leak: the resonator buildup time
+        // constant, so the budget state tracks how much coherent
+        // energy the modes have absorbed.
+        let buildup_seconds = (decay_seconds / LN_1000).clamp_f32(0.002, 0.15);
+        self.external_budget_leak = libm::expf(-1.0 / (buildup_seconds * self.sample_rate));
     }
 
     /// Advance the resonators by one sample. After the gate expires the
@@ -542,6 +639,7 @@ impl<const MODES: usize> Percussion<MODES> {
 
         self.feedback += (self.feedback_target - self.feedback) * self.macro_smooth;
         self.body_amount += (self.body_amount_target - self.body_amount) * self.macro_smooth;
+        self.external_budget_state *= self.external_budget_leak;
 
         let excitation = self.excitation[self.excitation_index];
         self.excitation[self.excitation_index] = 0.0;
@@ -603,11 +701,21 @@ impl<const MODES: usize> Percussion<MODES> {
                 self.excitation = [0.0; EXCITER_QUEUE];
                 self.string.clear();
                 self.rested = true;
+                // Hand mute complete: the hand lifts and the voice
+                // becomes sympathy-receptive again (spec 4.3.4), at
+                // the bounded sympathy level. State is exactly zero,
+                // so reopening the gate here cannot click; without
+                // this, sympathy only worked until each voice's first
+                // strike and was absent in steady playing.
+                self.idle = true;
+                self.gate_remaining = usize::MAX;
+                self.gain_phase = 1.0;
+                self.damp_scale = 1.0;
             }
         }
 
         let gain = libm::sinf(core::f32::consts::FRAC_PI_2 * self.gain_phase);
-        output * gain * gain
+        soft_limit(output) * gain * gain
     }
 
     pub fn process(&mut self, output: &mut [f32]) {
@@ -619,14 +727,31 @@ impl<const MODES: usize> Percussion<MODES> {
     pub(crate) fn inject_sympathy(&mut self, sample: f32) {
         // Clamp is a safety net against loop-gain surprises, not the
         // level-setting mechanism (that is `sympathy_scale`).
-        self.excitation[self.excitation_index] +=
-            (sample * self.sympathy_scale).clamp_f32(-0.05, 0.05);
+        let injection = (sample * self.sympathy_scale).clamp_f32(-0.05, 0.05);
+        if injection != 0.0 {
+            self.rested = false;
+        }
+        self.excitation[self.excitation_index] += injection;
     }
 
+    /// External excitation (BURST INPUT). Percussive input passes at
+    /// `EXTERNAL_BASE_GAIN`; once the leaky injected-energy budget is
+    /// spent, further excitation is scaled down so a sustained
+    /// resonant tone settles to a bounded ring instead of clipping
+    /// the modal bank (see `EXTERNAL_BUDGET`).
     pub(crate) fn inject_external(&mut self, sample: f32) {
-        if sample.is_finite() {
-            self.excitation[self.excitation_index] += sample.clamp_f32(-1.0, 1.0) * 0.1;
+        if !sample.is_finite() {
+            return;
         }
+        let mut injection = sample.clamp_f32(-1.0, 1.0) * EXTERNAL_BASE_GAIN;
+        if self.external_budget_state > self.external_budget {
+            injection *= self.external_budget / self.external_budget_state;
+        }
+        self.external_budget_state += injection.abs();
+        if injection != 0.0 {
+            self.rested = false;
+        }
+        self.excitation[self.excitation_index] += injection;
     }
 
     fn feedback_for_decay(&self, decay: f32) -> f32 {
@@ -672,6 +797,9 @@ impl<const MODES: usize> Percussion<MODES> {
                 );
             }
         }
+        // Sympathy/external Q compensation tracks the new decay, or
+        // raising Decay mid-ring would raise modal Q uncompensated.
+        self.update_decay_compensation(decay_seconds);
     }
 
     /// Continuous Body macro (review D-4): retargets the body amount of
@@ -732,6 +860,17 @@ impl<const MODES: usize> Percussion<MODES> {
             *stored = self.target_frequency * ratio;
             mode.configure_peak_normalized(*stored, body_decay, self.sample_rate, BODY_PEAK_GAIN);
         }
+    }
+}
+
+/// Cubic soft limiter: identity near zero, saturating smoothly at
+/// 2/3 * `VOICE_SOFT_LIMIT` with zero slope at the threshold.
+fn soft_limit(sample: f32) -> f32 {
+    let threshold = VOICE_SOFT_LIMIT;
+    if sample.abs() >= threshold {
+        threshold * (2.0 / 3.0) * sample.signum()
+    } else {
+        sample * (1.0 - sample * sample / (3.0 * threshold * threshold))
     }
 }
 
@@ -1336,5 +1475,73 @@ mod tests {
             )
             .unwrap();
         assert!((largest.target_frequency / 55.0 - 1.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn retrigger_extends_gate_instead_of_replacing_it() {
+        // Batch 6.5 audit: gate_remaining was replaced on retrigger,
+        // so a shorter new gate (tempo increase) cut a ring an earlier
+        // hit had promised, contradicting the documented extension.
+        let parameters = Parameters {
+            decay: 1.0,
+            ..Parameters::default()
+        };
+        let mut voice = voice::<6>();
+        let mut random = TestRandom::new(5);
+        voice.trigger(parameters, 1.0, &mut random).unwrap();
+        let mut sink = std::vec![0.0; 4_800];
+        voice.process(&mut sink);
+        voice.trigger(parameters, 0.05, &mut random).unwrap();
+        // 0.3 s after the retrigger the voice must still be ringing:
+        // the first hit's gate has ~0.6 s left.
+        let mut middle = std::vec![0.0; 14_400];
+        voice.process(&mut middle);
+        let middle_peak = middle.iter().fold(0.0f32, |peak, s| peak.max(s.abs()));
+        assert!(
+            middle_peak > 0.001,
+            "gate was replaced, not extended: middle peak={middle_peak}"
+        );
+        // And it does mute once the extended gate expires (~1.0 s
+        // after the first hit, plus mute completion).
+        let mut tail = std::vec![0.0; 48_000];
+        voice.process(&mut tail);
+        assert!(
+            tail[36_000..].iter().all(|sample| *sample == 0.0),
+            "extended gate never muted"
+        );
+    }
+
+    #[test]
+    fn decay_compensation_tracks_set_decay() {
+        // Batch 6.5 audit (item 6): sympathy Q compensation was frozen
+        // at trigger-time Decay. It must follow set_decay so raising
+        // Decay mid-ring does not raise modal Q uncompensated.
+        let parameters = Parameters {
+            decay: 0.0,
+            ..Parameters::default()
+        };
+        let mut voice = voice::<6>();
+        let mut random = TestRandom::new(5);
+        voice.trigger(parameters, 2.0, &mut random).unwrap();
+        let scale_short = voice.sympathy_scale;
+        let budget_short = voice.external_budget;
+        voice.set_decay(1.0);
+        let scale_long = voice.sympathy_scale;
+        // decay_seconds grows 8x from decay 0 to 1 (multiplier
+        // 0.25 -> 2.0), so (1-r) and the compensation shrink ~8x.
+        assert!(
+            scale_long < scale_short / 4.0,
+            "sympathy scale did not track decay: {scale_short} -> {scale_long}"
+        );
+        assert!(
+            voice.external_budget < budget_short / 4.0,
+            "external budget did not track decay"
+        );
+        voice.set_decay(0.0);
+        assert!(
+            (voice.sympathy_scale / scale_short - 1.0).abs() < 0.01,
+            "sympathy scale did not return: {} vs {scale_short}",
+            voice.sympathy_scale
+        );
     }
 }
