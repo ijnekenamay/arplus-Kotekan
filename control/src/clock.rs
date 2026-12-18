@@ -71,6 +71,18 @@ pub struct ClockEngine {
     ppqn: u8,
     pending_ppqn: Option<u8>,
     external_pulse_count: u8,
+    /// Sustained tempo-ratio change detection (batch 6.5): the last
+    /// raw external edge (accepted or rejected) and the spacing before
+    /// it. Two consecutive consistent spacings that disagree with the
+    /// predicted interval are a tempo change, not a missing/double
+    /// pulse. `uncredited_edges` counts rejected edges since the last
+    /// accepted one and `suspect_overcredit` the extra pulses credited
+    /// by a missing-pulse classification, so the re-anchor can keep
+    /// the pulse count exact.
+    last_edge_sample: Option<u64>,
+    last_spacing: Option<u64>,
+    uncredited_edges: u64,
+    suspect_overcredit: u64,
     microtiming_offset_samples: i32,
     event_pending: bool,
     wait_for_external_beat: bool,
@@ -101,6 +113,10 @@ impl ClockEngine {
             ppqn: 4,
             pending_ppqn: None,
             external_pulse_count: 0,
+            last_edge_sample: None,
+            last_spacing: None,
+            uncredited_edges: 0,
+            suspect_overcredit: 0,
             microtiming_offset_samples: 0,
             event_pending: false,
             wait_for_external_beat: false,
@@ -182,6 +198,15 @@ impl ClockEngine {
     /// dropped: the position advances by two pulses and the tempo estimate
     /// observes half the gap, so a single missing pulse neither shifts the
     /// bar position nor collapses the tempo estimate.
+    ///
+    /// Sustained ratio changes are distinguished from single anomalies
+    /// by consistency: two consecutive edge spacings that agree with
+    /// each other (within 20%) but disagree with the predicted interval
+    /// (ratio outside 0.75..=1.5) re-anchor the tempo estimate to the
+    /// new spacing immediately, with the pulse count kept exact. This
+    /// covers instant halving/doubling and clock-divider switches,
+    /// which the single-anomaly guards alone misread forever (halving
+    /// as repeated missing pulses, >2x speedup as double edges).
     pub fn on_external_pulse(&mut self, sample: u64) -> Result<(), ClockError> {
         self.check_time(sample)?;
         self.last_observed_sample = Some(sample);
@@ -189,11 +214,39 @@ impl ClockEngine {
 
         if self.source == ClockSource::External {
             if let Some(last) = self.last_external_sample {
+                let spacing = sample - self.last_edge_sample.unwrap_or(last);
+                if !self.wait_for_external_beat
+                    && self.quarter_period_q32 != 0
+                    && self.is_sustained_ratio_change(spacing)
+                {
+                    let quarter_interval = spacing
+                        .checked_mul(self.ppqn as u64)
+                        .ok_or(ClockError::InvalidInterval)?;
+                    if quarter_interval == 0 || quarter_interval > MAX_INTERVAL_SAMPLES {
+                        return Err(ClockError::InvalidInterval);
+                    }
+                    self.quarter_period_q32 = quarter_interval << 32;
+                    let advance = (self.uncredited_edges + 1)
+                        .saturating_sub(self.suspect_overcredit);
+                    self.uncredited_edges = 0;
+                    self.suspect_overcredit = 0;
+                    self.advance_external_position(sample, advance, true)?;
+                    self.last_external_sample = Some(sample);
+                    self.last_edge_sample = Some(sample);
+                    self.last_spacing = Some(spacing);
+                    self.last_advanced_sample = Some(sample);
+                    return Ok(());
+                }
                 let interval = sample - last;
                 let Some(pulses) = self.classify_external_interval(interval) else {
                     // Double edge: leave position, tempo, and the
                     // last-accepted timestamp untouched so the next real
-                    // edge is still measured against the previous real one.
+                    // edge is still measured against the previous real
+                    // one. The raw edge is still recorded: a train of
+                    // consistent "double edges" is a tempo speedup.
+                    self.uncredited_edges += 1;
+                    self.last_edge_sample = Some(sample);
+                    self.last_spacing = Some(spacing);
                     return Ok(());
                 };
                 let quarter_interval = interval
@@ -201,6 +254,8 @@ impl ClockEngine {
                     .ok_or(ClockError::InvalidInterval)?
                     / pulses;
                 self.observe_interval(quarter_interval)?;
+                self.suspect_overcredit = pulses - 1;
+                self.uncredited_edges = 0;
                 if self.wait_for_external_beat {
                     self.beat_in_bar = 0;
                     self.bar = 0;
@@ -212,15 +267,19 @@ impl ClockEngine {
                     self.next_event = 0;
                     self.event_pending = true;
                 } else {
-                    self.advance_external_position(sample, pulses)?;
+                    self.advance_external_position(sample, pulses, false)?;
                 }
+                self.last_edge_sample = Some(sample);
+                self.last_spacing = Some(spacing);
             }
         } else {
             self.source = ClockSource::External;
             self.quarter_period_q32 = 0;
             self.last_tap_sample = None;
             self.external_pulse_count = 0;
+            self.clear_ratio_trackers();
             self.reset_bar(sample);
+            self.last_edge_sample = Some(sample);
         }
 
         self.source = ClockSource::External;
@@ -234,6 +293,36 @@ impl ClockEngine {
             self.event_pending = true;
         }
         Ok(())
+    }
+
+    /// Two consecutive consistent spacings outside the predicted
+    /// interval's 0.75..=1.5 band: a sustained tempo-ratio change.
+    /// Single missing/double pulses produce one anomalous spacing
+    /// followed by a normal one, so they never satisfy this.
+    fn is_sustained_ratio_change(&self, spacing: u64) -> bool {
+        let Some(previous) = self.last_spacing else {
+            return false;
+        };
+        let bounce_floor = (self.sample_rate / CONTROL_TICK_HZ * 2) as u64;
+        if spacing < bounce_floor || previous < bounce_floor {
+            return false;
+        }
+        // Consistent within 20%: 0.8 <= spacing/previous <= 1.2.
+        if spacing.saturating_mul(5) < previous.saturating_mul(4)
+            || spacing.saturating_mul(5) > previous.saturating_mul(6)
+        {
+            return false;
+        }
+        let predicted = ((self.quarter_period_q32 >> 32) / self.ppqn as u64).max(1);
+        spacing.saturating_mul(4) < predicted.saturating_mul(3)
+            || spacing.saturating_mul(2) > predicted.saturating_mul(3)
+    }
+
+    fn clear_ratio_trackers(&mut self) {
+        self.last_edge_sample = None;
+        self.last_spacing = None;
+        self.uncredited_edges = 0;
+        self.suspect_overcredit = 0;
     }
 
     /// RESET-button taps establish or adjust the internal quarter-note
@@ -294,6 +383,7 @@ impl ClockEngine {
     pub fn reset(&mut self, sample: u64) -> Result<(), ClockError> {
         self.check_time(sample)?;
         self.last_observed_sample = Some(sample);
+        self.clear_ratio_trackers();
         self.reset_bar(sample);
         self.last_advanced_sample = Some(sample);
         self.wait_for_external_beat = self.source == ClockSource::External;
@@ -408,9 +498,17 @@ impl ClockEngine {
         Some(pulses.clamp(1, 64))
     }
 
-    /// Advance the bar position by `pulses` accepted external pulses,
-    /// re-anchoring the beat phase at `sample`.
-    fn advance_external_position(&mut self, sample: u64, pulses: u64) -> Result<(), ClockError> {
+    /// Advance the bar position by `pulses` accepted external pulses.
+    /// With `anchor`, the beat start is re-anchored at `sample` even
+    /// mid-beat (tempo-ratio re-anchor, where the grid itself moved);
+    /// without it, mid-beat pulses only resync the phase so event
+    /// times do not jitter with edge timing.
+    fn advance_external_position(
+        &mut self,
+        sample: u64,
+        pulses: u64,
+        anchor: bool,
+    ) -> Result<(), ClockError> {
         let total = self.external_pulse_count as u64 + pulses;
         let beats = total / self.ppqn as u64;
         let remainder = (total % self.ppqn as u64) as u8;
@@ -419,7 +517,7 @@ impl ClockEngine {
         // (remainder < ppqn, so the first term is below quarter_period).
         let remainder_q32 = self.quarter_period_q32 / self.ppqn as u64 * remainder as u64
             + self.quarter_period_q32 % self.ppqn as u64 * remainder as u64 / self.ppqn as u64;
-        if beats == 0 {
+        if beats == 0 && !anchor {
             self.phase_q32 = remainder_q32;
             return Ok(());
         }
@@ -443,8 +541,18 @@ impl ClockEngine {
         self.phase_q32 = remainder_q32;
         let events_per_beat = STEPS_PER_BEAT * self.subdivisions_per_step as u64;
         let next_event = (remainder as u64 * events_per_beat).div_ceil(self.ppqn as u64);
-        self.next_event = next_event;
-        self.event_pending = next_event == 0;
+        if beats == 0 {
+            // Mid-beat re-anchor: never re-emit an event already sent
+            // into the lookahead window, and skip a beat head whose
+            // grid time is already past.
+            self.next_event = self.next_event.max(next_event);
+            if next_event > 0 {
+                self.event_pending = false;
+            }
+        } else {
+            self.next_event = next_event;
+            self.event_pending = next_event == 0;
+        }
         Ok(())
     }
 
@@ -488,6 +596,7 @@ impl ClockEngine {
             self.quarter_period_q32 = 0;
             self.last_external_sample = None;
             self.last_tap_sample = None;
+            self.clear_ratio_trackers();
             self.event_pending = false;
             self.next_event = 0;
             self.phase_q32 = 0;
@@ -533,6 +642,9 @@ impl ClockEngine {
         }
         if let Some(ppqn) = self.pending_ppqn.take() {
             self.ppqn = ppqn;
+            // Predicted interval rescales; old spacings are not
+            // comparable for ratio-change detection.
+            self.last_spacing = None;
         }
         self.wait_for_external_beat = false;
     }
@@ -546,6 +658,7 @@ impl ClockEngine {
             }
             if let Some(ppqn) = self.pending_ppqn.take() {
                 self.ppqn = ppqn;
+                self.last_spacing = None;
             }
         } else {
             self.beat_in_bar += 1;
@@ -1020,6 +1133,114 @@ mod tests {
             .expect("tap should restart the bar");
         assert_eq!((reanchored.bar, reanchored.step), (0, 0));
         assert_eq!(reanchored.sample, now + 48);
+    }
+
+    /// External clock at 120 BPM / 4 PPQN (pulse every 6,000 samples),
+    /// run to step 8 at sample 48,000, draining events along the way.
+    fn started_external_clock() -> (ClockEngine, [u8; 32], usize) {
+        let mut clock = ClockEngine::new(48_000).unwrap();
+        let mut steps = [0_u8; 32];
+        let mut count = 0;
+        for edge in 0..=8 {
+            let sample = edge * 6_000;
+            clock.on_external_pulse(sample).unwrap();
+            while let Some(event) = clock.poll(sample).unwrap() {
+                steps[count] = event.step;
+                count += 1;
+            }
+        }
+        assert_eq!(clock.tempo_milli_bpm(), Some(120_000));
+        (clock, steps, count)
+    }
+
+    fn drain_steps(
+        clock: &mut ClockEngine,
+        sample: u64,
+        steps: &mut [u8; 32],
+        count: &mut usize,
+    ) -> Option<ClockEvent> {
+        let mut last = None;
+        while let Some(event) = clock.poll(sample).unwrap() {
+            steps[*count] = event.step;
+            *count += 1;
+            last = Some(event);
+        }
+        last
+    }
+
+    #[test]
+    fn external_instant_halving_reanchors_within_two_pulses() {
+        // Batch 6.5 audit: instant halving was classified as a missing
+        // pulse on every gap, so the sequencer ran at the old tempo
+        // forever. Two consistent 12,000-sample spacings must snap the
+        // estimate to 60 BPM with the pulse count exact.
+        let (mut clock, mut steps, mut count) = started_external_clock();
+        clock.on_external_pulse(60_000).unwrap();
+        drain_steps(&mut clock, 60_000, &mut steps, &mut count);
+        clock.on_external_pulse(72_000).unwrap();
+        assert_eq!(clock.tempo_milli_bpm(), Some(60_000));
+        drain_steps(&mut clock, 72_000, &mut steps, &mut count);
+        clock.on_external_pulse(84_000).unwrap();
+        let event = drain_steps(&mut clock, 84_000, &mut steps, &mut count)
+            .expect("step 11 should fire on the new grid");
+        assert_eq!((event.step, event.sample), (11, 84_000));
+        assert_eq!(clock.tempo_milli_bpm(), Some(60_000));
+        // No duplicated or skipped steps through the transition.
+        assert_eq!(&steps[..count], &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+    }
+
+    #[test]
+    fn external_instant_doubling_reanchors_within_two_pulses() {
+        let (mut clock, mut steps, mut count) = started_external_clock();
+        clock.on_external_pulse(51_000).unwrap();
+        drain_steps(&mut clock, 51_000, &mut steps, &mut count);
+        clock.on_external_pulse(54_000).unwrap();
+        assert_eq!(clock.tempo_milli_bpm(), Some(240_000));
+        let event = drain_steps(&mut clock, 54_000, &mut steps, &mut count)
+            .expect("step 10 should fire on the new grid");
+        assert_eq!((event.step, event.sample), (10, 54_000));
+        clock.on_external_pulse(57_000).unwrap();
+        let event = drain_steps(&mut clock, 57_000, &mut steps, &mut count)
+            .expect("step 11 should fire");
+        assert_eq!((event.step, event.sample), (11, 57_000));
+        // Step 9's new-grid time (51,000) was already past when the
+        // ratio was confirmed; it is skipped, never duplicated.
+        assert_eq!(&steps[..count], &[0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 11]);
+    }
+
+    #[test]
+    fn external_speedup_beyond_double_reanchors_within_two_pulses() {
+        // 2.1x jump (6,000 -> 2,857 samples/pulse): the first edge is
+        // rejected as a double edge, the second consistent spacing
+        // re-anchors. Previously this stuck near half speed for ~42
+        // pulses with the position ~21 pulses behind.
+        let (mut clock, mut steps, mut count) = started_external_clock();
+        clock.on_external_pulse(50_857).unwrap();
+        drain_steps(&mut clock, 50_857, &mut steps, &mut count);
+        clock.on_external_pulse(53_714).unwrap();
+        let tempo = clock.tempo_milli_bpm().unwrap();
+        assert!((250_000..=253_000).contains(&tempo), "tempo={tempo}");
+        let event = drain_steps(&mut clock, 53_714, &mut steps, &mut count)
+            .expect("step 10 should fire on the new grid");
+        assert_eq!((event.step, event.sample), (10, 53_714));
+        assert_eq!(&steps[..count], &[0, 1, 2, 3, 4, 5, 6, 7, 8, 10]);
+    }
+
+    #[test]
+    fn external_tripling_reanchors_within_two_pulses() {
+        // 120 -> 360 BPM (clock-divider switch): spacing 2,000.
+        let (mut clock, mut steps, mut count) = started_external_clock();
+        clock.on_external_pulse(50_000).unwrap();
+        drain_steps(&mut clock, 50_000, &mut steps, &mut count);
+        clock.on_external_pulse(52_000).unwrap();
+        assert_eq!(clock.tempo_milli_bpm(), Some(360_000));
+        let event = drain_steps(&mut clock, 52_000, &mut steps, &mut count)
+            .expect("step 10 should fire on the new grid");
+        assert_eq!((event.step, event.sample), (10, 52_000));
+        clock.on_external_pulse(54_000).unwrap();
+        let event = drain_steps(&mut clock, 54_000, &mut steps, &mut count)
+            .expect("step 11 should fire");
+        assert_eq!((event.step, event.sample), (11, 54_000));
     }
 
     #[test]
