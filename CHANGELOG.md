@@ -24,7 +24,13 @@ backwards compatibility.
   hand-mute, velocity curve, role-based gate lengths; flash size
   recovery (f32::clamp); Save format v2 with v1 migration and A/B
   settings slots; audit bug fixes; documentation sync including
-  groovebox flash targets (`make flash-groovebox`); performance items:
+  groovebox flash targets (`make flash-groovebox`); behavioral
+  articulation batch (2026-12-18): harmonic-gated sympathy,
+  repetition/trend articulation, mechanical strike noise and
+  gate-off thunk, phrase dynamics, flam/drag ornaments,
+  velocity-brightness kit curves, excitation position on the
+  Strike axis, amplitude-dependent tension modulation;
+  performance items:
   Irama 3-state cycle, Broken/Polymeter templates, subdivision
   ornaments, Kotekan scene substitution, pot hysteresis with
   bar-quantized Pattern, binary LEDs, QUANT gate hold, retrigger
