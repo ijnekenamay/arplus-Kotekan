@@ -308,7 +308,12 @@ fn build_save(
     if selected.iter().any(|value| *value > MAX_SELECTED_VALUE) {
         return Err(InvalidData);
     }
-    if offsets.iter().any(|offset| offset.abs() > MAX_OFFSET) {
+    // Range-contains, not abs(): i8::abs(-128) wraps to -128 in
+    // release builds and would pass an abs() > MAX check.
+    if offsets
+        .iter()
+        .any(|offset| !(-MAX_OFFSET..=MAX_OFFSET).contains(offset))
+    {
         return Err(InvalidData);
     }
     for (offset, scaling) in calib {
@@ -480,6 +485,13 @@ mod tests {
         let bytes = WrappedSave::new(save, 1).to_bytes();
         assert!(WrappedSave::from_bytes(&bytes).is_err());
 
+        // Offset byte 0x80 (-128): i8::abs wraps in release builds,
+        // so an abs-based check would accept it (batch 6.5 audit).
+        let mut save = sample_save();
+        save.parameters.scale_offsets.offsets[0][0][0] = i8::MIN;
+        let bytes = WrappedSave::new(save, 1).to_bytes();
+        assert!(WrappedSave::from_bytes(&bytes).is_err());
+
         // NaN calibration.
         let mut save = sample_save();
         save.inputs.tone_cv_calibration.calibration.scaling = f32::NAN;
@@ -521,6 +533,13 @@ mod tests {
         // an offset byte outside -4..=4 with CRC recomputed.
         let mut bytes = legacy_bytes(&save, 5);
         bytes[16] = 0x7F;
+        let crc = CRC.checksum(&bytes[..376]);
+        bytes[382..384].copy_from_slice(&crc.to_le_bytes());
+        assert!(WrappedSave::from_bytes(&bytes).is_err());
+
+        // Offset byte 0x80 specifically: the i8::abs(-128) wrap case.
+        let mut bytes = legacy_bytes(&save, 5);
+        bytes[16] = 0x80;
         let crc = CRC.checksum(&bytes[..376]);
         bytes[382..384].copy_from_slice(&crc.to_le_bytes());
         assert!(WrappedSave::from_bytes(&bytes).is_err());
