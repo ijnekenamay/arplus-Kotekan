@@ -375,9 +375,11 @@ impl GrooveboxController {
     /// live in this domain, so control/audio drift cannot accumulate.
     ///
     /// Scheduling uses lookahead so negative Pocket offsets are real: the
-    /// audible grid is delayed by exactly the maximum Pocket offset
-    /// magnitude at the current tempo (`max_pocket_offset_samples`, 8% of a
-    /// step — 955 samples ≈ 10 ms at 120 BPM and this sample rate), and
+    /// audible grid is delayed by exactly the maximum negative Pocket
+    /// offset magnitude at the current tempo
+    /// (`max_pocket_offset_samples`, 14% of a step — 1,672 samples
+    /// ≈ 17.5 ms at 120 BPM and this sample rate; the positive swing
+    /// side reaches 36% and costs no latency), and
     /// clock events are polled that far ahead (plus a small emission
     /// margin). A trigger therefore sounds at
     /// `grid + pocket_offset + grid_delay`, never in the past; zero and
@@ -1522,9 +1524,10 @@ mod tests {
     }
 
     // 120 BPM at SAMPLE_RATE: quarter = 47,793 samples, step = 11,948
-    // samples, maximum Pocket offset / grid delay = 955 samples (~10 ms).
+    // samples, maximum negative Pocket offset / grid delay =
+    // 11,948 * 140 / 1000 = 1,672 samples (~17.5 ms).
     const TEST_QUARTER: u64 = 47_793;
-    const TEST_GRID_DELAY: u64 = 955;
+    const TEST_GRID_DELAY: u64 = 1_672;
 
     // tone, chord (pattern 0), tonic (Pocket max), chord_size (density
     // max), resonance, cutoff, contour, pluck, strings (scene 0), width
@@ -1582,32 +1585,30 @@ mod tests {
         (step / 4) * TEST_QUARTER + (TEST_QUARTER * (step % 4)) / 4
     }
 
-    /// Pocket offset of an audible trigger sample relative to its step grid.
+    /// Pocket offset of an audible trigger sample relative to its
+    /// step grid: audible = grid + offset + grid delay, and design
+    /// offsets span -14%..=+36% of a step, so the nearest step
+    /// boundary to (audible - grid delay) is the trigger's grid.
     fn grid_offset(audible: u64) -> i64 {
-        let rel = audible - TEST_GRID_DELAY;
-        let approx = (rel * 4) / TEST_QUARTER;
+        let rel = audible as i64 - TEST_GRID_DELAY as i64;
+        let approx = (rel.max(0) as u64 * 4) / TEST_QUARTER;
+        let mut best = i64::MAX;
         for step in approx.saturating_sub(2)..=approx + 2 {
-            let boundary = step_boundary(step);
-            if rel == boundary {
-                return 0;
-            }
-            if rel + TEST_GRID_DELAY == boundary {
-                return -(TEST_GRID_DELAY as i64);
-            }
-            if rel == boundary + TEST_GRID_DELAY {
-                return TEST_GRID_DELAY as i64;
+            let offset = rel - step_boundary(step) as i64;
+            if offset.abs() < best.abs() {
+                best = offset;
             }
         }
-        panic!("trigger at {audible} does not align with any step boundary");
+        best
     }
 
     #[test]
     fn push_trigger_applies_offset_and_grid_delay_exactly() {
         for (offset, expected) in [
-            (-955, 100_000),
-            (0, 100_955),
-            (300, 101_255),
-            (955, 101_910),
+            (-1_672, 100_000),
+            (0, 101_672),
+            (300, 101_972),
+            (4_301, 105_973),
         ] {
             let mut output = GrooveboxOutput::default();
             let mut quant_queue = [(0, 0); 4];
@@ -1805,15 +1806,21 @@ mod tests {
                         "trigger at {} emitted at {sample}",
                         trigger.sample
                     );
-                    match grid_offset(trigger.sample) {
-                        offset if offset == -(TEST_GRID_DELAY as i64) => early += 1,
-                        offset if offset == TEST_GRID_DELAY as i64 => late += 1,
-                        offset => panic!("unexpected wobble offset {offset}"),
+                    let offset = grid_offset(trigger.sample);
+                    assert!(
+                        offset >= -(TEST_GRID_DELAY as i64),
+                        "offset {offset} below lookahead bound"
+                    );
+                    if offset < 0 {
+                        early += 1;
+                    } else if offset > 0 {
+                        late += 1;
                     }
                 }
             },
         );
-        // Half the wobble voices sound a full grid delay early, half late.
+        // Pushing voices sound early relative to the delayed grid,
+        // laid-back voices late; neither crosses the bound.
         assert!(early > 0, "no early triggers");
         assert!(late > 0, "no late triggers");
     }

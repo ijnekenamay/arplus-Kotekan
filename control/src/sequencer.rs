@@ -10,20 +10,22 @@ pub const MAX_SCENES: usize = 8;
 pub const MAX_EVENTS_PER_STEP: usize = VOICE_COUNT + 4;
 
 const VOICE_MASK: u8 = (1_u8 << VOICE_COUNT) - 1;
-#[derive(Clone, Copy)]
-struct TemplateParameters {
-    max_offset_milli_steps: i16,
-    kotekan_pair_offset_milli_steps: i16,
-    colotomic_periods: [u64; 3],
-    colotomic_velocities: [u8; 3],
-}
+/// Pocket offset design range, in milli-steps (groove batch
+/// 2026-12-18, resolving spec undecided item 6). The design is
+/// deliberately asymmetric: swing/laid-back depth lives on the
+/// positive side (+360 milli-steps = 36% of a step, past triplet
+/// swing at full Pocket), while the negative (pushing) side is
+/// capped at -140 milli-steps. Only the negative bound costs
+/// latency — the audible grid is delayed by exactly that much
+/// (see `max_pocket_offset_samples`) — so deep swing does not
+/// mean a deep grid delay: 17.5 ms at 120 BPM, against 62.5 ms
+/// for the spec's symmetric ~50% initial案 and 10 ms for the
+/// previous symmetric 8%.
+const MAX_NEGATIVE_OFFSET_MILLI_STEPS: i16 = 140;
+const MAX_POSITIVE_OFFSET_MILLI_STEPS: i16 = 360;
 
-const TEMPLATE_PARAMETERS: TemplateParameters = TemplateParameters {
-    max_offset_milli_steps: 80,
-    kotekan_pair_offset_milli_steps: 24,
-    colotomic_periods: [4, 16, 64],
-    colotomic_velocities: [112, 176, 240],
-};
+const COLOTOMIC_PERIODS: [u64; 3] = [4, 16, 64];
+const COLOTOMIC_VELOCITIES: [u8; 3] = [112, 176, 240];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Template {
@@ -111,31 +113,72 @@ pub struct Pattern {
     pub velocities: [u8; VOICE_COUNT],
 }
 
+/// Euclidean pattern parameters (groove batch 2026-12-18).
+///
+/// Patterns are generated, not stored as fixed grids: each voice
+/// role gets a Euclidean distribution (hit count over the 16-step
+/// bar, with rotation), so hits spread as evenly as possible and
+/// the gaps — where the groove breathes — fall at musically
+/// useful places instead of every voice filling its grid lane.
+/// The Kotekan pair shares one union line (its gaps are the
+/// point: the previous union was all 16 steps, a constant stream
+/// with no air in it), split complementarily between the pair.
+/// Colotomic stays anchored on steps 0 and 8.
 #[derive(Clone, Copy)]
-struct PatternPreset {
-    hits: [u16; VOICE_COUNT],
-    ghosts: [u16; VOICE_COUNT],
-    accents: [u16; VOICE_COUNT],
-    probabilities: [u8; VOICE_COUNT],
+struct GroovePreset {
+    foundation_hits: u8,
+    pair_hits: u8,
+    key_hits: u8,
+    key_rotation: u8,
+    shimmer_hits: u8,
+    shimmer_rotation: u8,
     velocities: [u8; VOICE_COUNT],
 }
 
-const PATTERN_PRESETS: [PatternPreset; 2] = [
-    PatternPreset {
-        hits: [0x0101, 0x1111, 0x5555, 0xAAAA, 0x4444, 0x8888],
-        ghosts: [0, 0, 0, 0, 0x4444, 0x8888],
-        accents: [0x0101, 0x1111, 0x1111, 0x0000, 0, 0],
-        probabilities: [255, 224, 208, 208, 168, 144],
+const PATTERN_PRESETS: [GroovePreset; 2] = [
+    // Preset 0: four-on-the-floor foundation, dense pair line with
+    // gaps after the downbeat (steps 1, 6, 11), key anticipations,
+    // shimmer sparkle.
+    GroovePreset {
+        foundation_hits: 4,
+        pair_hits: 13,
+        key_hits: 5,
+        key_rotation: 2,
+        shimmer_hits: 7,
+        shimmer_rotation: 3,
         velocities: [240, 216, 184, 176, 128, 112],
     },
-    PatternPreset {
-        hits: [0x0101, 0x1111, 0x3333, 0xCCCC, 0x4444, 0x8888],
-        ghosts: [0, 0, 0, 0, 0x4444, 0x8888],
-        accents: [0x0101, 0x1111, 0x1111, 0x0000, 0, 0],
-        probabilities: [255, 208, 192, 192, 144, 120],
+    // Preset 1: syncopated foundation (E(5,16)), sparser pair
+    // line, offbeat key, denser shimmer.
+    GroovePreset {
+        foundation_hits: 5,
+        pair_hits: 11,
+        key_hits: 4,
+        key_rotation: 2,
+        shimmer_hits: 9,
+        shimmer_rotation: 1,
         velocities: [240, 208, 184, 176, 120, 104],
     },
 ];
+
+/// Euclidean distribution of `hits` over the 16-step bar, rotated
+/// by `rotation` steps. Hit `i` lands where `(i * hits) % 16 <
+/// hits`, which spreads hits as evenly as possible starting on
+/// the downbeat (E(13,16) gaps at steps 1, 6, 11; E(5,16) hits
+/// 0, 4, 7, 10, 13).
+fn euclidean_mask(hits: u8, rotation: u8) -> u16 {
+    let hits = hits.min(STEPS_PER_BAR) as u16;
+    if hits == 0 {
+        return 0;
+    }
+    let mut mask = 0_u16;
+    for step in 0..STEPS_PER_BAR as u16 {
+        if (step * hits) % (STEPS_PER_BAR as u16) < hits {
+            mask |= 1_u16 << ((step + rotation as u16) % STEPS_PER_BAR as u16);
+        }
+    }
+    mask
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct SequencerKit {
@@ -322,6 +365,7 @@ struct CandidateEvent {
     offset_milli_steps: i16,
     priority: u8,
     ghost: bool,
+    accent: bool,
     boundary: bool,
 }
 
@@ -332,6 +376,7 @@ impl CandidateEvent {
         offset_milli_steps: 0,
         priority: 0,
         ghost: false,
+        accent: false,
         boundary: false,
     };
 }
@@ -355,9 +400,9 @@ impl Sequencer {
                 let preset = PATTERN_PRESETS
                     .get(index as usize)
                     .ok_or(SequencerError::InvalidPattern)?;
-                materialize_preset(*preset, seed)
+                materialize_preset(*preset, &kit, seed)
             }
-            PatternSource::Seeded => generate_pattern(seed),
+            PatternSource::Seeded => generate_pattern(&kit, seed),
         };
         Ok(Self {
             pattern,
@@ -372,9 +417,9 @@ impl Sequencer {
                 let preset = PATTERN_PRESETS
                     .get(index as usize)
                     .ok_or(SequencerError::InvalidPattern)?;
-                materialize_preset(*preset, seed)
+                materialize_preset(*preset, &self.kit, seed)
             }
-            PatternSource::Seeded => generate_pattern(seed),
+            PatternSource::Seeded => generate_pattern(&self.kit, seed),
         };
         Ok(())
     }
@@ -439,6 +484,12 @@ impl Sequencer {
         let mut candidate_count = 0;
         let scene_mask = self.kit.scene_masks[parameters.scene_index as usize];
         let effective_density = effective_density(parameters.density, parameters.irama);
+        // 4-bar phrase cycle (groove batch): bars are not identical.
+        // Rotations move the pair gaps and the key/shimmer lines in
+        // the response bars, the last bar breathes then fills. The
+        // cycle is deterministic and restarts with the bar counter
+        // (RESET re-anchors the phrase too).
+        let phrase = Phrase::for_bar(clock_event.bar);
 
         if clock_event.subdivision != 0 {
             // Subdivision events (3/5/7/9 per step, spec 3.1/6.6.3)
@@ -453,7 +504,7 @@ impl Sequencer {
                 self.push_candidate(
                     &mut candidates,
                     &mut candidate_count,
-                    self.candidate(voice, 32, true, false, clock_event.step, None),
+                    self.candidate(voice, 32, true, false, false, clock_event.step, None),
                 )?;
             }
         } else {
@@ -465,11 +516,44 @@ impl Sequencer {
             self.add_pattern_voices(
                 clock_event.step,
                 absolute_step,
+                phrase,
                 kotekan_pair,
                 scene_mask,
                 &mut candidates,
                 &mut candidate_count,
             )?;
+
+            // Phrase fill pickup: in the last bar of the cycle the
+            // foundation anticipates the next cycle on step 14,
+            // unless it already plays there. Density/Scene gating
+            // below still applies, so turning Density down removes
+            // the pickup like any non-structural hit.
+            if phrase.foundation_pickup
+                && clock_event.step == 14
+                && self.template != Template::Polymeter
+            {
+                if let Some(voice) = self.voice_with_role(Role::Foundation) {
+                    if !candidates[..candidate_count]
+                        .iter()
+                        .any(|candidate| candidate.voice as usize == voice)
+                    {
+                        let velocity = self.pattern_velocity(voice, 1 << 14, 14);
+                        self.push_candidate(
+                            &mut candidates,
+                            &mut candidate_count,
+                            self.candidate(
+                                voice,
+                                velocity,
+                                false,
+                                false,
+                                false,
+                                clock_event.step,
+                                kotekan_pair,
+                            ),
+                        )?;
+                    }
+                }
+            }
 
             // Template/Irama ornament ghosts. The voice is chosen by
             // role (Shimmer, else Key), not a hardcoded index, so a
@@ -500,7 +584,7 @@ impl Sequencer {
                     self.push_candidate(
                         &mut candidates,
                         &mut candidate_count,
-                        self.candidate(voice, velocity, true, false, clock_event.step, None),
+                        self.candidate(voice, velocity, true, false, false, clock_event.step, None),
                     )?;
                 }
             }
@@ -515,53 +599,93 @@ impl Sequencer {
         }
 
         for candidate in candidates.iter().take(candidate_count) {
-            if !candidate.boundary
-                && effective_density
-                    < density_threshold(candidate.priority, candidate.ghost, clock_event.step)
-            {
-                continue;
-            }
-            if !candidate.boundary && scene_mask & (1_u8 << candidate.voice) == 0 {
-                continue;
+            if !candidate.boundary {
+                // Phrase density contour: response bars thin a
+                // little, the last bar breathes (ghosts thin before
+                // the fill) and then fills (ghosts survive and
+                // speak up in the last quarter).
+                let fill_zone = phrase.fill && clock_event.step >= 12;
+                let mut threshold = density_threshold(
+                    candidate.priority,
+                    candidate.ghost,
+                    candidate.accent,
+                    clock_event.step,
+                ) as i32
+                    + phrase.threshold_shift as i32;
+                if candidate.ghost && fill_zone {
+                    threshold -= 70;
+                } else if candidate.ghost && phrase.fill {
+                    threshold += 25;
+                }
+                if (effective_density as i32) < threshold {
+                    continue;
+                }
+                if scene_mask & (1_u8 << candidate.voice) == 0 {
+                    continue;
+                }
             }
             let offset = offset_samples(
                 candidate.offset_milli_steps,
                 parameters.step_length_samples,
                 parameters.pocket,
             )?;
+            // Phrase velocity contour: the last bar crescendos into
+            // the fill; fill ghosts speak up. Deterministic, so the
+            // ear learns the 4-bar shape.
+            let mut velocity = candidate.velocity as u32;
+            if !candidate.boundary {
+                velocity = velocity * phrase.velocity_milli / 1000;
+            }
+            if phrase.fill && clock_event.step >= 8 {
+                velocity = velocity * (100 + (clock_event.step - 8) as u32 * 2) / 100;
+            }
+            if candidate.ghost && phrase.fill && clock_event.step >= 12 {
+                velocity = velocity * 115 / 100;
+            }
             output.push(SequenceEvent {
                 voice: candidate.voice,
-                velocity: candidate.velocity,
+                velocity: velocity.min(u8::MAX as u32) as u8,
                 time_offset_samples: offset,
             })?;
         }
         Ok(output)
     }
 
+    fn voice_with_role(&self, role: Role) -> Option<usize> {
+        self.kit
+            .definition
+            .voices
+            .iter()
+            .position(|voice| voice.role == role)
+    }
+
     /// Voice that carries ornament ghosts: the Shimmer role if the kit
     /// has one, else Key, else the last voice.
     fn ornament_voice(&self) -> Option<usize> {
-        let voices = &self.kit.definition.voices;
-        voices
-            .iter()
-            .position(|voice| voice.role == Role::Shimmer)
-            .or_else(|| voices.iter().position(|voice| voice.role == Role::Key))
+        self.voice_with_role(Role::Shimmer)
+            .or_else(|| self.voice_with_role(Role::Key))
             .or(Some(VOICE_COUNT - 1))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn add_pattern_voices(
         &self,
         step: u8,
         absolute_step: u64,
+        phrase: Phrase,
         kotekan_pair: Option<(usize, usize)>,
         scene_mask: u8,
         candidates: &mut [CandidateEvent; MAX_EVENTS_PER_STEP],
         candidate_count: &mut usize,
     ) -> Result<(), SequencerError> {
-        let step_bit = 1_u16 << step;
         if let Some((upper, lower)) = kotekan_pair {
-            let pair_hits = self.pattern.hits[upper] & step_bit != 0
-                || self.pattern.hits[lower] & step_bit != 0;
+            // Phrase rotation moves the union line's gaps in the
+            // response bar; assignment parity follows the pattern
+            // step, so the alternation stays glued to the line.
+            let pattern_step = (step + STEPS_PER_BAR - phrase.pair_rotation) % STEPS_PER_BAR;
+            let pattern_bit = 1_u16 << pattern_step;
+            let pair_hits = self.pattern.hits[upper] & pattern_bit != 0
+                || self.pattern.hits[lower] & pattern_bit != 0;
             if pair_hits {
                 // Scene substitution (review K-9): if one pair voice is
                 // muted by the scene, the other takes the whole union
@@ -572,8 +696,8 @@ impl Sequencer {
                 let upper_audible = scene_mask & (1_u8 << upper) != 0;
                 let lower_audible = scene_mask & (1_u8 << lower) != 0;
                 let voice = match (upper_audible, lower_audible) {
-                    (true, true) => {
-                        if step % 2 == 0 {
+                    (true, true) | (false, false) => {
+                        if pattern_step % 2 == 0 {
                             upper
                         } else {
                             lower
@@ -581,30 +705,25 @@ impl Sequencer {
                     }
                     (true, false) => upper,
                     (false, true) => lower,
-                    (false, false) => {
-                        if step % 2 == 0 {
-                            upper
-                        } else {
-                            lower
-                        }
-                    }
                 };
-                let upper_hit = self.pattern.hits[upper] & step_bit != 0;
-                let lower_hit = self.pattern.hits[lower] & step_bit != 0;
+                let upper_hit = self.pattern.hits[upper] & pattern_bit != 0;
+                let lower_hit = self.pattern.hits[lower] & pattern_bit != 0;
                 let velocity = [
-                    upper_hit.then(|| self.pattern_velocity(upper, step_bit, step)),
-                    lower_hit.then(|| self.pattern_velocity(lower, step_bit, step)),
+                    upper_hit.then(|| self.pattern_velocity(upper, pattern_bit, step)),
+                    lower_hit.then(|| self.pattern_velocity(lower, pattern_bit, step)),
                 ]
                 .into_iter()
                 .flatten()
                 .max()
                 .unwrap_or(0);
-                let ghost = (!upper_hit || self.pattern.ghosts[upper] & step_bit != 0)
-                    && (!lower_hit || self.pattern.ghosts[lower] & step_bit != 0);
+                let ghost = (!upper_hit || self.pattern.ghosts[upper] & pattern_bit != 0)
+                    && (!lower_hit || self.pattern.ghosts[lower] & pattern_bit != 0);
+                let accent = (upper_hit && self.pattern.accents[upper] & pattern_bit != 0)
+                    || (lower_hit && self.pattern.accents[lower] & pattern_bit != 0);
                 self.push_candidate(
                     candidates,
                     candidate_count,
-                    self.candidate(voice, velocity, ghost, false, step, kotekan_pair),
+                    self.candidate(voice, velocity, ghost, accent, false, step, kotekan_pair),
                 )?;
             }
         }
@@ -619,91 +738,118 @@ impl Sequencer {
             // Polymeter (spec 6.3 #4): each voice loops its pattern
             // with its own length, so phases drift against the bar
             // and realign only at the LCM. Structural voices keep
-            // the 16-step bar.
-            let (voice_step, voice_bit) = if self.template == Template::Polymeter {
+            // the 16-step bar. Phrase rotations do not apply here:
+            // the drifting phase already phrases, and rotating
+            // would fight the loop lengths.
+            let voice_bit = if self.template == Template::Polymeter {
                 let loop_length = polymeter_loop_length(self.kit.definition.voices[voice].role);
                 let voice_step = (absolute_step % loop_length) as u8;
-                (voice_step, 1_u16 << voice_step)
+                1_u16 << voice_step
             } else {
-                (step, step_bit)
+                let rotation = match self.kit.definition.voices[voice].role {
+                    Role::Key => phrase.key_rotation,
+                    Role::Shimmer => phrase.shimmer_rotation,
+                    Role::KotekanUpper | Role::KotekanLower => phrase.pair_rotation,
+                    _ => 0,
+                };
+                let pattern_step = (step + STEPS_PER_BAR - rotation) % STEPS_PER_BAR;
+                1_u16 << pattern_step
             };
             if self.pattern.hits[voice] & voice_bit == 0 {
                 continue;
             }
             let ghost = self.pattern.ghosts[voice] & voice_bit != 0;
-            let velocity = self.pattern_velocity(voice, voice_bit, voice_step);
+            let accent = self.pattern.accents[voice] & voice_bit != 0;
+            // Velocity contour follows the musical position in the
+            // bar (actual step), not the rotated pattern position:
+            // a hit that lands on the downbeat sounds like one.
+            let velocity = self.pattern_velocity(voice, voice_bit, step);
             self.push_candidate(
                 candidates,
                 candidate_count,
-                self.candidate(voice, velocity, ghost, false, step, kotekan_pair),
+                self.candidate(voice, velocity, ghost, accent, false, step, kotekan_pair),
             )?;
         }
         Ok(())
     }
 
+    /// Velocity with a designed accent hierarchy (groove batch):
+    /// the bar has a weight map (downbeat > half-bar > beats >
+    /// offbeat 8ths > 16ths, with anticipation steps lifted), the
+    /// accent flag adds on top, and ghosts sit at 55% — about
+    /// -8 dB under the same step's normal hit through the
+    /// 1.5-power velocity curve. An accent on the same step wins
+    /// over the ghost flag.
     fn pattern_velocity(&self, voice: usize, step_bit: u16, step: u8) -> u8 {
-        let mut velocity = self.pattern.velocities[voice];
+        let base = self.pattern.velocities[voice] as u32;
+        let mut velocity = base * ACCENT_CONTOUR_MILLI[step as usize] as u32 / 1000;
         let accent = self.pattern.accents[voice] & step_bit != 0;
         if accent {
-            velocity = velocity.saturating_add(32);
+            velocity += 24;
+        } else if self.pattern.ghosts[voice] & step_bit != 0 {
+            velocity = velocity * 55 / 100;
         }
-        if self.template == Template::RominimalWobble && step % 4 == 0 {
-            velocity = velocity.saturating_add(16);
-        }
-        // Ghost steps are quiet hits, not just density-thinning
-        // candidates: half velocity is about -9 dB under a normal hit
-        // and ~-12 dB under an accent through the 1.5-power velocity
-        // curve. An accent on the same step wins over the ghost flag.
-        if !accent && self.pattern.ghosts[voice] & step_bit != 0 {
-            velocity = (velocity / 2).max(1);
-        }
-        velocity
+        velocity.clamp(1, u8::MAX as u32) as u8
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn candidate(
         &self,
         voice: usize,
         velocity: u8,
         ghost: bool,
+        accent: bool,
         boundary: bool,
         step: u8,
         kotekan_pair: Option<(usize, usize)>,
     ) -> CandidateEvent {
+        let role = self.kit.definition.voices[voice].role;
+        // Correlated microtiming (groove batch): offsets are a
+        // deterministic function of template, role, and step
+        // position — the same every cycle, so the ear learns the
+        // groove. Swing delays offbeats; voice character pushes
+        // the kotekan upper and drags the lower (the pair skew is
+        // the template's core, spec 6.3), shimmer lays back most.
+        // Straight stays exactly on grid at any Pocket.
+        let swing = swing_milli_steps(step);
+        let character = character_milli_steps(role);
         let offset_milli_steps = match self.template {
-            Template::RominimalWobble | Template::Broken => wobble_offset(step, voice),
-            Template::Kotekan => match kotekan_pair {
-                Some((upper, _)) if voice == upper => {
-                    TEMPLATE_PARAMETERS.kotekan_pair_offset_milli_steps
+            Template::Straight | Template::Reserved7 | Template::Reserved8 => 0,
+            Template::RominimalWobble => {
+                swing * 7 / 10 + character + wobble_milli_steps(step, voice)
+            }
+            Template::Broken => swing + character + broken_milli_steps(step, voice),
+            Template::Kotekan => {
+                if kotekan_pair
+                    .map(|(upper, lower)| voice == upper || voice == lower)
+                    .unwrap_or(false)
+                {
+                    character + swing * 3 / 5
+                } else {
+                    swing + character
                 }
-                Some((_, lower)) if voice == lower => {
-                    -TEMPLATE_PARAMETERS.kotekan_pair_offset_milli_steps
-                }
-                Some(_) => wobble_offset(step, voice),
-                None => wobble_offset(step, voice),
-            },
-            // Polymeter layers carry the same microtiming design as
-            // the other groove templates (owner feedback 2026-12-18:
-            // Pocket must audibly apply here too — the offsets were
-            // 0, so the Pocket knob did nothing in this template).
-            // The kotekan pair keeps its constant ±24 milli-step
-            // relative skew by role (the pair is not union-routed in
-            // this template, each side loops independently), and
-            // every other layer wobbles ±80. The largest magnitude
-            // is still the wobble bound, so the batch 2 lookahead
-            // (grid delay = 8% of a step) covers every offset.
-            Template::Polymeter => match self.kit.definition.voices[voice].role {
-                Role::KotekanUpper => TEMPLATE_PARAMETERS.kotekan_pair_offset_milli_steps,
-                Role::KotekanLower => -TEMPLATE_PARAMETERS.kotekan_pair_offset_milli_steps,
-                _ => wobble_offset(step, voice),
-            },
-            _ => 0,
+            }
+            // Polymeter layers carry the same microtiming design;
+            // Pocket audibly applies here too (owner feedback
+            // 2026-12-18). Swing follows the bar step, so layers
+            // lean together even as their loop phases drift.
+            Template::Polymeter => swing + character,
+            Template::ColotomicCycle => swing / 2 + character,
         };
         CandidateEvent {
             voice: voice as u8,
             velocity,
-            offset_milli_steps: if boundary { 0 } else { offset_milli_steps },
+            offset_milli_steps: if boundary {
+                0
+            } else {
+                offset_milli_steps.clamp(
+                    -MAX_NEGATIVE_OFFSET_MILLI_STEPS,
+                    MAX_POSITIVE_OFFSET_MILLI_STEPS,
+                )
+            },
             priority: self.kit.definition.voices[voice].priority,
             ghost,
+            accent,
             boundary,
         }
     }
@@ -714,8 +860,8 @@ impl Sequencer {
         candidates: &mut [CandidateEvent; MAX_EVENTS_PER_STEP],
         candidate_count: &mut usize,
     ) -> Result<(), SequencerError> {
-        for level in 0..TEMPLATE_PARAMETERS.colotomic_periods.len() {
-            if absolute_step % TEMPLATE_PARAMETERS.colotomic_periods[level] != 0 {
+        for level in 0..COLOTOMIC_PERIODS.len() {
+            if absolute_step % COLOTOMIC_PERIODS[level] != 0 {
                 continue;
             }
             if let Some(voice) = self.kit.colotomic_voices[level] {
@@ -724,8 +870,9 @@ impl Sequencer {
                     candidate_count,
                     self.candidate(
                         voice as usize,
-                        TEMPLATE_PARAMETERS.colotomic_velocities[level],
+                        COLOTOMIC_VELOCITIES[level],
                         false,
+                        true,
                         true,
                         0,
                         None,
@@ -748,6 +895,7 @@ impl Sequencer {
         {
             existing.velocity = existing.velocity.max(candidate.velocity);
             existing.ghost &= candidate.ghost;
+            existing.accent |= candidate.accent;
             existing.boundary |= candidate.boundary;
             if existing.boundary {
                 existing.offset_milli_steps = 0;
@@ -764,66 +912,210 @@ impl Sequencer {
     }
 }
 
-fn materialize_preset(preset: PatternPreset, seed: u32) -> Pattern {
+/// Accent weight map of the 16-step bar, in milli-units. Downbeat
+/// heaviest, half-bar next, beats, offbeat 8ths, then 16ths;
+/// anticipation steps (3, 7, 11, 14, 15) are lifted so syncopation
+/// speaks instead of mumbling.
+const ACCENT_CONTOUR_MILLI: [u16; 16] = [
+    1000, 600, 760, 680, // beat 1
+    880, 600, 760, 680, // beat 2
+    940, 600, 760, 680, // beat 3
+    880, 600, 800, 720, // beat 4 (14/15 anticipate the next bar)
+];
+
+/// 4-bar phrase shape (groove batch). Deterministic: statement,
+/// slight thinning, response (rotated lines), breath + fill.
+#[derive(Clone, Copy)]
+struct Phrase {
+    pair_rotation: u8,
+    key_rotation: u8,
+    shimmer_rotation: u8,
+    threshold_shift: i16,
+    /// Bar-level velocity contour (milli-units), applied to
+    /// non-boundary hits so the phrase shape is audible even at
+    /// Density settings where nothing thins.
+    velocity_milli: u32,
+    fill: bool,
+    foundation_pickup: bool,
+}
+
+impl Phrase {
+    fn for_bar(bar: u64) -> Self {
+        match bar % 4 {
+            0 => Self {
+                pair_rotation: 0,
+                key_rotation: 0,
+                shimmer_rotation: 0,
+                threshold_shift: 0,
+                velocity_milli: 1000,
+                fill: false,
+                foundation_pickup: false,
+            },
+            1 => Self {
+                pair_rotation: 0,
+                key_rotation: 0,
+                shimmer_rotation: 1,
+                threshold_shift: 12,
+                velocity_milli: 940,
+                fill: false,
+                foundation_pickup: false,
+            },
+            2 => Self {
+                // Response: the pair line's gaps move one step
+                // (which also swaps which voice takes which
+                // position), the key line answers from a rotated
+                // position.
+                pair_rotation: 1,
+                key_rotation: 2,
+                shimmer_rotation: 0,
+                threshold_shift: 0,
+                velocity_milli: 1030,
+                fill: false,
+                foundation_pickup: false,
+            },
+            _ => Self {
+                pair_rotation: 0,
+                key_rotation: 2,
+                shimmer_rotation: 3,
+                threshold_shift: 10,
+                velocity_milli: 1000,
+                fill: true,
+                foundation_pickup: true,
+            },
+        }
+    }
+}
+
+/// Swing component: offbeat 16ths delay most, offbeat 8ths half.
+/// At full Pocket the odd-step delay is 300 milli-steps, just
+/// under triplet swing (333); with voice character on top the
+/// laid-back voices reach the 360 cap.
+fn swing_milli_steps(step: u8) -> i16 {
+    match step % 4 {
+        1 | 3 => 300,
+        2 => 150,
+        _ => 0,
+    }
+}
+
+/// Per-role timing character at full Pocket: the kotekan upper
+/// pushes, the lower drags (relative skew 190 milli-steps — the
+/// pair's identity, spec 6.3), shimmer lays back most, structural
+/// voices stay anchored.
+fn character_milli_steps(role: Role) -> i16 {
+    match role {
+        Role::Colotomic => 0,
+        Role::Foundation => -10,
+        Role::KotekanUpper => -80,
+        Role::KotekanLower => 110,
+        Role::Key => 40,
+        Role::Shimmer => 130,
+    }
+}
+
+/// Small deterministic per-voice wobble for the Wobble template:
+/// a fixed 4-step cycle per voice, not per-hit randomness.
+fn wobble_milli_steps(step: u8, voice: usize) -> i16 {
+    match (step as usize + voice) % 4 {
+        0 => 30,
+        1 => -30,
+        2 => 15,
+        _ => -15,
+    }
+}
+
+/// Broken template irregularity: a fixed hash-like table over
+/// (step, voice), same every bar, range -140..=+140 milli-steps
+/// before clamping to the design bounds.
+fn broken_milli_steps(step: u8, voice: usize) -> i16 {
+    (((step as usize * 7 + voice * 5) % 9) as i16) * 35 - 140
+}
+
+/// Build a pattern from Euclidean parameters, mapped onto the
+/// kit's voice roles. The seed rotates the decorative lines a
+/// little (deterministic variation between power cycles / pattern
+/// reseeds), instead of the old probability thinning that could
+/// delete structural hits by chance.
+fn build_pattern(kit: &SequencerKit, preset: GroovePreset) -> Pattern {
     let mut pattern = Pattern {
         hits: [0; VOICE_COUNT],
         ghosts: [0; VOICE_COUNT],
-        accents: preset.accents,
+        accents: [0; VOICE_COUNT],
         velocities: preset.velocities,
     };
-    let mut random = seed.wrapping_add(0x9E37_79B9);
-    for step in 0..STEPS_PER_BAR {
-        let step_bit = 1_u16 << step;
-        for voice in 0..VOICE_COUNT {
-            if preset.hits[voice] & step_bit == 0 {
-                continue;
+    let pair_union = euclidean_mask(preset.pair_hits, 0);
+    for (voice, personality) in kit.definition.voices.iter().enumerate() {
+        match personality.role {
+            // Structural anchor: bar head and half-bar, accented.
+            Role::Colotomic => {
+                pattern.hits[voice] = 0x0101;
+                pattern.accents[voice] = 0x0101;
             }
-            random = next_random(random);
-            if (random >> 24) as u8 <= preset.probabilities[voice] {
-                pattern.hits[voice] |= step_bit;
-                if preset.ghosts[voice] & step_bit != 0 {
-                    pattern.ghosts[voice] |= step_bit;
-                }
+            Role::Foundation => {
+                pattern.hits[voice] = euclidean_mask(preset.foundation_hits, 0);
+                pattern.accents[voice] = pattern.hits[voice] & 0x0101;
+            }
+            // The union line, split complementarily: upper takes
+            // even steps, lower odd steps. In the Kotekan template
+            // the routing re-derives this from the union; in other
+            // templates each side simply plays its half.
+            Role::KotekanUpper => {
+                pattern.hits[voice] = pair_union & 0x5555;
+                pattern.accents[voice] = pair_union & 0x0001;
+            }
+            Role::KotekanLower => {
+                pattern.hits[voice] = pair_union & 0xAAAA;
+            }
+            Role::Key => {
+                pattern.hits[voice] = euclidean_mask(preset.key_hits, preset.key_rotation);
+                // Odd-step key hits are ghosts; even-step hits speak.
+                pattern.ghosts[voice] = pattern.hits[voice] & 0xAAAA;
+            }
+            Role::Shimmer => {
+                pattern.hits[voice] = euclidean_mask(preset.shimmer_hits, preset.shimmer_rotation);
+                pattern.ghosts[voice] = pattern.hits[voice];
             }
         }
     }
     pattern
 }
 
-fn generate_pattern(seed: u32) -> Pattern {
-    let mut pattern = Pattern {
-        hits: [0; VOICE_COUNT],
-        ghosts: [0; VOICE_COUNT],
-        accents: [0; VOICE_COUNT],
-        velocities: [240, 216, 184, 176, 128, 112],
-    };
+fn materialize_preset(preset: GroovePreset, kit: &SequencerKit, seed: u32) -> Pattern {
+    // Seed-derived rotation jitter for the decorative lines only;
+    // foundation and pair line stay put so the groove's skeleton
+    // is the preset's identity.
+    let mut preset = preset;
+    preset.key_rotation += (seed % 3) as u8;
+    preset.shimmer_rotation += ((seed >> 3) % 4) as u8;
+    build_pattern(kit, preset)
+}
+
+fn generate_pattern(kit: &SequencerKit, seed: u32) -> Pattern {
+    // Seeded source: Euclidean parameters drawn from musical
+    // ranges, deterministic per seed.
     let mut random = seed.wrapping_add(0x9E37_79B9);
-    for step in 0..STEPS_PER_BAR {
-        let step_bit = 1_u16 << step;
-        for voice in 0..VOICE_COUNT {
-            random = next_random(random);
-            let roll = (random >> 24) as u8;
-            let chance = match voice {
-                0 if step % 8 == 0 => 255,
-                0 => 12,
-                1 if step % 4 == 0 => 190,
-                1 => 38,
-                2 | 3 => 144,
-                4 => 78,
-                _ => 54,
-            };
-            if roll <= chance {
-                pattern.hits[voice] |= step_bit;
-                if (voice >= 4 && step % 2 != 0) || (random & 0x0F00) < 0x0400 {
-                    pattern.ghosts[voice] |= step_bit;
-                }
-            }
-            if step % 4 == 0 && voice <= 2 {
-                pattern.accents[voice] |= step_bit;
-            }
-        }
-    }
-    pattern
+    let mut draw = |span: u32| {
+        random = next_random(random);
+        (random >> 24) % span
+    };
+    let foundation_hits = 4 + draw(2) as u8; // 4..=5
+    let pair_hits = 11 + draw(4) as u8; // 11..=14
+    let key_hits = 3 + draw(4) as u8; // 3..=6
+    let key_rotation = draw(8) as u8;
+    let shimmer_hits = 5 + draw(5) as u8; // 5..=9
+    let shimmer_rotation = draw(8) as u8;
+    build_pattern(
+        kit,
+        GroovePreset {
+            foundation_hits,
+            pair_hits,
+            key_hits,
+            key_rotation,
+            shimmer_hits,
+            shimmer_rotation,
+            velocities: [240, 216, 184, 176, 128, 112],
+        },
+    )
 }
 
 fn next_random(mut value: u32) -> u32 {
@@ -833,32 +1125,32 @@ fn next_random(mut value: u32) -> u32 {
     value
 }
 
-fn wobble_offset(step: u8, voice: usize) -> i16 {
-    if (step as usize + voice) % 2 == 0 {
-        TEMPLATE_PARAMETERS.max_offset_milli_steps
-    } else {
-        -TEMPLATE_PARAMETERS.max_offset_milli_steps
-    }
-}
-
 /// Density thinning threshold: a candidate sounds when the effective
-/// density reaches its threshold. Ghosts thin before normal hits at
-/// every priority (spec 6.5: ghosts and off-beats go first) — the
-/// previous additive bonus let a high-priority ghost outrank a
-/// low-priority normal hit, so "ghosts first" did not strictly hold
-/// (review K-9). Within each class, lower priority and odd steps
-/// thin first. Maximum is 216, so Density max passes everything.
-fn density_threshold(priority: u8, ghost: bool, step: u8) -> u16 {
+/// density reaches its threshold. The order is musical (groove
+/// batch): accents survive longest, then normal hits, ghosts thin
+/// first at every priority (spec 6.5) — the class bases are
+/// separated so no ghost outranks any normal hit. Within a class,
+/// lower priority and weaker bar positions thin first. Maximum is
+/// 210, so Density max passes everything and the demo density
+/// (0.85 = 216) still hears the ghost layer.
+fn density_threshold(priority: u8, ghost: bool, accent: bool, step: u8) -> u16 {
     let priority = priority.clamp(1, 6) as u16;
-    let class_base = if ghost { 128 } else { 1 };
-    let mut threshold = class_base + (6 - priority) * 16;
+    let class_base = if ghost {
+        140
+    } else if accent {
+        10
+    } else {
+        60
+    };
+    let mut threshold = class_base + (6 - priority) * 12;
     if step % 2 != 0 {
-        threshold += 8;
+        threshold += 10;
+    } else if step % 4 == 2 {
+        threshold += 4;
     }
     threshold
 }
 
-/// Polymeter loop length by role (spec 6.3 #4 example: 5, 7, 9, 16).
 fn polymeter_loop_length(role: Role) -> u64 {
     match role {
         Role::Colotomic | Role::Foundation | Role::Shimmer => 16,
@@ -889,29 +1181,50 @@ pub fn felt_tempo_milli_bpm(base_tempo_milli_bpm: u64, irama: u8) -> Result<u64,
     u64::try_from(tempo).map_err(|_| SequencerError::TimeOverflow)
 }
 
+/// Pocket knob curve (spec 6.2: exponential, fine resolution at
+/// the subtle end). Returns a Q8 scale 0..=256 applied to the
+/// design offsets: knob 0.25 -> 18% of design, 0.55 -> 29%,
+/// 0.75 -> 52%, full -> 100%. The musical swing range sits in
+/// the upper half of the knob without making the lower half
+/// jumpy.
+fn pocket_curve_q8(pocket: u8) -> u32 {
+    if pocket == 0 {
+        return 0;
+    }
+    if pocket == u8::MAX {
+        return 256;
+    }
+    let x = pocket as f32 / u8::MAX as f32;
+    let y = (libm::expf(2.2 * x) - 1.0) / (libm::expf(2.2) - 1.0);
+    (y * 256.0 + 0.5) as u32
+}
+
 fn offset_samples(
     offset_milli_steps: i16,
     step_length_samples: u32,
     pocket: u8,
 ) -> Result<i32, SequencerError> {
-    let numerator = step_length_samples as i64 * offset_milli_steps as i64 * pocket as i64;
-    let offset = numerator / 255_000;
+    let numerator =
+        step_length_samples as i64 * offset_milli_steps as i64 * pocket_curve_q8(pocket) as i64;
+    let offset = numerator / 256_000;
     i32::try_from(offset).map_err(|_| SequencerError::TimeOverflow)
 }
 
-/// Largest magnitude, in samples, of a Pocket time offset for a step of
-/// `step_length_samples`.
+/// Largest negative Pocket offset magnitude, in samples, for a
+/// step of `step_length_samples` — the lookahead bound.
 ///
-/// Wobble voices carry ±`max_offset_milli_steps` (80 milli-steps = 8% of a
-/// step), scaled by the Pocket knob (0..=255), so the bound is
-/// `floor(step_length * 80 * 255 / 255_000) = floor(step_length * 2 / 25)`.
-/// The Kotekan pair offset (24 milli-steps) and boundary voices (0) are
-/// smaller, so this bounds every negative offset the sequencer can emit.
-/// The groovebox delays the audible grid by exactly this amount — the
-/// minimum that lets negative offsets sound early relative to the grid
-/// without ever being scheduled in the past.
+/// Design offsets are clamped to
+/// `-MAX_NEGATIVE_OFFSET_MILLI_STEPS..=MAX_POSITIVE_OFFSET_MILLI_STEPS`
+/// milli-steps and scaled by the Pocket curve (max 256/256 at
+/// full knob), so no emitted offset is ever below
+/// `-floor(step_length * 140 / 1000)`. The groovebox delays the
+/// audible grid by exactly this amount — the minimum that lets
+/// pushing voices sound early relative to the grid without ever
+/// being scheduled in the past. The positive (swing) side is
+/// deeper (+360 milli-steps) and costs no latency. At 120 BPM
+/// the grid delay is 17.5 ms (60 BPM: 35 ms, 240 BPM: 8.75 ms).
 pub fn max_pocket_offset_samples(step_length_samples: u32) -> u32 {
-    (step_length_samples as u64 * 2 / 25) as u32
+    (step_length_samples as u64 * MAX_NEGATIVE_OFFSET_MILLI_STEPS as u64 / 1000) as u32
 }
 
 #[cfg(test)]
@@ -968,30 +1281,35 @@ mod tests {
     #[test]
     fn ghost_steps_are_quieter_than_normal_and_accent_steps() {
         // Batch 6.5 audit: the ghost flag only affected density
-        // thinning; ghost and normal hits were 0 dB apart. Preset 0
-        // voices 4/5 are all-ghost (hits == ghosts).
+        // thinning; ghost and normal hits were 0 dB apart. Groove
+        // batch: velocity also follows the bar accent contour, so
+        // the same voice speaks at different weights by position.
+        // Preset 0, seed 0x1357: key hits land on steps
+        // 0/3/7/10/13 (odd ones ghost), shimmer ghosts everywhere.
         let sequencer = sequencer(PatternSource::Preset(0), 0x1357, Template::Straight);
-        let ghost = sequencer.pattern_velocity(4, 1 << 2, 2);
-        let ghost_shimmer = sequencer.pattern_velocity(5, 1 << 3, 3);
+        let ghost = sequencer.pattern_velocity(4, 1 << 3, 3);
+        let ghost_shimmer = sequencer.pattern_velocity(5, 1 << 5, 5);
         let normal = sequencer.pattern_velocity(2, 1 << 2, 2);
         let accent = sequencer.pattern_velocity(2, 1 << 0, 0);
-        assert_eq!(ghost, 64);
-        assert_eq!(ghost_shimmer, 56);
-        assert_eq!(normal, 184);
-        assert_eq!(accent, 216);
+        // 128 * 680/1000 * 55/100 = 47; 112 * 600/1000 * 55/100 = 36;
+        // 184 * 760/1000 = 139; 184 * 1000/1000 + 24 = 208.
+        assert_eq!(ghost, 47);
+        assert_eq!(ghost_shimmer, 36);
+        assert_eq!(normal, 139);
+        assert_eq!(accent, 208);
         assert!(ghost < normal && normal < accent);
         // Through the 1.5-power velocity curve, ghost sits roughly
-        // 12 dB under accent: (64/216)^1.5 = 0.16.
+        // 15 dB under accent: (47/208)^1.5 = 0.107.
         let ratio = (ghost as f32 / accent as f32).powf(1.5);
-        assert!((0.1..0.25).contains(&ratio), "ghost/accent ratio={ratio}");
+        assert!((0.05..0.2).contains(&ratio), "ghost/accent ratio={ratio}");
         // The emitted events carry the ghost velocity too.
-        let events = sequencer.process(event(0, 2), params(255, 0, 0)).unwrap();
+        let events = sequencer.process(event(0, 3), params(255, 0, 0)).unwrap();
         let voice4 = events
             .as_slice()
             .iter()
             .find(|event| event.voice == 4)
-            .expect("voice 4 hits step 2");
-        assert_eq!(voice4.velocity, 64);
+            .expect("voice 4 hits step 3");
+        assert_eq!(voice4.velocity, 47);
     }
 
     #[test]
@@ -1134,86 +1452,103 @@ mod tests {
     fn max_pocket_offset_bounds_every_template_offset() {
         for step_length in [1_u32, 100, 6_000, 11_948, 47_793, 1_000_000] {
             let bound = max_pocket_offset_samples(step_length) as i32;
-            // Wobble at full Pocket attains the bound exactly.
+            // The negative design bound attains the lookahead bound
+            // exactly at full Pocket; the positive (swing) side is
+            // deeper and costs no latency.
             assert_eq!(
-                offset_samples(
-                    -TEMPLATE_PARAMETERS.max_offset_milli_steps,
-                    step_length,
-                    u8::MAX
-                )
-                .unwrap(),
+                offset_samples(-MAX_NEGATIVE_OFFSET_MILLI_STEPS, step_length, u8::MAX).unwrap(),
                 -bound,
                 "step_length={step_length}"
             );
             assert_eq!(
-                offset_samples(
-                    TEMPLATE_PARAMETERS.max_offset_milli_steps,
-                    step_length,
-                    u8::MAX
-                )
-                .unwrap(),
-                bound,
-                "step_length={step_length}"
-            );
-            // The Kotekan pair offset never exceeds it.
-            assert!(
-                offset_samples(
-                    -TEMPLATE_PARAMETERS.kotekan_pair_offset_milli_steps,
-                    step_length,
-                    u8::MAX
-                )
-                .unwrap()
-                    >= -bound,
+                offset_samples(MAX_POSITIVE_OFFSET_MILLI_STEPS, step_length, u8::MAX).unwrap(),
+                (step_length as i64 * MAX_POSITIVE_OFFSET_MILLI_STEPS as i64 / 1000) as i32,
                 "step_length={step_length}"
             );
         }
-        // 120 BPM at 48 kHz: a 16th-note step is 6,000 samples, so the
-        // largest Pocket offset is 480 samples (10 ms).
-        assert_eq!(max_pocket_offset_samples(6_000), 480);
+        // 120 BPM at 48 kHz: a 16th-note step is 6,000 samples
+        // (125 ms), so the grid delay is 840 samples (17.5 ms) and
+        // the deepest swing offset is 2,160 samples (45 ms).
+        assert_eq!(max_pocket_offset_samples(6_000), 840);
+        // Exhaustively: no template/bar/step/voice emits an offset
+        // below the bound at any Pocket setting (batch 2 lookahead
+        // correctness at the new depth).
+        for template in [
+            Template::Straight,
+            Template::RominimalWobble,
+            Template::Broken,
+            Template::Polymeter,
+            Template::Kotekan,
+            Template::ColotomicCycle,
+        ] {
+            let seq = sequencer(PatternSource::Preset(0), 0x1357, template);
+            for pocket in [0_u8, 64, 140, 200, 255] {
+                let bound = max_pocket_offset_samples(3_000) as i32;
+                for bar in 0..8 {
+                    for step in 0..STEPS_PER_BAR {
+                        let output = seq
+                            .process(event(bar, step), params(255, 0, pocket))
+                            .unwrap();
+                        for item in output.as_slice() {
+                            assert!(
+                                item.time_offset_samples >= -bound,
+                                "{template:?} pocket={pocket} bar={bar} step={step} offset {} below bound {}",
+                                item.time_offset_samples,
+                                -bound
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pocket_curve_is_exponential_and_monotonic() {
+        assert_eq!(pocket_curve_q8(0), 0);
+        assert_eq!(pocket_curve_q8(255), 256);
+        let mut previous = 0;
+        for pocket in 0..=255_u8 {
+            let scale = pocket_curve_q8(pocket);
+            assert!(scale >= previous, "pocket={pocket}");
+            previous = scale;
+        }
+        // Fine control at the subtle end, deep swing at the top:
+        // quarter knob is under a fifth of the design offsets,
+        // the demo position (0.55) is under a third.
+        assert!(pocket_curve_q8(64) < 256 / 5);
+        assert!(pocket_curve_q8(140) < 256 / 3);
+        assert!(pocket_curve_q8(191) > 256 / 2);
     }
 
     #[test]
     fn polymeter_pocket_offsets_apply_within_lookahead_bound() {
         // Owner feedback 2026-12-18: Pocket did nothing in the
-        // Polymeter template because its offsets were 0. The pair
-        // carries the constant ±24 milli-step skew by role, other
-        // layers wobble ±80; Pocket 0 stays grid-exact and no
-        // offset exceeds the batch 2 lookahead bound.
+        // Polymeter template because its offsets were 0. Groove
+        // batch: swing + voice character, asymmetric — the upper
+        // pushes (negative on beats), laid-back layers exceed the
+        // negative bound on the positive side, Pocket 0 stays
+        // grid-exact, and nothing crosses the lookahead bound.
         let poly = sequencer(PatternSource::Preset(0), 0x1357, Template::Polymeter);
         let step_length = params(255, 0, 255).step_length_samples;
         let bound = max_pocket_offset_samples(step_length) as i32;
-        let pair_offset = offset_samples(
-            TEMPLATE_PARAMETERS.kotekan_pair_offset_milli_steps,
-            step_length,
-            255,
-        )
-        .unwrap();
-        let mut saw_upper = false;
-        let mut saw_lower = false;
-        let mut saw_wobble = false;
+        let mut saw_push = false;
+        let mut saw_deep_swing = false;
         for bar in 0..4 {
             for step in 0..STEPS_PER_BAR {
                 let output = poly.process(event(bar, step), params(255, 0, 255)).unwrap();
                 for item in output.as_slice() {
                     assert!(
-                        item.time_offset_samples.abs() <= bound,
-                        "offset {} exceeds lookahead bound {bound}",
-                        item.time_offset_samples
+                        item.time_offset_samples >= -bound,
+                        "offset {} below lookahead bound {}",
+                        item.time_offset_samples,
+                        -bound
                     );
-                    match item.voice {
-                        2 => {
-                            saw_upper = true;
-                            assert_eq!(item.time_offset_samples, pair_offset);
-                        }
-                        3 => {
-                            saw_lower = true;
-                            assert_eq!(item.time_offset_samples, -pair_offset);
-                        }
-                        _ => {
-                            if item.time_offset_samples.abs() == bound {
-                                saw_wobble = true;
-                            }
-                        }
+                    if item.voice == 2 && item.time_offset_samples < 0 {
+                        saw_push = true;
+                    }
+                    if item.time_offset_samples > bound {
+                        saw_deep_swing = true;
                     }
                 }
                 // Pocket 0 is grid-exact in this template too.
@@ -1224,7 +1559,8 @@ mod tests {
                     .all(|item| item.time_offset_samples == 0));
             }
         }
-        assert!(saw_upper && saw_lower && saw_wobble);
+        assert!(saw_push, "kotekan upper never pushes");
+        assert!(saw_deep_swing, "no offset deeper than the grid delay");
     }
 
     #[test]
@@ -1350,14 +1686,14 @@ mod tests {
             for normal_priority in 1..=6 {
                 for step in [0_u8, 1] {
                     assert!(
-                        density_threshold(ghost_priority, true, step)
-                            > density_threshold(normal_priority, false, step),
+                        density_threshold(ghost_priority, true, false, step)
+                            > density_threshold(normal_priority, false, false, step),
                         "ghost p{ghost_priority} vs normal p{normal_priority} step {step}"
                     );
                 }
             }
         }
-        assert!(density_threshold(1, true, 1) <= 255);
+        assert!(density_threshold(1, true, false, 1) <= 255);
     }
 
     #[test]
@@ -1383,5 +1719,151 @@ mod tests {
         assert_eq!(effective_density(255, 255), 510);
         assert_eq!(effective_density(255, 128), 255);
         assert_eq!(effective_density(255, 0), 127);
+    }
+
+    #[test]
+    fn euclidean_masks_spread_hits_and_rotate() {
+        // E(13,16): gaps at 1, 6, 11 — air after the downbeat.
+        assert_eq!(euclidean_mask(13, 0).count_ones(), 13);
+        for gap in [1_u16, 6, 11] {
+            assert_eq!(euclidean_mask(13, 0) & (1 << gap), 0, "gap {gap}");
+        }
+        assert_ne!(euclidean_mask(13, 0) & 1, 0, "downbeat hit");
+        // E(5,16) = 0, 4, 7, 10, 13; rotation moves every hit.
+        assert_eq!(euclidean_mask(5, 0), 0b0010_0100_1001_0001);
+        assert_eq!(euclidean_mask(5, 2), 0b1001_0010_0100_0100);
+        assert_eq!(euclidean_mask(4, 0), 0x1111);
+        assert_eq!(euclidean_mask(0, 0), 0);
+        assert_eq!(euclidean_mask(16, 0), 0xFFFF);
+        for hits in 0..=16_u8 {
+            assert_eq!(euclidean_mask(hits, 3).count_ones(), hits as u32);
+        }
+    }
+
+    #[test]
+    fn generated_patterns_have_gaps_and_anchored_structure() {
+        for source in [
+            PatternSource::Preset(0),
+            PatternSource::Preset(1),
+            PatternSource::Seeded,
+        ] {
+            let seq = sequencer(source, 0x1357, Template::Kotekan);
+            let pattern = seq.pattern();
+            // Colotomic anchored, foundation on the downbeat.
+            assert_eq!(pattern.hits[0], 0x0101, "{source:?}");
+            assert_ne!(pattern.hits[1] & 1, 0, "{source:?}");
+            // The pair union has air in it (was all 16 steps) and
+            // the two sides never collide.
+            let union = pattern.hits[2] | pattern.hits[3];
+            assert!(union.count_ones() < 16, "{source:?} union has no gaps");
+            assert!(union.count_ones() >= 11, "{source:?} union too sparse");
+            assert_eq!(pattern.hits[2] & pattern.hits[3], 0, "{source:?}");
+            assert_ne!(union & 1, 0, "{source:?} pair misses downbeat");
+        }
+        // Presets differ from each other; seed rotates decoration.
+        let a = sequencer(PatternSource::Preset(0), 0x1357, Template::Kotekan);
+        let b = sequencer(PatternSource::Preset(1), 0x1357, Template::Kotekan);
+        assert_ne!(a.pattern().hits, b.pattern().hits);
+    }
+
+    #[test]
+    fn phrase_cycle_varies_bars_and_repeats_every_four() {
+        let seq = sequencer(PatternSource::Preset(0), 0x1357, Template::Kotekan);
+        let bar_events = |bar: u64| {
+            (0..STEPS_PER_BAR)
+                .map(|step| {
+                    seq.process(event(bar, step), params(216, 0, 140))
+                        .unwrap()
+                        .as_slice()
+                        .iter()
+                        .map(|item| (item.voice, item.velocity, item.time_offset_samples))
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>()
+        };
+        let bars: Vec<_> = (0..5).map(bar_events).collect();
+        // No two consecutive bars identical; the cycle repeats.
+        for pair in bars.windows(2) {
+            assert_ne!(pair[0], pair[1]);
+        }
+        assert_eq!(bars[0], bars[4]);
+        // Foundation pickup only in the fill bar (bar 3), step 14.
+        let foundation_at = |bar: u64, step: u8| {
+            seq.process(event(bar, step), params(255, 0, 0))
+                .unwrap()
+                .as_slice()
+                .iter()
+                .any(|item| item.voice == 1)
+        };
+        assert!(foundation_at(3, 14), "fill pickup missing");
+        assert!(!foundation_at(0, 14), "pickup leaked into bar 0");
+    }
+
+    #[test]
+    fn accent_hierarchy_orders_bar_positions() {
+        let seq = sequencer(PatternSource::Preset(0), 0x1357, Template::Straight);
+        // Same voice, same base: downbeat > half-bar > beat >
+        // offbeat 8th > 16th, anticipation lifted over plain 16th.
+        // Use a bit with no ghost/accent flags (voice 2, step 0
+        // carries the pair accent, so compare contour directly).
+        let contour = |step: u8| ACCENT_CONTOUR_MILLI[step as usize];
+        assert!(contour(0) > contour(8));
+        assert!(contour(8) > contour(4));
+        assert!(contour(4) > contour(2));
+        assert!(contour(2) > contour(1));
+        assert!(contour(14) > contour(13));
+        // And it reaches emitted velocities: foundation downbeat
+        // speaks louder than its beat-2 hit.
+        let velocity_at = |step: u8| {
+            seq.process(event(0, step), params(255, 0, 0))
+                .unwrap()
+                .as_slice()
+                .iter()
+                .find(|item| item.voice == 1)
+                .map(|item| item.velocity)
+        };
+        assert!(velocity_at(0) > velocity_at(4));
+        assert!(velocity_at(4) > velocity_at(12) || velocity_at(8) > velocity_at(4));
+    }
+
+    #[test]
+    fn microtiming_is_correlated_and_repeats_each_cycle() {
+        // Offsets are a deterministic function of template/role/
+        // step: identical bars give identical offsets, offbeats
+        // lay back, the kotekan upper pushes against the lower.
+        let seq = sequencer(PatternSource::Preset(0), 0x1357, Template::Kotekan);
+        let offsets = |bar: u64| {
+            (0..STEPS_PER_BAR)
+                .map(|step| {
+                    seq.process(event(bar, step), params(255, 0, 255))
+                        .unwrap()
+                        .as_slice()
+                        .iter()
+                        .map(|item| (item.voice, item.time_offset_samples))
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(offsets(0), offsets(4));
+        // At full Pocket the pair skew is wide: upper on an even
+        // step pushes or sits near grid, lower on an odd step
+        // drags deep.
+        let upper = seq
+            .process(event(0, 0), params(255, 0, 255))
+            .unwrap()
+            .as_slice()
+            .iter()
+            .find(|item| item.voice == 2)
+            .map(|item| item.time_offset_samples);
+        let lower = seq
+            .process(event(0, 3), params(255, 0, 255))
+            .unwrap()
+            .as_slice()
+            .iter()
+            .find(|item| item.voice == 3)
+            .map(|item| item.time_offset_samples);
+        assert!(upper.unwrap() < 0, "upper should push: {upper:?}");
+        assert!(lower.unwrap() > 0, "lower should drag: {lower:?}");
+        assert!(lower.unwrap() - upper.unwrap() > 300);
     }
 }
