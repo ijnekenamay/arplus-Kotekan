@@ -473,11 +473,19 @@ impl Sequencer {
 
     fn pattern_velocity(&self, voice: usize, step_bit: u16, step: u8) -> u8 {
         let mut velocity = self.pattern.velocities[voice];
-        if self.pattern.accents[voice] & step_bit != 0 {
+        let accent = self.pattern.accents[voice] & step_bit != 0;
+        if accent {
             velocity = velocity.saturating_add(32);
         }
         if self.template == Template::RominimalWobble && step % 4 == 0 {
             velocity = velocity.saturating_add(16);
+        }
+        // Ghost steps are quiet hits, not just density-thinning
+        // candidates: half velocity is about -9 dB under a normal hit
+        // and ~-12 dB under an accent through the 1.5-power velocity
+        // curve. An accent on the same step wins over the ghost flag.
+        if !accent && self.pattern.ghosts[voice] & step_bit != 0 {
+            velocity = (velocity / 2).max(1);
         }
         velocity
     }
@@ -749,6 +757,35 @@ mod tests {
                 second.process(event(0, step), params(192, 0, 180)).unwrap()
             );
         }
+    }
+
+    #[test]
+    fn ghost_steps_are_quieter_than_normal_and_accent_steps() {
+        // Batch 6.5 audit: the ghost flag only affected density
+        // thinning; ghost and normal hits were 0 dB apart. Preset 0
+        // voices 4/5 are all-ghost (hits == ghosts).
+        let sequencer = sequencer(PatternSource::Preset(0), 0x1357, Template::Straight);
+        let ghost = sequencer.pattern_velocity(4, 1 << 2, 2);
+        let ghost_shimmer = sequencer.pattern_velocity(5, 1 << 3, 3);
+        let normal = sequencer.pattern_velocity(2, 1 << 2, 2);
+        let accent = sequencer.pattern_velocity(2, 1 << 0, 0);
+        assert_eq!(ghost, 64);
+        assert_eq!(ghost_shimmer, 56);
+        assert_eq!(normal, 184);
+        assert_eq!(accent, 216);
+        assert!(ghost < normal && normal < accent);
+        // Through the 1.5-power velocity curve, ghost sits roughly
+        // 12 dB under accent: (64/216)^1.5 = 0.16.
+        let ratio = (ghost as f32 / accent as f32).powf(1.5);
+        assert!((0.1..0.25).contains(&ratio), "ghost/accent ratio={ratio}");
+        // The emitted events carry the ghost velocity too.
+        let events = sequencer.process(event(0, 2), params(255, 0, 0)).unwrap();
+        let voice4 = events
+            .as_slice()
+            .iter()
+            .find(|event| event.voice == 4)
+            .expect("voice 4 hits step 2");
+        assert_eq!(voice4.velocity, 64);
     }
 
     #[test]
