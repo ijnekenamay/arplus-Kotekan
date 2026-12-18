@@ -19,7 +19,10 @@ const BUS_RETURN_GAIN: f32 = 0.5;
 /// -46 dBFS. The clamp in `next_sample` is a safety net, not the limiter.
 const MIX_GAIN: f32 = 0.9;
 const OMBAK_FROM_MATERIAL: bool = false;
-const INDEPENDENT_OMBAK: f32 = 0.5;
+/// Default ombak macro value: pair difference 10 cents (about 1.3 Hz
+/// beat at 232 Hz) out of the 40-cent maximum. Final range is a
+/// listening decision (spec 6.6.2).
+const INDEPENDENT_OMBAK: f32 = 0.25;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Role {
@@ -433,6 +436,11 @@ impl<'a, const MODES: usize> KitEngine<'a, MODES> {
                 _ => PairSide::Upper,
             });
             voice.configure_idle(parameters, tune_semitones, personality.mode_ratio_offset);
+            // Decay and Body macros act continuously on ringing voices
+            // (review D-4); Tune/Material/Strike remain trigger-time.
+            // Sympathy sends above are already continuous.
+            voice.set_decay(parameters.decay);
+            voice.set_body_amount(parameters.body);
         }
     }
 }

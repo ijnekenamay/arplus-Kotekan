@@ -32,7 +32,13 @@ const MUTE_DAMP_SECONDS: f32 = 0.04;
 const LN_1000: f32 = 6.907_755;
 const LN_2: f32 = core::f32::consts::LN_2;
 const TWO_PI: f32 = 2.0 * core::f32::consts::PI;
-const MIN_FREQUENCY: f32 = 55.0;
+/// Lowest pitch the Tune macro can reach. The size mapping still anchors
+/// at 55 Hz (below), so kit pitches do not move; only the clamp drops,
+/// letting the colotomic voice (69 Hz) use the full -12 semitone Tune
+/// range instead of saturating at about -4 (review D-5). At 192 kHz the
+/// 4096-sample delay line floors the pitch near 47 Hz instead.
+const MIN_FREQUENCY: f32 = 30.0;
+const SIZE_MIN_FREQUENCY: f32 = 55.0;
 const MAX_FREQUENCY: f32 = 880.0;
 const MAX_DELAY_SAMPLES: usize = 4096;
 
@@ -222,14 +228,21 @@ pub struct Percussion<const MODES: usize = 6> {
     glide_step: f32,
     glide_depth: f32,
     feedback: f32,
+    feedback_target: f32,
+    decay_base_seconds: f32,
     previous_delayed: f32,
     excitation: [f32; EXCITER_QUEUE],
     excitation_index: usize,
     allpass: [Allpass; 2],
     modes: [ModalMode; MODES],
     mode_gains: [f32; MODES],
+    mode_frequencies: [f32; MODES],
     body_modes: [ModalMode; BODY_MODE_COUNT],
+    body_frequencies: [f32; BODY_MODE_COUNT],
+    last_decay: f32,
     body_amount: f32,
+    body_amount_target: f32,
+    macro_smooth: f32,
     sympathy_scale: f32,
     gate_remaining: usize,
     triggered: bool,
@@ -268,14 +281,21 @@ impl<const MODES: usize> Percussion<MODES> {
             glide_step: 0.0,
             glide_depth: 0.0,
             feedback: 0.0,
+            feedback_target: 0.0,
+            decay_base_seconds: 0.1,
             previous_delayed: 0.0,
             excitation: [0.0; EXCITER_QUEUE],
             excitation_index: 0,
             allpass: [Allpass::new(); 2],
             modes: [ModalMode::new(); MODES],
             mode_gains: [0.0; MODES],
+            mode_frequencies: [0.0; MODES],
             body_modes: [ModalMode::new(); BODY_MODE_COUNT],
+            body_frequencies: [0.0; BODY_MODE_COUNT],
+            last_decay: -1.0,
             body_amount: 0.0,
+            body_amount_target: 0.0,
+            macro_smooth: 1.0 - libm::expf(-1.0 / (0.005 * sample_rate)),
             sympathy_scale: 0.0,
             gate_remaining: 0,
             triggered: false,
@@ -438,9 +458,13 @@ impl<const MODES: usize> Percussion<MODES> {
         position_jitter: f32,
         pitch_jitter_cents: f32,
     ) {
-        let size_frequency =
-            MAX_FREQUENCY * libm::expf(libm::logf(MIN_FREQUENCY / MAX_FREQUENCY) * parameters.size);
-        let pitch_cents = pitch_jitter_cents + self.detune_sign * parameters.ombak * 2.0;
+        let size_frequency = MAX_FREQUENCY
+            * libm::expf(libm::logf(SIZE_MIN_FREQUENCY / MAX_FREQUENCY) * parameters.size);
+        // Ombak: up to +-20 cents per voice (pair difference 40 cents,
+        // about a 5 Hz beat at the kotekan pair's 232 Hz). The previous
+        // +-2 cents maxed out at a 0.5 Hz beat, below perception for
+        // this purpose; spec 6.6.2 leaves the final range to listening.
+        let pitch_cents = pitch_jitter_cents + self.detune_sign * parameters.ombak * 20.0;
         let frequency =
             size_frequency * libm::expf(pitch_cents * LN_2 / 1200.0 + tune_semitones * LN_2 / 12.0);
         self.target_frequency = frequency.clamp(MIN_FREQUENCY, self.sample_rate * 0.4);
@@ -450,8 +474,10 @@ impl<const MODES: usize> Percussion<MODES> {
         let decay_multiplier = 0.25 + parameters.decay * 1.75;
         let material_decay = 1.2 - parameters.material * 0.4;
         let decay_seconds = base_decay * decay_multiplier * material_decay;
-        self.feedback = libm::expf(-LN_1000 / (decay_seconds * self.target_frequency).max(0.001));
-        self.feedback = self.feedback.clamp(0.0, 0.999_99);
+        self.decay_base_seconds = base_decay * material_decay;
+        self.last_decay = parameters.decay;
+        self.feedback = self.feedback_for_decay(parameters.decay);
+        self.feedback_target = self.feedback;
 
         self.glide_samples = (self.sample_rate * 0.02) as usize;
         self.glide_depth = parameters.glide * 0.03;
@@ -476,6 +502,7 @@ impl<const MODES: usize> Percussion<MODES> {
         self.allpass[1].coefficient = -dispersion * 0.55;
 
         self.body_amount = parameters.body;
+        self.body_amount_target = parameters.body;
         // Sympathy injection is continuous drive into the modal bank, whose
         // steady-state gain grows with Q (~1/(1-r)). Scaling the injection
         // by (1-r) keeps the sympathy loop gain bounded and roughly
@@ -511,6 +538,9 @@ impl<const MODES: usize> Percussion<MODES> {
         } else {
             self.gain_phase = (self.gain_phase - self.gain_step).max(0.0);
         }
+
+        self.feedback += (self.feedback_target - self.feedback) * self.macro_smooth;
+        self.body_amount += (self.body_amount_target - self.body_amount) * self.macro_smooth;
 
         let excitation = self.excitation[self.excitation_index];
         self.excitation[self.excitation_index] = 0.0;
@@ -597,6 +627,59 @@ impl<const MODES: usize> Percussion<MODES> {
         }
     }
 
+    fn feedback_for_decay(&self, decay: f32) -> f32 {
+        let decay_seconds = self.decay_base_seconds * (0.25 + decay * 1.75);
+        libm::expf(-LN_1000 / (decay_seconds * self.target_frequency).max(0.001))
+            .clamp(0.0, 0.999_99)
+    }
+
+    /// Continuous Decay macro (review D-4): retargets the string feedback
+    /// (smoothed per sample in `next_sample`) and moves the modal/body
+    /// pole radii of a ringing voice. State is preserved, so the decay
+    /// rate changes without a click; feedback-only would be inaudible
+    /// because the tail is modal-dominated.
+    pub(crate) fn set_decay(&mut self, decay: f32) {
+        if !decay.is_finite() {
+            return;
+        }
+        let decay = decay.clamp(0.0, 1.0);
+        if (decay - self.last_decay).abs() < 0.001 {
+            return;
+        }
+        self.last_decay = decay;
+        self.feedback_target = self.feedback_for_decay(decay);
+        let decay_seconds = self.decay_base_seconds * (0.25 + decay * 1.75);
+        for (mode, frequency) in self.modes.iter_mut().zip(self.mode_frequencies.iter()) {
+            if *frequency > 0.0 {
+                mode.configure_impulse_normalized(
+                    *frequency,
+                    decay_seconds,
+                    self.sample_rate,
+                    MODAL_PEAK,
+                );
+            }
+        }
+        let body_decay = (0.055 + decay_seconds * 0.08).clamp(0.04, 0.16);
+        for (mode, frequency) in self.body_modes.iter_mut().zip(self.body_frequencies.iter()) {
+            if *frequency > 0.0 {
+                mode.configure_peak_normalized(
+                    *frequency,
+                    body_decay,
+                    self.sample_rate,
+                    BODY_PEAK_GAIN,
+                );
+            }
+        }
+    }
+
+    /// Continuous Body macro (review D-4): retargets the body amount of
+    /// a ringing voice, smoothed per sample in `next_sample`.
+    pub(crate) fn set_body_amount(&mut self, body: f32) {
+        if body.is_finite() {
+            self.body_amount_target = body.clamp(0.0, 1.0);
+        }
+    }
+
     fn configure_modes(
         &mut self,
         parameters: Parameters,
@@ -616,6 +699,7 @@ impl<const MODES: usize> Percussion<MODES> {
                 + mode_ratio_offset)
                 .max(0.25);
             let frequency = self.target_frequency * ratio;
+            self.mode_frequencies[index] = frequency;
             self.modes[index].configure_impulse_normalized(
                 frequency,
                 decay_seconds,
@@ -636,13 +720,14 @@ impl<const MODES: usize> Percussion<MODES> {
 
     fn configure_body_modes(&mut self, decay_seconds: f32) {
         let body_decay = (0.055 + decay_seconds * 0.08).clamp(0.04, 0.16);
-        for (mode, ratio) in self.body_modes.iter_mut().zip(BODY_MODE_RATIOS.iter()) {
-            mode.configure_peak_normalized(
-                self.target_frequency * ratio,
-                body_decay,
-                self.sample_rate,
-                BODY_PEAK_GAIN,
-            );
+        for ((mode, stored), ratio) in self
+            .body_modes
+            .iter_mut()
+            .zip(self.body_frequencies.iter_mut())
+            .zip(BODY_MODE_RATIOS.iter())
+        {
+            *stored = self.target_frequency * ratio;
+            mode.configure_peak_normalized(*stored, body_decay, self.sample_rate, BODY_PEAK_GAIN);
         }
     }
 }
@@ -824,7 +909,7 @@ mod tests {
             let output = render::<6>(parameters, 1.0, 23, 24_000);
             let steady_start = (0.04 * 48_000.0) as usize;
             let expected =
-                MAX_FREQUENCY * libm::expf(libm::logf(MIN_FREQUENCY / MAX_FREQUENCY) * size);
+                MAX_FREQUENCY * libm::expf(libm::logf(SIZE_MIN_FREQUENCY / MAX_FREQUENCY) * size);
             // Goertzel scan around the expected fundamental. The metrics
             // autocorrelation estimator used here before now locks onto a
             // multiple of the period, because the modal bank (batch 4 gain
@@ -871,7 +956,7 @@ mod tests {
         upper.trigger(parameters, 1.0, &mut upper_random).unwrap();
         lower.trigger(parameters, 1.0, &mut lower_random).unwrap();
         let cents = 1200.0 * libm::log2f(upper.target_frequency / lower.target_frequency);
-        assert!((cents - 4.0).abs() < 0.01, "pair offset={cents} cents");
+        assert!((cents - 40.0).abs() < 0.1, "pair offset={cents} cents");
     }
 
     #[test]
@@ -1056,6 +1141,7 @@ mod tests {
             }
             if zero_body {
                 voice.body_amount = 0.0;
+                voice.body_amount_target = 0.0;
             }
             let mut output = std::vec![0.0; 24_000];
             voice.process(&mut output);
@@ -1168,5 +1254,84 @@ mod tests {
                 "frequency={frequency}, resonance gain={peak}"
             );
         }
+    }
+    #[test]
+    fn decay_and_body_macros_act_on_a_ringing_voice() {
+        // Review D-4: Decay (feedback) and Body amount used to be frozen
+        // at trigger time. Changing them mid-ring must change the tail.
+        let parameters = Parameters {
+            size: 0.72,
+            material: 0.22,
+            strike: 0.45,
+            decay: 0.5,
+            body: 0.0,
+            glide: 0.0,
+            ombak: 0.0,
+        };
+        let tail_rms = |adjust: fn(&mut Percussion<6>)| {
+            let mut ringing = voice::<6>();
+            let mut random = TestRandom::new(3);
+            ringing.trigger(parameters, 2.0, &mut random).unwrap();
+            let mut sink = std::vec![0.0; 2_400];
+            ringing.process(&mut sink);
+            adjust(&mut ringing);
+            let mut tail = std::vec![0.0; 14_400];
+            ringing.process(&mut tail);
+            (tail.iter().map(|s| s * s).sum::<f32>() / tail.len() as f32).sqrt()
+        };
+        let decay_short = tail_rms(|voice| voice.set_decay(0.0));
+        let decay_long = tail_rms(|voice| voice.set_decay(1.0));
+        assert!(
+            decay_long > decay_short * 1.5,
+            "decay macro mid-ring: short={decay_short}, long={decay_long}"
+        );
+        let body_off = tail_rms(|voice| voice.set_body_amount(0.0));
+        let body_on = tail_rms(|voice| voice.set_body_amount(1.0));
+        assert!(
+            body_on > body_off * 1.1,
+            "body macro mid-ring: off={body_off}, on={body_on}"
+        );
+    }
+
+    #[test]
+    fn tune_reaches_minus_twelve_semitones_on_large_voices() {
+        // Review D-5: the colotomic voice (size 0.92, ~69 Hz) used to
+        // saturate at the 55 Hz clamp below about -4 semitones of Tune.
+        let parameters = Parameters {
+            size: 0.92,
+            ombak: 0.0,
+            glide: 0.0,
+            ..Parameters::default()
+        };
+        let mut large = voice::<6>();
+        let mut random = TestRandom::new(1);
+        large
+            .trigger_transposed(parameters, 1.0, -12.0, &mut random)
+            .unwrap();
+        let size_frequency =
+            MAX_FREQUENCY * libm::expf(libm::logf(SIZE_MIN_FREQUENCY / MAX_FREQUENCY) * 0.92);
+        let expected = size_frequency * 0.5;
+        assert!(
+            (large.target_frequency / expected - 1.0).abs() < 0.01,
+            "target={} Hz, expected={expected} Hz",
+            large.target_frequency
+        );
+        // Size mapping itself is unchanged: size 1.0 still anchors at 55 Hz.
+        let mut largest = voice::<6>();
+        let mut random = TestRandom::new(1);
+        largest
+            .trigger_transposed(
+                Parameters {
+                    size: 1.0,
+                    ombak: 0.0,
+                    glide: 0.0,
+                    ..Parameters::default()
+                },
+                1.0,
+                0.0,
+                &mut random,
+            )
+            .unwrap();
+        assert!((largest.target_frequency / 55.0 - 1.0).abs() < 0.01);
     }
 }
