@@ -105,6 +105,16 @@ mod app {
         }
 
         fn enqueue(&mut self, output: GrooveboxControlOutput) {
+            // Culture/scale selection (spec 4.4.5): idle voices adopt
+            // the new kit/tuning at once; ringing voices ring out
+            // with their struck personality inside the engine, and
+            // queued triggers re-apply their own snapshot below.
+            if self.engine.set_kit(output.kit).is_err() {
+                defmt::error!("Failed to switch groovebox kit");
+            }
+            if self.engine.set_tuning(output.tuning).is_err() {
+                defmt::error!("Failed to switch groovebox tuning");
+            }
             if self.engine.set_macros(output.macros).is_err() {
                 defmt::error!("Failed to update groovebox macros");
             }
@@ -140,6 +150,16 @@ mod app {
                         self.pending[index - 1] = self.pending[index];
                     }
                     self.pending_len -= 1;
+                    // Apply the trigger's kit/tuning snapshot at its
+                    // audible time, so a bar-head culture switch
+                    // lands exactly on the bar head even though
+                    // control emitted it a grid delay earlier.
+                    if self.engine.set_kit(trigger.kit).is_err() {
+                        defmt::error!("Failed to apply scheduled groovebox kit");
+                    }
+                    if self.engine.set_tuning(trigger.tuning).is_err() {
+                        defmt::error!("Failed to apply scheduled groovebox tuning");
+                    }
                     if self.engine.set_macros(trigger.macros).is_err() {
                         defmt::error!("Failed to apply scheduled groovebox macros");
                     }
