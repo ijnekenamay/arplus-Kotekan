@@ -66,6 +66,21 @@ or rebuild and flash in one step with `make flash-groovebox` /
 `make flash-dfu-groovebox` (the DFU target rebuilds without
 `idle-measuring`).
 
+With the Daisy Web Programmer (flash.daisy.audio), use the
+**File Upload** tab and put the Patch SM into STM32 ROM DFU mode
+(hold BOOT, press and release RESET, release BOOT), then select
+**DFU in FS Mode** in the device picker. The programmer shows
+"This file appears to be an invalid Daisy binary." for this image —
+the same warning the upstream arplus release binary triggers. It is
+a validation heuristic that does not expect this Rust/flip-link
+image's vector table (initial SP `0x2000bad0` in DTCM rather than
+the top of DTCM, reset `0x08000299`); the image itself is a valid
+internal-flash image, so proceed past the warning and flash it.
+Do **not** flash it via the Daisy Bootloader device or the
+Bootloader tab: this image is linked for internal flash
+(`0x08000000`), not for QSPI/SRAM bootloader execution, and the
+firmware uses the QSPI flash for settings/saves.
+
 Documentation: [specification](docs/groovebox-spec.md) (Japanese),
 [quick manual](docs/quick-manual.md) (Japanese, draft),
 [agent notes](docs/AGENT_NOTES.md),

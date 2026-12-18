@@ -430,3 +430,22 @@ three recommended parameters as a separate batch.
   71325d03365b560e1cf6a24bc1fd1994303c5d438447c85cdefcb1f090a365cd.
   Flash to 0x08000000 (DFU command in README). Plain `make flash`
   remains legacy firmware.
+- [fact] Owner tried the bin in the Daisy Web Programmer
+  (flash.daisy.audio) 2026-12-18 and got "This file appears to be
+  an invalid Daisy binary." Diagnosis: the image is a valid
+  internal-flash image (FLASH origin 0x08000000 in
+  firmware/memory.x, reset vector 0x08000299, size within 128 KiB);
+  the warning is the programmer's validation heuristic not matching
+  this Rust/flip-link vector table (initial SP 0x2000bad0 in DTCM,
+  below .bss by flip-link design, not top-of-DTCM 0x20020000 as in
+  libDaisy images). The upstream arplus release binary triggers the
+  same warning and its install notes say to ignore it and upload via
+  File Upload. Correct path: ROM DFU mode (hold BOOT, tap RESET),
+  File Upload tab, select "DFU in FS Mode", proceed past the
+  warning. Not the Daisy Bootloader device/Bootloader tab: a
+  QSPI/SRAM bootloader build would need the SRAM-aliased memory.x +
+  set-vtor (see daisy examples/bootloader) AND a Save partition
+  change, because Save rotation writes even sectors across the full
+  8 MiB QSPI including the bootloader's reserved first 184 sectors
+  (see the QSPI todo above). README flashing section updated.
+  Hardware flash still unconfirmed at time of writing.
