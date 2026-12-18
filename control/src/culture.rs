@@ -3,16 +3,17 @@
 //! which links a kit and a scale group. SCALE then cycles every
 //! scale across all groups without changing the kit.
 //!
-//! Only the Metal kit exists so far; the other cultures map to the
-//! Metal kit definition until their slices land (Phases 9-12), but
-//! their scale group applies immediately, so GROUP is audibly
-//! meaningful today. Adding a kit later is a table change here
-//! (one `kit` field), not a code change.
+//! Metal (microtonal) and Wood & Blip (Western, Phase 9) kits
+//! exist; the remaining cultures map to the Metal kit definition
+//! until their slices land (Phases 10-12), but their scale group
+//! applies immediately, so GROUP is audibly meaningful today.
+//! Adding a kit later is a table change here (one `kit` field),
+//! not a code change.
 
 use arplus_dsp::kit::Tuning;
 
 use crate::scales::{GroupId, Scales};
-use crate::sequencer::{SequencerKit, METAL_SEQUENCER_KIT};
+use crate::sequencer::{SequencerKit, METAL_SEQUENCER_KIT, WOOD_BLIP_SEQUENCER_KIT};
 
 /// Kit tonic reference. Voice 0 of the Metal kit sits on the tonic
 /// (degree 0, octave 0); the sympathy bus modes are 2x/4x/6x this.
@@ -22,7 +23,8 @@ pub const TONIC_HZ: f32 = 55.0;
 pub enum GestureKind {
     /// Irama cycle (spec 6.6.2), the microtonal/Metal gesture.
     Irama,
-    /// No gesture yet for this culture (Phases 9-12).
+    /// No gesture yet for this culture (Western's Pocket/Drift
+    /// Memory is a backlog idea, spec 6.6.3/11; Phases 10-12 TBD).
     Stub,
 }
 
@@ -58,7 +60,7 @@ pub const CULTURES: [CultureSphere; 5] = [
     CultureSphere {
         name: "Western",
         kit_name: "Wood & Blip",
-        kit: METAL_SEQUENCER_KIT, // Phase 9
+        kit: WOOD_BLIP_SEQUENCER_KIT,
         scale_group: GroupId::Diatonic,
         default_scale: 0, // Ionian
         silhouette: silhouette(0b1000_1000),
@@ -193,6 +195,30 @@ mod tests {
                 assert_ne!(culture.silhouette, other.silhouette);
             }
         }
+    }
+
+    #[test]
+    fn western_culture_plays_wood_blip_kit() {
+        // Phase 9: the Western slice drops its own kit into the
+        // table; the remaining cultures still fall back to Metal
+        // until Phases 10-12.
+        let western = &CULTURES[0];
+        assert_eq!(western.name, "Western");
+        assert_eq!(western.kit_name, "Wood & Blip");
+        assert_eq!(western.kit.definition.name, "Wood & Blip");
+        // Every scene keeps the colotomic low (voice 0), spec 6.5.
+        for mask in western
+            .kit
+            .scene_masks
+            .iter()
+            .take(western.kit.scene_count as usize)
+        {
+            assert_ne!(mask & 0b00_0001, 0, "scene {mask:06b} drops voice 0");
+        }
+        for culture in &CULTURES[1..4] {
+            assert_eq!(culture.kit.definition.name, "Metal", "{}", culture.name);
+        }
+        assert_eq!(CULTURES[STARTUP_CULTURE].kit.definition.name, "Metal");
     }
 
     #[test]

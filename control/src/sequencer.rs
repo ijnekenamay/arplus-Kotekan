@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Fixed-capacity, host-testable sequencing transforms for the groovebox.
 
-use arplus_dsp::kit::{KitDefinition, Role, METAL_KIT, VOICE_COUNT};
+use arplus_dsp::kit::{KitDefinition, Role, METAL_KIT, VOICE_COUNT, WOOD_BLIP_KIT};
 
 pub const STEPS_PER_BAR: u8 = 16;
 pub const MAX_SCENES: usize = 8;
@@ -203,6 +203,20 @@ impl SequencerKit {
 pub const METAL_SEQUENCER_KIT: SequencerKit = SequencerKit {
     definition: METAL_KIT,
     scene_masks: [0b11_1111, 0b00_1111, 0b11_0011, 0b10_1101, 0, 0, 0, 0],
+    scene_count: 4,
+    colotomic_voices: [Some(5), Some(1), Some(0)],
+};
+
+/// Western slice (Phase 9): Wood & Blip. Scenes are sparser than
+/// Metal's (spec 4.4.4: sparse and minimal): full kit, low/wood/
+/// click groove without blips, blips over the low, and a minimal
+/// low + wood + high-blip triangle. Every scene keeps the
+/// colotomic low (voice 0), per the scene principle of spec 6.5.
+/// Colotomic hierarchy mirrors Metal's (shimmer short, foundation
+/// mid, low long) so the Colotomic template lands the same way.
+pub const WOOD_BLIP_SEQUENCER_KIT: SequencerKit = SequencerKit {
+    definition: WOOD_BLIP_KIT,
+    scene_masks: [0b11_1111, 0b00_1111, 0b11_0101, 0b10_0101, 0, 0, 0, 0],
     scene_count: 4,
     colotomic_voices: [Some(5), Some(1), Some(0)],
 };
