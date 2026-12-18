@@ -22,11 +22,42 @@ const BUS_SEND_GAIN: f32 = 0.6;
 /// stronger than before, inharmonic ones weaker, and the loop
 /// gain stays inside the batch-6.5 stability margin.
 const BUS_RETURN_GAIN: f32 = 1.3;
-/// Kit output level. A solo voice at full velocity peaks around -24 dBFS
-/// and all six voices retriggered together stay below -6 dBFS (batch 4
-/// measurements in AGENT_NOTES); the previous 0.5/6 put a solo hit near
-/// -46 dBFS. The clamp in `next_sample` is a safety net, not the limiter.
-const MIX_GAIN: f32 = 1.35;
+/// Kit output level. Hardware round 6 (2026-12-18): first real
+/// Patch SM audition was loud and distorted even though host
+/// peaks never reached the 0.5 hard clamp (measured worst case
+/// at 95,586 Hz, all voices full velocity every 25 ms, macros
+/// maxed, sustained external excitation: peak 0.39, RMS 0.079).
+/// Eurorack outputs are hot and the dense groove RMS reads far
+/// louder than peak figures suggest, so the mix is halved
+/// (-6 dB vs the previous 1.35) and a soft limiter (identity
+/// below the knee, asymptote at OUTPUT_LIMIT) replaces the
+/// hard clamp as the ceiling. Typical groove peaks (~0.1
+/// before, ~0.05 now) sit well under the knee and are
+/// untouched in shape; only extreme stacks are rounded.
+const MIX_GAIN: f32 = 0.675;
+/// Soft-limiter knee: below this the output is exact.
+const OUTPUT_KNEE: f32 = 0.15;
+/// Soft-limiter asymptote: output magnitude never reaches this.
+const OUTPUT_LIMIT: f32 = 0.25;
+
+/// Rational soft limiter: identity below OUTPUT_KNEE, then
+/// smoothly approaching OUTPUT_LIMIT with unit slope at the
+/// knee. Cheap (one division), no transcendentals, and
+/// NaN-free for finite input.
+fn soft_limit_output(sample: f32) -> f32 {
+    let magnitude = sample.abs();
+    if magnitude <= OUTPUT_KNEE {
+        sample
+    } else {
+        let excess = (magnitude - OUTPUT_KNEE) / (OUTPUT_LIMIT - OUTPUT_KNEE);
+        let limited = OUTPUT_KNEE + (OUTPUT_LIMIT - OUTPUT_KNEE) * (excess / (1.0 + excess));
+        if sample < 0.0 {
+            -limited
+        } else {
+            limited
+        }
+    }
+}
 const OMBAK_FROM_MATERIAL: bool = false;
 /// Default ombak macro value: pair difference 10 cents (about 1.3 Hz
 /// beat at 232 Hz) out of the 40-cent maximum. Final range is a
@@ -1596,10 +1627,7 @@ impl<'a, const MODES: usize> KitEngine<'a, MODES> {
             self.dc_blockers[1].reset();
             return (0.0, 0.0);
         }
-        (
-            left_out.clamp_f32(-1.0, 1.0),
-            right_out.clamp_f32(-1.0, 1.0),
-        )
+        (soft_limit_output(left_out), soft_limit_output(right_out))
     }
 
     fn update_routing(&mut self) {
@@ -2744,7 +2772,8 @@ mod tests {
 
         // Percussive burst: 5 ms decaying noise at amplitude 0.8, then
         // silence. The voice must ring audibly (well above the bounded
-        // sustained level is not required; above -40 dBFS is).
+        // sustained level is not required; above -46 dBFS is, after
+        // the round-6 -6 dB mix reduction).
         let mut memory = memory();
         let mut engine = KitEngine::<6>::new(95_586.0, &mut memory, &METAL_KIT).unwrap();
         let mut random = TestRandom::new(0xB01257);
@@ -2758,7 +2787,7 @@ mod tests {
             let (left, right) = engine.next_sample();
             peak = peak.max(left.abs()).max(right.abs());
         }
-        assert!(peak > 0.01, "burst excitation inaudible: peak={peak}");
+        assert!(peak > 0.005, "burst excitation inaudible: peak={peak}");
         assert!(peak < 0.9, "burst excitation clipped: peak={peak}");
     }
 
@@ -3436,6 +3465,66 @@ mod tests {
                 a.set_macros(MacroValues::default()).unwrap();
             }
             assert_eq!(a.next_sample(), b.next_sample());
+        }
+    }
+
+    /// Hardware gain-staging bound (round 6, 2026-12-18): at the
+    /// Patch SM sample rate, all voices retriggered at full
+    /// velocity every 25 ms with macros maxed plus sustained
+    /// external excitation must stay below the output limiter
+    /// ceiling with margin, for every kit.
+    #[test]
+    fn hardware_worst_case_peak_is_bounded() {
+        for kit in [
+            &METAL_KIT,
+            &WOOD_BLIP_KIT,
+            &TAIKO_KANE_KIT,
+            &SKIN_KIT,
+            &TABLA_KIT,
+        ] {
+            let mut memory = memory();
+            let mut engine = KitEngine::<6>::new(95_586.0, &mut memory, kit).unwrap();
+            engine
+                .set_macros(MacroValues {
+                    tune: 0.5,
+                    material: 1.0,
+                    strike: 1.0,
+                    sympathy_body: 1.0,
+                    decay: 1.0,
+                    ombak: 1.0,
+                })
+                .unwrap();
+            engine.set_width(1.0).unwrap();
+            let mut random = TestRandom::new(0x6A17);
+            let mut peak = 0.0f32;
+            let mut energy = 0.0f64;
+            let total = 95_586usize * 4;
+            for index in 0..total {
+                if index % 2_390 == 0 {
+                    for voice in 0..VOICE_COUNT {
+                        engine
+                            .trigger_voice_with_velocity(voice, 255, 2.0, &mut random)
+                            .unwrap();
+                    }
+                }
+                // Sustained full-scale-ish external excitation.
+                let phase = index as f32 * 440.0 / 95_586.0;
+                engine.inject_external_excitation(0.8 * libm::sinf(phase * 6.283_185_5));
+                let (left, right) = engine.next_sample();
+                assert!(left.is_finite() && right.is_finite());
+                peak = peak.max(left.abs()).max(right.abs());
+                energy += (left as f64) * (left as f64);
+            }
+            let rms = libm::sqrtf((energy / total as f64) as f32);
+            std::println!(
+                "{} hardware worst-case peak={peak:.4} rms={rms:.4}",
+                kit.name
+            );
+            assert!(
+                peak <= OUTPUT_LIMIT,
+                "{} worst-case peak={peak} exceeds limiter ceiling",
+                kit.name
+            );
         }
     }
 

@@ -656,3 +656,26 @@ three recommended parameters as a separate batch.
   legacy 223), max 8 trigger applications/block, clamp 0.5.
   New bin 109,688 B SHA-256 98aee7ae28e8d48663643b6604e92580dde582e38449a18c57f291f32c4d2c62. Load 109,684/122,880,
   stack gate OK. Hardware retest pending; turn volume down.
+
+- [fact] Hardware round 6 (2026-12-18): IT SOUNDS on real
+  hardware (trigger reacts, groove plays) but loud/distorted.
+  Level audit: legacy reference is sigmoid overdrive at gain
+  1/4 (strings sum near full scale, soft saturation); groovebox
+  host peaks never reached the 0.5 hard clamp (worst case at
+  95,586 Hz, all voices vel 255 every 25 ms, macros maxed,
+  sustained external excitation: Metal peak 0.3921 RMS 0.0789,
+  others 0.26-0.34), so distortion was dense-groove RMS into
+  hot Eurorack outputs, not clamp engagement. Fix: MIX_GAIN
+  1.35 -> 0.675 (-6 dB), kit-output rational soft limiter
+  (knee 0.15, asymptote 0.25), firmware safety clamp softened
+  (knee 0.35, asymptote 0.5, NaN silence/startup mute/panic
+  DMA stop kept). After: worst peaks Metal 0.1815/RMS 0.0394,
+  Wood 0.1276/0.0238, Taiko 0.1674/0.0388, Skin 0.1673/0.0349,
+  Tabla 0.1657/0.0376; typical groove peak ~0.1 -> ~0.05.
+  New test hardware_worst_case_peak_is_bounded asserts peak
+  <= 0.25 for all kits. Burst-audibility threshold halved
+  with the mix. Tests dsp 112, control 117, groovebox 161,
+  clippy/fmt clean, load 109,716/122,880, stack gate OK.
+  New bin 109,720 B SHA-256
+  623074bd7f4f1873ed69284051f95b96c5bb303af8049a1e97ca21be9e94e2d4.
+  Hardware retest pending; start with volume down, raise slowly.

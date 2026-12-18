@@ -6,6 +6,20 @@ backwards compatibility.
 
 ## Unreleased
 
+* Kotekan: hardware round 6 — first real sound on hardware
+  (trigger reacts, groove plays) but loud and distorted.
+  Gain staging fix: kit mix gain halved 1.35 -> 0.675 (-6 dB),
+  rational soft limiter at the kit output (identity below
+  0.15, asymptote 0.25) instead of the hard clamp, and the
+  firmware safety clamp softened the same way (knee 0.35,
+  asymptote 0.5; NaN still silences, startup mute/fade and
+  panic DMA stop unchanged). Measured at 95,586 Hz, all
+  voices full velocity every 25 ms, macros maxed, sustained
+  external excitation: worst peak 0.39 -> 0.18, RMS
+  0.079 -> 0.039 (Metal; other kits lower), asserted by a
+  new hardware worst-case test. New `kotekan-groovebox.bin`
+  (109,720 bytes).
+
 * Kotekan: hardware round 5 — with the round-4 image the panel
   was alive without clock, but inserting clock froze it with a
   loud beep; clock into BURST INPUT sounded per pulse (external

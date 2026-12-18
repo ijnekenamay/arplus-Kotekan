@@ -332,11 +332,14 @@ mod app {
         }
     }
 
-    /// Hard output safety clamp applied to every rendered block,
+    /// Output safety limiter applied to every rendered block,
     /// both firmware variants: non-finite samples become silence
-    /// and magnitude is capped well below full scale (musical
-    /// worst-case peaks measure around -8 dBFS), so no engine
-    /// state can put full-scale garbage on the outputs.
+    /// and magnitude soft-limits toward 0.5 (identity below the
+    /// 0.35 knee), so no engine state can put full-scale
+    /// garbage on the outputs and peaks round off instead of
+    /// hard-clipping (hardware round 6, 2026-12-18). The
+    /// groovebox engine soft-limits at 0.25 upstream and never
+    /// reaches this knee; legacy peaks soften rather than clip.
     fn clamp_output(buffer: &mut [(f32, f32); arplus_firmware::audio::BLOCK_LENGTH]) {
         #[cfg(feature = "diag-muted")]
         {
@@ -347,18 +350,28 @@ mod app {
         }
         #[cfg(not(feature = "diag-muted"))]
         {
-            const LIMIT: f32 = 0.5;
+            fn soft_limit(sample: f32) -> f32 {
+                const KNEE: f32 = 0.35;
+                const LIMIT: f32 = 0.5;
+                if !sample.is_finite() {
+                    return 0.0;
+                }
+                let magnitude = sample.abs();
+                if magnitude <= KNEE {
+                    sample
+                } else {
+                    let excess = (magnitude - KNEE) / (LIMIT - KNEE);
+                    let limited = KNEE + (LIMIT - KNEE) * (excess / (1.0 + excess));
+                    if sample < 0.0 {
+                        -limited
+                    } else {
+                        limited
+                    }
+                }
+            }
             for sample in buffer.iter_mut() {
-                sample.0 = if sample.0.is_finite() {
-                    sample.0.clamp(-LIMIT, LIMIT)
-                } else {
-                    0.0
-                };
-                sample.1 = if sample.1.is_finite() {
-                    sample.1.clamp(-LIMIT, LIMIT)
-                } else {
-                    0.0
-                };
+                sample.0 = soft_limit(sample.0);
+                sample.1 = soft_limit(sample.1);
             }
         }
     }
