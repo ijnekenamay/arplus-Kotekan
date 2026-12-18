@@ -316,6 +316,15 @@ impl Sequencer {
         &self.pattern
     }
 
+    /// Kit role of a voice, for gate-length policy in the controller.
+    pub fn voice_role(&self, voice: u8) -> Option<Role> {
+        self.kit
+            .definition
+            .voices
+            .get(voice as usize)
+            .map(|personality| personality.role)
+    }
+
     pub fn process(
         &self,
         clock_event: crate::clock::ClockEvent,

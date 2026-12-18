@@ -148,7 +148,7 @@ mod app {
                         .trigger_voice_with_velocity(
                             trigger.voice as usize,
                             trigger.velocity,
-                            0.1,
+                            trigger.gate_seconds,
                             random,
                         )
                         .is_err()

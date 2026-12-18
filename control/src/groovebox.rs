@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-use arplus_dsp::kit::MacroValues;
+use arplus_dsp::kit::{MacroValues, Role};
 
 use crate::clock::{ClockEngine, ClockEvent, PPQN_OPTIONS};
 use crate::groovebox_settings::{GrooveboxSettings, RsnxJackMode};
@@ -71,13 +71,56 @@ impl Gesture for StubGesture {
     fn on_bar_head(&mut self, _irama: &mut u8) {}
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub struct ScheduledTrigger {
     pub sample: u64,
     pub voice: u8,
     pub velocity: u8,
+    /// Hand-mute gate length in seconds, fixed at emission time from the
+    /// step length and voice role (see `gate_seconds`). A tempo change
+    /// after emission does not retime an already-ringing voice.
+    pub gate_seconds: f32,
     pub macros: MacroValues,
     pub width: f32,
+}
+
+impl Default for ScheduledTrigger {
+    fn default() -> Self {
+        Self {
+            sample: 0,
+            voice: 0,
+            velocity: 0,
+            gate_seconds: 0.1,
+            macros: MacroValues::default(),
+            width: 0.0,
+        }
+    }
+}
+
+/// Gate length (spec 4.3.3: gate = hand mute) as a count of 16th-note
+/// steps, by voice role. The spec defines no per-role lengths, so these
+/// are conventional musical defaults: structural colotomic voices ring
+/// half a bar, foundation/key a beat, the interlocking kotekan pair two
+/// steps (each voice's own interlock period, so the hand lands only
+/// after the phrase ends), shimmer one step. Re-triggers add energy
+/// without resetting resonance (spec 4.3.1) and extend the gate, so the
+/// gate mainly shapes phrase endings and sparse voices.
+fn gate_steps(role: Role) -> f32 {
+    match role {
+        Role::Colotomic => 8.0,
+        Role::Foundation | Role::Key => 4.0,
+        Role::KotekanUpper | Role::KotekanLower => 2.0,
+        Role::Shimmer => 1.0,
+    }
+}
+
+/// Gate length in seconds for a hit emitted at the current step length.
+/// Clamped so extreme tempos neither choke the attack (30 ms floor) nor
+/// leave a voice ringing for many seconds after a phrase (4 s ceiling,
+/// reached by the colotomic voice at 30 BPM).
+fn gate_seconds(role: Role, step_length_samples: u32) -> f32 {
+    let step_seconds = step_length_samples as f32 / SAMPLE_RATE as f32;
+    (gate_steps(role) * step_seconds).clamp(0.03, 4.0)
 }
 
 #[derive(Clone, Copy)]
@@ -537,6 +580,7 @@ impl GrooveboxController {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn push_trigger(
     output: &mut GrooveboxOutput,
     event_sample: u64,
@@ -544,6 +588,7 @@ fn push_trigger(
     macros: MacroValues,
     width: f32,
     grid_delay: u64,
+    gate_seconds: f32,
     quant_due_sample: &mut Option<u64>,
 ) -> bool {
     let index = output.trigger_count as usize;
@@ -560,6 +605,7 @@ fn push_trigger(
         sample: audible_sample,
         voice: event.voice,
         velocity: event.velocity,
+        gate_seconds,
         macros,
         width,
     };
@@ -622,6 +668,13 @@ fn append_sequence_events(
         return false;
     };
     for sequence_event in events.as_slice() {
+        // Gate policy lives here, where step length and role are known;
+        // the firmware only forwards the resulting length. Unknown voices
+        // (cannot happen with a validated kit) get the key default.
+        let role = sequencer
+            .voice_role(sequence_event.voice)
+            .unwrap_or(Role::Key);
+        let gate = gate_seconds(role, parameters.step_length_samples);
         if !push_trigger(
             output,
             event.sample,
@@ -629,6 +682,7 @@ fn append_sequence_events(
             macros,
             width,
             grid_delay,
+            gate,
             quant_due_sample,
         ) {
             return false;
@@ -909,11 +963,146 @@ mod tests {
                 MacroValues::default(),
                 0.5,
                 TEST_GRID_DELAY,
+                0.25,
                 &mut quant_due,
             ));
             assert_eq!(output.triggers[0].sample, expected);
+            assert_eq!(output.triggers[0].gate_seconds, 0.25);
             assert_eq!(quant_due, None);
         }
+    }
+
+    // Step lengths in samples at SAMPLE_RATE: 30/60/120/240/300 BPM.
+    const STEP_30_BPM: u32 = 47_793;
+    const STEP_60_BPM: u32 = 23_896;
+    const STEP_120_BPM: u32 = 11_948;
+    const STEP_240_BPM: u32 = 5_974;
+    const STEP_300_BPM: u32 = 4_779;
+
+    #[test]
+    fn gate_length_scales_with_step_duration() {
+        // Halving the tempo doubles the gate, for every role.
+        for role in [
+            Role::Colotomic,
+            Role::Foundation,
+            Role::KotekanUpper,
+            Role::KotekanLower,
+            Role::Key,
+            Role::Shimmer,
+        ] {
+            let slow = gate_seconds(role, STEP_60_BPM);
+            let fast = gate_seconds(role, STEP_120_BPM);
+            assert!(
+                (slow - 2.0 * fast).abs() < 0.001,
+                "{role:?}: 60 BPM gate {slow} != 2x 120 BPM gate {fast}"
+            );
+        }
+        // Concrete values at 120 BPM (125 ms step).
+        assert!((gate_seconds(Role::Colotomic, STEP_120_BPM) - 1.0).abs() < 0.01);
+        assert!((gate_seconds(Role::KotekanUpper, STEP_120_BPM) - 0.25).abs() < 0.01);
+        assert!((gate_seconds(Role::Shimmer, STEP_120_BPM) - 0.125).abs() < 0.01);
+    }
+
+    #[test]
+    fn gate_length_orders_by_role() {
+        for step in [STEP_60_BPM, STEP_120_BPM, STEP_240_BPM] {
+            let colotomic = gate_seconds(Role::Colotomic, step);
+            let foundation = gate_seconds(Role::Foundation, step);
+            let kotekan = gate_seconds(Role::KotekanUpper, step);
+            let shimmer = gate_seconds(Role::Shimmer, step);
+            assert!(colotomic > foundation, "step {step}");
+            assert!(foundation > kotekan, "step {step}");
+            assert_eq!(kotekan, gate_seconds(Role::KotekanLower, step));
+            assert!(kotekan > shimmer, "step {step}");
+        }
+    }
+
+    #[test]
+    fn gate_length_respects_bounds_at_extreme_tempos() {
+        // 30 BPM: colotomic reaches the 4 s ceiling, shimmer rings 0.5 s —
+        // far beyond the old fixed 0.1 s hand mute.
+        assert!((gate_seconds(Role::Colotomic, STEP_30_BPM) - 4.0).abs() < 0.01);
+        assert!((gate_seconds(Role::Shimmer, STEP_30_BPM) - 0.5).abs() < 0.01);
+        // 300 BPM: even the shortest gate stays above the 30 ms floor, and
+        // no role overruns by more than its step count.
+        assert!((gate_seconds(Role::Shimmer, STEP_300_BPM) - 0.05).abs() < 0.01);
+        assert!((gate_seconds(Role::Colotomic, STEP_300_BPM) - 0.4).abs() < 0.01);
+        for step in [1, STEP_300_BPM, STEP_30_BPM, u32::MAX / 2] {
+            for role in [Role::Colotomic, Role::Shimmer] {
+                let gate = gate_seconds(role, step);
+                assert!((0.03..=4.0).contains(&gate), "{role:?} step {step}: {gate}");
+            }
+        }
+    }
+
+    #[test]
+    fn tempo_change_affects_new_triggers_only() {
+        // The gate is captured into the trigger at emission; a later push
+        // at a different tempo must not retime the earlier trigger.
+        let mut output = GrooveboxOutput::default();
+        let mut quant_due = None;
+        let event = SequenceEvent {
+            voice: 2,
+            velocity: 100,
+            time_offset_samples: 0,
+        };
+        let slow_gate = gate_seconds(Role::KotekanUpper, STEP_60_BPM);
+        let fast_gate = gate_seconds(Role::KotekanUpper, STEP_240_BPM);
+        assert!(push_trigger(
+            &mut output,
+            0,
+            event,
+            MacroValues::default(),
+            0.5,
+            0,
+            slow_gate,
+            &mut quant_due,
+        ));
+        assert!(push_trigger(
+            &mut output,
+            100_000,
+            event,
+            MacroValues::default(),
+            0.5,
+            0,
+            fast_gate,
+            &mut quant_due,
+        ));
+        assert_eq!(output.triggers[0].gate_seconds, slow_gate);
+        assert_eq!(output.triggers[1].gate_seconds, fast_gate);
+    }
+
+    #[test]
+    fn controller_emits_role_gates_at_current_tempo() {
+        // started_controller taps 120 BPM; every emitted trigger must carry
+        // the gate for its voice's role at that step length.
+        let (mut controller, inputs) = started_controller(Template::Straight);
+        let mut seen = [false; 6];
+        let mut sample = TEST_QUARTER;
+        for _ in 0..4_000 {
+            let output = controller.update(&inputs, CvAssignment::Tonic, sample);
+            for trigger in output.triggers.iter().take(output.trigger_count as usize) {
+                let role = controller
+                    .sequencer
+                    .as_ref()
+                    .unwrap()
+                    .voice_role(trigger.voice)
+                    .unwrap();
+                let expected = gate_seconds(role, STEP_120_BPM);
+                assert!(
+                    (trigger.gate_seconds - expected).abs() < 0.01,
+                    "voice {} gate {} != {expected}",
+                    trigger.voice,
+                    trigger.gate_seconds
+                );
+                seen[trigger.voice as usize] = true;
+            }
+            sample += 96;
+        }
+        assert!(
+            seen.iter().filter(|hit| **hit).count() >= 3,
+            "seen {seen:?}"
+        );
     }
 
     #[test]
