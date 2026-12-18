@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Groovebox settings record stored in QSPI flash.
 //!
-//! Format v3 (current), 64 bytes, little-endian:
+//! Format v4 (current), 64 bytes, little-endian:
 //!
 //! ```text
 //! offset  size  field
 //! 0       4     magic "GBST"
-//! 4       1     format version (3)
+//! 4       1     format version (4)
 //! 5       1     RS/NX jack mode (0 = Reset, 1 = Gesture)
 //! 6       1     external clock PPQN (1, 2, 4, 8, or 24)
 //! 7       1     culture sphere + 1 (batch 9; 0 = unset, startup
@@ -26,9 +26,16 @@
 //! 20      8     lock Euclidean spec: (k_max, rotation) x
 //!               foundation / pair / key / shimmer
 //! 28      6     lock voice velocities
-//! 34      28    reserved (0)
+//! 34      1     Ombak base value (params batch; 0..=255,
+//!               default 64 = the previous fixed 0.25)
+//! 35      1     Rotation base value (steps, 0..=15)
+//! 36      1     Probability base value (0..=255, default 255)
+//! 37      25    reserved (0)
 //! 62      2     CRC-16/USB over bytes [0..62)
 //! ```
+//!
+//! Format v3 was identical except bytes 34..37 were reserved
+//! zero; it decodes with the parameter defaults above.
 //!
 //! Packed window: bits 0..3 index `WINDOW_STEP_WIDTHS`
 //! (16/12/8/6/4), bits 3..5 index `WINDOW_BAR_COUNTS` (4/2/1).
@@ -56,7 +63,8 @@ use crate::sequencer::{
 };
 
 const MAGIC: [u8; 4] = *b"GBST";
-const VERSION: u8 = 3;
+const VERSION: u8 = 4;
+const V3_VERSION: u8 = 3;
 const V2_VERSION: u8 = 2;
 const LEGACY_VERSION: u8 = 1;
 const LEGACY_SIZE: usize = 8;
@@ -88,6 +96,16 @@ pub struct GrooveboxSettings {
     /// Frozen phrase, persisted so a locked phrase survives a
     /// power cycle. `None` when unlocked.
     pub lock: Option<PhraseLock>,
+    /// Ombak base value 0..=255 (params batch, resolving spec
+    /// undecided item 14): pair detune amount, default 64
+    /// (0.25, the previous fixed value). Assignable CV adds on
+    /// top live; the base is edited in settings mode.
+    pub ombak: u8,
+    /// Rotation base value in steps 0..=15: Euclidean placement
+    /// rotation (colotomic anchor excluded).
+    pub rotation: u8,
+    /// Probability base value 0..=255 (255 = every hit speaks).
+    pub probability: u8,
 }
 
 impl Default for GrooveboxSettings {
@@ -99,6 +117,9 @@ impl Default for GrooveboxSettings {
             scale: None,
             window: LoopWindow::default(),
             lock: None,
+            ombak: 64,
+            rotation: 0,
+            probability: u8::MAX,
         }
     }
 }
@@ -124,6 +145,9 @@ impl GrooveboxSettings {
         bytes[7] = self.culture.map(|culture| culture + 1).unwrap_or(0);
         bytes[12] = self.scale.map(|scale| scale + 1).unwrap_or(0);
         bytes[13] = pack_window(self.window);
+        bytes[34] = self.ombak;
+        bytes[35] = self.rotation.min(15);
+        bytes[36] = self.probability;
         bytes[8..12].copy_from_slice(&sequence.to_le_bytes());
         if let Some(lock) = self.lock {
             bytes[14] = 1;
@@ -160,7 +184,8 @@ impl GrooveboxSettings {
         match bytes[4] {
             LEGACY_VERSION => Self::from_bytes_v1(bytes),
             V2_VERSION => Self::from_bytes_v2(bytes),
-            VERSION => Self::from_bytes_v3(bytes),
+            V3_VERSION => Self::from_bytes_v3(bytes, false),
+            VERSION => Self::from_bytes_v3(bytes, true),
             _ => Err(InvalidGrooveboxSettings::Version),
         }
     }
@@ -179,6 +204,7 @@ impl GrooveboxSettings {
                 scale: None,
                 window: LoopWindow::default(),
                 lock: None,
+                ..Self::default()
             },
             0,
         ))
@@ -216,12 +242,16 @@ impl GrooveboxSettings {
                 scale,
                 window: LoopWindow::default(),
                 lock: None,
+                ..Self::default()
             },
             sequence,
         ))
     }
 
-    fn from_bytes_v3(bytes: [u8; Self::SIZE]) -> Result<(Self, u32), InvalidGrooveboxSettings> {
+    fn from_bytes_v3(
+        bytes: [u8; Self::SIZE],
+        has_params: bool,
+    ) -> Result<(Self, u32), InvalidGrooveboxSettings> {
         let stored_crc = u16::from_le_bytes([bytes[62], bytes[63]]);
         if CRC.checksum(&bytes[..62]) != stored_crc {
             return Err(InvalidGrooveboxSettings::Crc);
@@ -250,6 +280,11 @@ impl GrooveboxSettings {
                 scale,
                 window: unpack_window(bytes[13]),
                 lock: decode_lock(&bytes),
+                // v3 records have reserved zeros here; parameter
+                // defaults apply instead of ombak 0 / probability 0.
+                ombak: if has_params { bytes[34] } else { 64 },
+                rotation: if has_params { bytes[35].min(15) } else { 0 },
+                probability: if has_params { bytes[36] } else { u8::MAX },
             },
             sequence,
         ))
@@ -361,6 +396,9 @@ mod tests {
             scale: None,
             window: LoopWindow::default(),
             lock: None,
+            ombak: 64,
+            rotation: 0,
+            probability: u8::MAX,
         }
     }
 
@@ -605,5 +643,43 @@ mod tests {
         assert_eq!(decoded.scale, Some(32));
         assert_eq!(decoded.window, LoopWindow::default());
         assert_eq!(decoded.lock, None);
+    }
+
+    #[test]
+    fn params_round_trip_and_v3_migrates_with_defaults() {
+        // Params batch (GBST v4): Ombak/Rotation/Probability
+        // base values persist in reserved bytes 34..37.
+        let original = GrooveboxSettings {
+            ombak: 192,
+            rotation: 11,
+            probability: 166,
+            ..settings(RsnxJackMode::Reset, 4)
+        };
+        assert_eq!(
+            GrooveboxSettings::from_bytes(original.to_bytes(13)),
+            Ok((original, 13))
+        );
+        // Out-of-range rotation byte clamps, record stays usable.
+        let mut bytes = original.to_bytes(13);
+        bytes[35] = 200;
+        let crc = CRC.checksum(&bytes[..62]);
+        bytes[62..].copy_from_slice(&crc.to_le_bytes());
+        let (decoded, _) = GrooveboxSettings::from_bytes(bytes).unwrap();
+        assert_eq!(decoded.rotation, 15);
+        // v3 record (bytes 34..37 reserved zero): parameter
+        // defaults apply — ombak 64 (previous fixed 0.25),
+        // rotation 0, probability 255 — not zeros.
+        let mut v3 = settings(RsnxJackMode::Gesture, 4).to_bytes(9);
+        v3[4] = V3_VERSION;
+        v3[34] = 0;
+        v3[35] = 0;
+        v3[36] = 0;
+        let crc = CRC.checksum(&v3[..62]);
+        v3[62..].copy_from_slice(&crc.to_le_bytes());
+        let (decoded, sequence) = GrooveboxSettings::from_bytes(v3).unwrap();
+        assert_eq!(sequence, 9);
+        assert_eq!(decoded.ombak, 64);
+        assert_eq!(decoded.rotation, 0);
+        assert_eq!(decoded.probability, u8::MAX);
     }
 }

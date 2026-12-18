@@ -486,6 +486,23 @@ pub struct SequenceParameters {
     pub pocket: u8,
     pub irama: u8,
     pub step_length_samples: u32,
+    /// Rotation (params batch 2026-12-18): extra Euclidean
+    /// placement rotation in steps, applied live to every
+    /// non-colotomic role on top of its preset rotation. The
+    /// colotomic anchor (steps 0 / half-window) never rotates:
+    /// it is the gravity center the rotated voices lean against.
+    /// Live even while phrase-locked, like Pocket: the frozen
+    /// notes rotate as a whole. Wraps modulo the window width.
+    pub rotation: u8,
+    /// Probability (params batch): per-hit sounding probability
+    /// 0..=255 (255 = always). Boundary/colotomic hits always
+    /// sound. Deterministic hash of (seed, absolute step, voice,
+    /// subdivision), so a locked phrase varies slightly each
+    /// cycle yet is reproducible from the same start. Independent
+    /// of Density (which decides which hits exist) and Scene
+    /// (which voices are allowed): Probability decides whether
+    /// an existing, allowed hit speaks this cycle.
+    pub probability: u8,
 }
 
 impl Default for SequenceParameters {
@@ -496,6 +513,8 @@ impl Default for SequenceParameters {
             pocket: 0,
             irama: 128,
             step_length_samples: 1,
+            rotation: 0,
+            probability: u8::MAX,
         }
     }
 }
@@ -576,6 +595,9 @@ impl CandidateEvent {
 }
 
 pub struct Sequencer {
+    /// Construction seed: pattern variation and the Probability
+    /// hash derive from it, so behavior is reproducible.
+    seed: u32,
     /// Euclidean role parameters; `pattern` is their
     /// materialization at the current Density morph value
     /// (full density until the first processed step), kept for
@@ -651,6 +673,7 @@ impl Sequencer {
         let spec = spec_for_source(source, seed)?;
         let pattern = build_pattern(&kit, &spec, u8::MAX);
         Ok(Self {
+            seed,
             spec,
             pattern,
             template,
@@ -810,6 +833,12 @@ impl Sequencer {
                         pocket: parameters.pocket,
                         irama: lock.irama,
                         step_length_samples: parameters.step_length_samples,
+                        // Rotation and Probability stay live while
+                        // locked (like Pocket): rotation turns the
+                        // frozen placement, probability lets the
+                        // frozen phrase breathe cycle to cycle.
+                        rotation: parameters.rotation,
+                        probability: parameters.probability,
                     },
                     pattern_width,
                     cycle_width: window.steps.min(pattern_width),
@@ -844,7 +873,13 @@ impl Sequencer {
         // range from outside it, and those hits are part of
         // the exact fragment. The crop is the step range
         // itself (`cycle_width`), not the pattern bits.
-        build_pattern_window(&self.kit, &effective.spec, morph, effective.pattern_width)
+        build_pattern_window(
+            &self.kit,
+            &effective.spec,
+            morph,
+            effective.pattern_width,
+            effective.parameters.rotation,
+        )
     }
 
     fn morph_at(&self, effective: Effective, phrase_bar: u64, step: u8) -> u8 {
@@ -1076,6 +1111,25 @@ impl Sequencer {
             if !candidate.boundary && scene_mask & (1_u8 << candidate.voice) == 0 {
                 continue;
             }
+            // Probability: an existing, scene-allowed hit speaks
+            // with the set probability, hashed deterministically
+            // from (seed, absolute step, voice, subdivision) so
+            // cycles differ but runs reproduce. Boundary and
+            // colotomic-anchor hits always speak — the cycle
+            // skeleton never drops. Dropped hits do not touch
+            // articulation state.
+            if !candidate.boundary
+                && self.kit.definition.voices[candidate.voice as usize].role != Role::Colotomic
+                && !probability_passes(
+                    effective.parameters.probability,
+                    self.seed,
+                    elapsed,
+                    candidate.voice,
+                    (clock_event.subdivision & 0xff) as u8,
+                )
+            {
+                continue;
+            }
             // Phrase velocity contour: the last bar crescendos into
             // the fill; fill ghosts speak up. Deterministic, so the
             // ear learns the phrase shape.
@@ -1294,6 +1348,19 @@ impl Sequencer {
                     continue;
                 }
                 if !candidate.boundary && scene_mask & (1_u8 << candidate.voice) == 0 {
+                    continue;
+                }
+                // No ornament for a main hit Probability will drop.
+                if !candidate.boundary
+                    && self.kit.definition.voices[candidate.voice as usize].role != Role::Colotomic
+                    && !probability_passes(
+                        parameters.probability,
+                        self.seed,
+                        elapsed + 1,
+                        candidate.voice,
+                        0,
+                    )
+                {
                     continue;
                 }
                 let hash = (hash_step.wrapping_mul(2_654_435_761)
@@ -1851,6 +1918,29 @@ fn broken_milli_steps(step: u8, voice: usize) -> i16 {
     (((step as usize * 7 + voice * 5) % 9) as i16) * 35 - 140
 }
 
+/// Deterministic per-hit probability gate. The hash mixes the
+/// sequencer seed with the absolute step (so successive cycles
+/// of a locked phrase draw differently), voice, and subdivision;
+/// same inputs always give the same answer, which keeps tests
+/// and renders reproducible. Probability 255 always passes,
+/// 0 never (boundary hits bypass this entirely at the call site).
+fn probability_passes(probability: u8, seed: u32, step: u64, voice: u8, subdivision: u8) -> bool {
+    if probability == u8::MAX {
+        return true;
+    }
+    if probability == 0 {
+        return false;
+    }
+    let mut hash = seed ^ 0x9E37_79B9;
+    hash = next_random(hash ^ (step as u32).wrapping_mul(2_654_435_761));
+    hash = next_random(hash ^ ((step >> 32) as u32).wrapping_mul(40_503));
+    hash = next_random(
+        hash ^ (voice as u32).wrapping_mul(0x85EB_CA6B)
+            ^ (subdivision as u32).wrapping_mul(0x27D4_EB2F),
+    );
+    (hash >> 24) as u8 <= probability
+}
+
 /// Morph density for one step: Density scaled by Irama
 /// (double-time pushes hit counts up, half-time pulls them
 /// down), capped at full, then nudged by the 4-bar phrase —
@@ -1875,14 +1965,20 @@ fn morph_density(bar: u64, step: u8, parameters: SequenceParameters, width: u8) 
 /// so the sequencer rebuilds it per step and Density changes
 /// commit continuously with no pattern reset.
 fn build_pattern(kit: &SequencerKit, spec: &PatternSpec, morph: u8) -> Pattern {
-    build_pattern_window(kit, spec, morph, STEPS_PER_BAR)
+    build_pattern_window(kit, spec, morph, STEPS_PER_BAR, 0)
 }
 
 /// Materialize at a loop-window width: role hit counts scale
 /// with the width and placement recomputes from the width's
 /// priority order, so a narrowed unlocked loop stays evenly
 /// distributed instead of merely cropping the 16-step shape.
-fn build_pattern_window(kit: &SequencerKit, spec: &PatternSpec, morph: u8, width: u8) -> Pattern {
+fn build_pattern_window(
+    kit: &SequencerKit,
+    spec: &PatternSpec,
+    morph: u8,
+    width: u8,
+    rotation: u8,
+) -> Pattern {
     let width_mask = ((1_u32 << width) - 1) as u16;
     let boundary_mask = (1_u16 << 0) | (1_u16 << (width / 2));
     let mut pattern = Pattern {
@@ -1893,7 +1989,7 @@ fn build_pattern_window(kit: &SequencerKit, spec: &PatternSpec, morph: u8, width
     };
     let pair_union = nested_mask_window(
         hits_for_density(scaled_k_max(spec.pair.k_max, width), morph),
-        spec.pair.rotation,
+        spec.pair.rotation.wrapping_add(rotation),
         width,
     );
     for (voice, personality) in kit.definition.voices.iter().enumerate() {
@@ -1908,14 +2004,15 @@ fn build_pattern_window(kit: &SequencerKit, spec: &PatternSpec, morph: u8, width
             Role::Foundation => {
                 pattern.hits[voice] = nested_mask_window(
                     hits_for_density(scaled_k_max(spec.foundation.k_max, width), morph),
-                    spec.foundation.rotation,
+                    spec.foundation.rotation.wrapping_add(rotation),
                     width,
                 );
                 // Accents: the anchor hit (first to appear as
                 // Density rises) plus any hit landing on the
                 // window boundary.
                 pattern.accents[voice] = pattern.hits[voice]
-                    & (boundary_mask | (1_u16 << (spec.foundation.rotation % width)));
+                    & (boundary_mask
+                        | (1_u16 << (spec.foundation.rotation.wrapping_add(rotation) % width)));
             }
             // The union line, split complementarily: upper takes
             // even steps, lower odd steps. In the Kotekan template
@@ -1933,19 +2030,19 @@ fn build_pattern_window(kit: &SequencerKit, spec: &PatternSpec, morph: u8, width
             Role::Key => {
                 pattern.hits[voice] = nested_mask_window(
                     hits_for_density(scaled_k_max(spec.key.k_max, width), morph),
-                    spec.key.rotation,
+                    spec.key.rotation.wrapping_add(rotation),
                     width,
                 );
                 // Odd-step key hits are ghosts; even-step hits
                 // speak, and the anchor hit accents.
                 pattern.ghosts[voice] = pattern.hits[voice] & 0xAAAA;
-                pattern.accents[voice] =
-                    pattern.hits[voice] & (1_u16 << (spec.key.rotation % width));
+                pattern.accents[voice] = pattern.hits[voice]
+                    & (1_u16 << (spec.key.rotation.wrapping_add(rotation) % width));
             }
             Role::Shimmer => {
                 pattern.hits[voice] = nested_mask_window(
                     hits_for_density(scaled_k_max(spec.shimmer.k_max, width), morph),
-                    spec.shimmer.rotation,
+                    spec.shimmer.rotation.wrapping_add(rotation),
                     width,
                 );
                 pattern.ghosts[voice] = pattern.hits[voice];
@@ -2114,6 +2211,8 @@ mod tests {
             pocket,
             irama: 128,
             step_length_samples: 3_000,
+            rotation: 0,
+            probability: u8::MAX,
         }
     }
 
@@ -3160,7 +3259,7 @@ mod tests {
         assert_eq!(cycle_a_main, cycle_b);
         assert_eq!(first.len(), 24);
         // Colotomic anchor marks window head and half-window.
-        let pattern = build_pattern_window(&seq.kit, &seq.spec, 216, 12);
+        let pattern = build_pattern_window(&seq.kit, &seq.spec, 216, 12, 0);
         assert_eq!(pattern.hits[0], (1 << 0) | (1 << 6));
         // Bars=1: statement bar only, every bar identical mains.
         let mut seq3 = sequencer(PatternSource::Preset(0), 0x1357, Template::Kotekan);
@@ -3212,7 +3311,7 @@ mod tests {
         // Pair complementarity inside a narrowed window.
         let mut seq = sequencer(PatternSource::Preset(0), 0x1357, Template::Kotekan);
         seq.set_window(LoopWindow::new(12, 4).unwrap());
-        let pattern = build_pattern_window(&seq.kit, &seq.spec, 255, 12);
+        let pattern = build_pattern_window(&seq.kit, &seq.spec, 255, 12, 0);
         assert_eq!(pattern.hits[2] & pattern.hits[3], 0);
         assert_eq!(
             (pattern.hits[2] | pattern.hits[3]) & !((1_u16 << 12) - 1),
@@ -3272,5 +3371,140 @@ mod tests {
         seq.reset_anchor();
         let after_reset = seq.process(event(0, 0), params(216, 0, 140)).unwrap();
         assert!(after_reset.as_slice().iter().any(|item| item.voice == 0));
+    }
+
+    #[test]
+    fn rotation_turns_voices_but_never_the_colotomic_anchor() {
+        // Pattern level: rotation shifts every non-colotomic
+        // role by the same step count; the anchor stays 0/8 and
+        // hit counts (density morph) are unchanged.
+        let mut seq = sequencer(PatternSource::Preset(0), 0x1357, Template::Kotekan);
+        let base = build_pattern_window(&seq.kit, &seq.spec, 216, 16, 0);
+        for rotation in [1_u8, 4, 7, 15] {
+            let turned = build_pattern_window(&seq.kit, &seq.spec, 216, 16, rotation);
+            assert_eq!(turned.hits[0], base.hits[0], "anchor moved at {rotation}");
+            assert_eq!(turned.hits[0], (1 << 0) | (1 << 8));
+            for voice in [1_usize, 4, 5] {
+                assert_eq!(
+                    turned.hits[voice].count_ones(),
+                    base.hits[voice].count_ones(),
+                    "voice {voice} count changed at rotation {rotation}"
+                );
+            }
+            // The kotekan pair's union count is preserved; an odd
+            // rotation swaps which side carries more hits (the
+            // parity split follows the rotated line).
+            assert_eq!(
+                turned.hits[2].count_ones() + turned.hits[3].count_ones(),
+                base.hits[2].count_ones() + base.hits[3].count_ones()
+            );
+            // Pair complementarity survives rotation.
+            assert_eq!(turned.hits[2] & turned.hits[3], 0);
+        }
+        // Rotation 16-equivalent wraps: rotation is modulo width.
+        let wrapped = build_pattern_window(&seq.kit, &seq.spec, 216, 16, 16);
+        assert_eq!(wrapped.hits, base.hits);
+        // Event level: rotated placement differs, anchor hits
+        // still land on steps 0 and 8 of every bar, and offsets
+        // stay inside the step (no past scheduling introduced).
+        let plain = run_steps(&mut seq, 0, 64, params(216, 0, 140));
+        let mut seq2 = sequencer(PatternSource::Preset(0), 0x1357, Template::Kotekan);
+        let mut turned_params = params(216, 0, 140);
+        turned_params.rotation = 4;
+        let turned = run_steps(&mut seq2, 0, 64, turned_params);
+        assert_ne!(plain, turned);
+        for (step, events) in turned.iter().enumerate() {
+            for item in events {
+                assert!(
+                    item.3 >= -3_000 && item.3 < 3_000,
+                    "offset {} out of step",
+                    item.3
+                );
+                if item.0 == 0 && item.2 == 1000 {
+                    assert!(step % 16 == 0 || step % 16 == 8, "anchor at step {step}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rotation_and_probability_stay_live_while_locked() {
+        // Locked phrase: Density/Scene are frozen, but Rotation
+        // turns the frozen placement and Probability thins it,
+        // cycle by cycle.
+        let mut seq = sequencer(PatternSource::Preset(0), 0x1357, Template::Kotekan);
+        seq.lock_phrase(216, 0, 128);
+        let frozen = run_steps(&mut seq, 0, 64, params(216, 0, 140));
+        let mut rotated_params = params(30, 1, 140);
+        rotated_params.rotation = 4;
+        let rotated = run_steps(&mut seq, 4, 64, rotated_params);
+        assert_ne!(frozen, rotated);
+        // Anchor still on 0/8 while locked+rotated.
+        for (step, events) in rotated.iter().enumerate() {
+            for item in events {
+                if item.0 == 0 && item.2 == 1000 {
+                    assert!(step % 16 == 0 || step % 16 == 8);
+                }
+            }
+        }
+        // Probability 0 while locked: only boundary hits speak.
+        let mut silent_params = params(216, 0, 140);
+        silent_params.probability = 0;
+        let boundary_only = run_steps(&mut seq, 8, 64, silent_params);
+        let count: usize = boundary_only.iter().map(|step| step.len()).sum();
+        assert!(count > 0, "boundary skeleton must keep speaking");
+        for (step, events) in boundary_only.iter().enumerate() {
+            for item in events {
+                // Main hits only on the anchor; flam ornaments
+                // anticipating an anchor hit may sit one step
+                // before it (gate_scale 450).
+                if item.2 == 1000 {
+                    assert!(
+                        step % 16 == 0 || step % 16 == 8,
+                        "non-boundary main hit at step {step} voice {}",
+                        item.0
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn probability_is_deterministic_bounded_and_varies_per_cycle() {
+        // Same seed + same start: identical thinning.
+        let mut a = sequencer(PatternSource::Preset(0), 0x1357, Template::Kotekan);
+        let mut b = sequencer(PatternSource::Preset(0), 0x1357, Template::Kotekan);
+        let mut half = params(216, 0, 140);
+        half.probability = 128;
+        let run_a = run_steps(&mut a, 0, 128, half);
+        let run_b = run_steps(&mut b, 0, 128, half);
+        assert_eq!(run_a, run_b);
+        // Locked phrase at probability 0.5: cycles differ from
+        // each other and from the full phrase, but the boundary
+        // skeleton is present in every cycle.
+        let mut seq = sequencer(PatternSource::Preset(0), 0x1357, Template::Kotekan);
+        seq.lock_phrase(216, 0, 128);
+        let full = run_steps(&mut seq, 0, 64, params(216, 0, 140));
+        let cycle1 = run_steps(&mut seq, 4, 64, half);
+        let cycle2 = run_steps(&mut seq, 8, 64, half);
+        assert_ne!(cycle1, cycle2);
+        let count =
+            |steps: &[Vec<(u8, u8, u16, i32)>]| steps.iter().map(|step| step.len()).sum::<usize>();
+        assert!(count(&cycle1) < count(&full));
+        assert!(count(&cycle2) < count(&full));
+        assert!(count(&cycle1) > 8);
+        // Probability 255 is exactly the unthinned phrase.
+        let cycle_full = run_steps(&mut seq, 12, 64, params(216, 0, 140));
+        assert_eq!(cycle_full, full);
+        // Hash-level bounds: 0 never passes, 255 always, and a
+        // mid value passes roughly half of many draws.
+        for step in 0..256_u64 {
+            assert!(!probability_passes(0, 7, step, 2, 0));
+            assert!(probability_passes(255, 7, step, 2, 0));
+        }
+        let passes = (0..4096_u64)
+            .filter(|step| probability_passes(128, 7, *step, 2, 0))
+            .count();
+        assert!((1800..=2300).contains(&passes), "passes={passes}");
     }
 }

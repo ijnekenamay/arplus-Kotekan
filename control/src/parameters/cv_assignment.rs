@@ -24,6 +24,11 @@ pub enum CvAssignment {
     Pluck,
     Strings,
     Width,
+    // Params batch (2026-12-18): appended so persisted
+    // assignment indices 0..=7 keep their meaning.
+    Ombak,
+    Rotation,
+    Probability,
 }
 
 impl CvAssignmentHandler {
@@ -80,7 +85,7 @@ impl Default for CvAssignment {
 }
 
 impl CvAssignment {
-    pub const LAST_ATTRIBUTE: Self = Self::Width;
+    pub const LAST_ATTRIBUTE: Self = Self::Probability;
 
     pub fn index(self) -> usize {
         self as usize
