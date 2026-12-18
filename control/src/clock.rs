@@ -393,9 +393,9 @@ impl ClockEngine {
         if self.quarter_period_q32 == 0 {
             return Some(1);
         }
-        let predicted_q32 = self.quarter_period_q32 / self.ppqn as u64;
-        let interval_q32 = (interval as u128) << 32;
-        if interval_q32 < (predicted_q32 / 2) as u128 {
+        // Whole-sample prediction is plenty for ratio thresholds.
+        let predicted = ((self.quarter_period_q32 >> 32) / self.ppqn as u64).max(1);
+        if interval.saturating_mul(2) < predicted {
             return None;
         }
         // Round to the nearest whole number of pulse intervals: a gap of
@@ -404,8 +404,8 @@ impl ClockEngine {
         // stays at one pulse and is tracked by the tempo estimate. The
         // stop timeout bounds this to 1 or 2 in practice; the clamp only
         // guards against a stale estimate.
-        let pulses = (interval_q32 + (predicted_q32 / 2) as u128) / predicted_q32 as u128;
-        Some((pulses as u64).clamp(1, 64))
+        let pulses = (interval + predicted / 2) / predicted;
+        Some(pulses.clamp(1, 64))
     }
 
     /// Advance the bar position by `pulses` accepted external pulses,
@@ -415,8 +415,10 @@ impl ClockEngine {
         let beats = total / self.ppqn as u64;
         let remainder = (total % self.ppqn as u64) as u8;
         self.external_pulse_count = remainder;
-        let remainder_q32 =
-            (self.quarter_period_q32 as u128 * remainder as u128 / self.ppqn as u128) as u64;
+        // quarter_period * remainder / ppqn, split to stay in u64
+        // (remainder < ppqn, so the first term is below quarter_period).
+        let remainder_q32 = self.quarter_period_q32 / self.ppqn as u64 * remainder as u64
+            + self.quarter_period_q32 % self.ppqn as u64 * remainder as u64 / self.ppqn as u64;
         if beats == 0 {
             self.phase_q32 = remainder_q32;
             return Ok(());
@@ -429,9 +431,15 @@ impl ClockEngine {
         // pulses and skip events whose grid time is already past, so the
         // recovery does not flam late steps. With remainder 0 this is the
         // ordinary beat-boundary anchor at `sample`.
-        let beat_start_q32 = ((sample as u128) << 32).saturating_sub(remainder_q32 as u128);
-        self.beat_start_sample = (beat_start_q32 >> 32) as u64;
-        self.beat_start_fraction = beat_start_q32 as u32;
+        let remainder_whole = remainder_q32 >> 32;
+        let remainder_fraction = remainder_q32 as u32;
+        if remainder_fraction == 0 {
+            self.beat_start_sample = sample.saturating_sub(remainder_whole);
+            self.beat_start_fraction = 0;
+        } else {
+            self.beat_start_sample = sample.saturating_sub(remainder_whole + 1);
+            self.beat_start_fraction = remainder_fraction.wrapping_neg();
+        }
         self.phase_q32 = remainder_q32;
         let events_per_beat = STEPS_PER_BEAT * self.subdivisions_per_step as u64;
         let next_event = (remainder as u64 * events_per_beat).div_ceil(self.ppqn as u64);
@@ -472,8 +480,7 @@ impl ClockEngine {
             // plus ritardando margin must not declare a stop, while a
             // real stop is still declared promptly. The next edge after a
             // stop restarts at the bar head; clock presence is run/stop.
-            (((self.quarter_period_q32 as u128 * 5 / (2 * self.ppqn as u128)) >> 32)
-                .min(u64::MAX as u128) as u64)
+            ((self.quarter_period_q32 >> 32) * 5 / (2 * self.ppqn as u64))
                 .max((self.sample_rate / CONTROL_TICK_HZ * 2) as u64)
         };
         if sample.saturating_sub(last) >= timeout {
