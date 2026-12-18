@@ -465,6 +465,7 @@ fn render_kit(config: &Config) -> Result<(Vec<f32>, Vec<f32>), String> {
         sympathy_body: config.sympathy_body_macro,
         decay: config.decay_macro,
         ombak: config.ombak,
+        interaction: 0.0,
     })
     .map_err(|error| format!("invalid kit macros: {error:?}"))?;
     let mut random = DeterministicRandom::new(config.seed);

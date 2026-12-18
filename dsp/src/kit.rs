@@ -1110,6 +1110,10 @@ pub struct MacroValues {
     pub sympathy_body: f32,
     pub decay: f32,
     pub ombak: f32,
+    /// INTERACTION macro (advanced batch): Directed Sympathy
+    /// network dynamism. 0 = static coupling (previous
+    /// behavior exactly).
+    pub interaction: f32,
 }
 
 impl Default for MacroValues {
@@ -1121,6 +1125,7 @@ impl Default for MacroValues {
             sympathy_body: 0.5,
             decay: 0.5,
             ombak: INDEPENDENT_OMBAK,
+            interaction: 0.0,
         }
     }
 }
@@ -1147,6 +1152,7 @@ impl MacroValues {
             && (self.sympathy_body - other.sympathy_body).abs() < DEADBAND
             && (self.decay - other.decay).abs() < DEADBAND
             && (self.ombak - other.ombak).abs() < DEADBAND
+            && (self.interaction - other.interaction).abs() < DEADBAND
     }
 
     fn is_valid(self) -> bool {
@@ -1157,6 +1163,7 @@ impl MacroValues {
             self.sympathy_body,
             self.decay,
             self.ombak,
+            self.interaction,
         ]
         .iter()
         .all(|value| value.is_finite() && (0.0..=1.0).contains(value))
@@ -1427,6 +1434,14 @@ pub struct KitEngine<'a, const MODES: usize = 6> {
     /// couple at a low floor, so the shared resonance agrees with
     /// the scale instead of washing over it.
     sympathy_coupling: [[f32; VOICE_COUNT]; VOICE_COUNT],
+    /// Directed Sympathy affinity (advanced batch): learned
+    /// co-ringing relations in 0..=1. Striking a voice while
+    /// another rings raises their affinity; every strike decays
+    /// all affinities, so unused relations fade. Effective
+    /// coupling scales the static harmonic matrix by a bounded
+    /// factor (see `effective_coupling`); INTERACTION = 0 is
+    /// the static network exactly.
+    sympathy_affinity: [[f32; VOICE_COUNT]; VOICE_COUNT],
     /// Voice pitches the coupling matrix was last computed from;
     /// routing recomputes the matrix only when a pitch actually
     /// moved, not on every macro/kit republication.
@@ -1537,6 +1552,10 @@ impl<'a, const MODES: usize> KitEngine<'a, MODES> {
             core::ptr::write(
                 core::ptr::addr_of_mut!((*engine).sympathy_coupling),
                 [[1.0; VOICE_COUNT]; VOICE_COUNT],
+            );
+            core::ptr::write(
+                core::ptr::addr_of_mut!((*engine).sympathy_affinity),
+                [[0.0; VOICE_COUNT]; VOICE_COUNT],
             );
             core::ptr::write(
                 core::ptr::addr_of_mut!((*engine).coupling_frequencies),
@@ -1702,6 +1721,48 @@ impl<'a, const MODES: usize> KitEngine<'a, MODES> {
         Ok(())
     }
 
+    /// Effective Directed Sympathy coupling: static harmonic
+    /// matrix scaled by learned affinity and INTERACTION.
+    /// Bounded multiplier [0.65, 1.35] before the 1.2 clamp;
+    /// INTERACTION = 0 returns the static value exactly.
+    fn effective_coupling(&self, source: usize, receiver: usize) -> f32 {
+        let base = self.sympathy_coupling[source][receiver];
+        let interaction = self.macros.interaction;
+        if interaction <= 0.0 || source == receiver {
+            return base;
+        }
+        let affinity = self.sympathy_affinity[source][receiver];
+        (base * (1.0 - 0.35 * interaction + 0.70 * interaction * affinity)).clamp_f32(0.0, 1.2)
+    }
+
+    /// Learn co-ringing relations at strike time: receivers
+    /// still ringing (activity above floor) gain affinity
+    /// toward the struck voice; all affinities decay slightly
+    /// on every strike so the network keeps evolving instead
+    /// of saturating. Trigger-time O(36), no per-sample work.
+    fn learn_sympathy_affinity(&mut self, struck: usize) {
+        if self.macros.interaction <= 0.0 {
+            return;
+        }
+        for source in 0..VOICE_COUNT {
+            for receiver in 0..VOICE_COUNT {
+                self.sympathy_affinity[source][receiver] *= 0.995;
+            }
+        }
+        for receiver in 0..VOICE_COUNT {
+            if receiver == struck {
+                continue;
+            }
+            let ringing = (self.activity[receiver] * 24.0).clamp_f32(0.0, 1.0);
+            if ringing > 0.02 {
+                let affinity = &mut self.sympathy_affinity[struck][receiver];
+                *affinity += (1.0 - *affinity) * 0.18 * ringing;
+            }
+        }
+        // Send weights depend on effective coupling now.
+        self.send_weight_mask = 0xFF;
+    }
+
     pub fn trigger_voice(
         &mut self,
         index: usize,
@@ -1771,6 +1832,7 @@ impl<'a, const MODES: usize> KitEngine<'a, MODES> {
         // mid velocity.
         let [bright_low, bright_high] = self.kit.velocity_brightness;
         let brightness_scale = bright_low + (bright_high - bright_low) * libm::sqrtf(normalized);
+        self.learn_sympathy_affinity(index);
         self.last_struck = index as i8;
         let voice = &mut self.voices[index];
         voice.set_pair_side(match personality.role {
@@ -1860,7 +1922,7 @@ impl<'a, const MODES: usize> KitEngine<'a, MODES> {
                 let mut receivers = 0.0;
                 for receiver in 0..VOICE_COUNT {
                     if receiver != index && receptive_mask & (1 << receiver) != 0 {
-                        weight += self.sympathy_coupling[index][receiver];
+                        weight += self.effective_coupling(index, receiver);
                         receivers += 1.0;
                     }
                 }
@@ -1942,7 +2004,7 @@ impl<'a, const MODES: usize> KitEngine<'a, MODES> {
                 // relation to this receiver. Inharmonic receivers hear
                 // only the floor coupling; octave/fifth relations ring.
                 let coupling = if self.last_struck >= 0 {
-                    self.sympathy_coupling[self.last_struck as usize][index]
+                    self.effective_coupling(self.last_struck as usize, index)
                 } else {
                     1.0
                 };
@@ -2249,6 +2311,7 @@ mod tests {
                                     sympathy_body,
                                     decay,
                                     ombak: 0.5,
+                                    interaction: 0.0,
                                 })
                                 .unwrap();
                             engine.trigger_all(0.05, &mut random).unwrap();
@@ -2429,6 +2492,7 @@ mod tests {
         assert_eq!(
             engine.set_macros(MacroValues {
                 ombak: f32::NAN,
+                interaction: 0.0,
                 ..MacroValues::default()
             }),
             Err(Error::InvalidMacros)
@@ -2436,6 +2500,7 @@ mod tests {
         assert_eq!(
             engine.set_macros(MacroValues {
                 ombak: 1.01,
+                interaction: 0.0,
                 ..MacroValues::default()
             }),
             Err(Error::InvalidMacros)
@@ -2475,6 +2540,7 @@ mod tests {
                     sympathy_body: 1.0,
                     decay: 1.0,
                     ombak: 1.0,
+                    interaction: 0.0,
                 })
                 .unwrap();
             let mut random = TestRandom::new(0xBADA55);
@@ -2568,6 +2634,7 @@ mod tests {
                     sympathy_body: 1.0,
                     decay: 1.0,
                     ombak: 1.0,
+                    interaction: 0.0,
                 })
                 .unwrap();
             engine.set_width(1.0).unwrap();
@@ -2626,6 +2693,7 @@ mod tests {
                 sympathy_body: 0.65,
                 decay: 0.65,
                 ombak: 0.25,
+                interaction: 0.0,
             })
             .unwrap();
         let mut random = TestRandom::new(0x1234);
@@ -2720,6 +2788,7 @@ mod tests {
                     sympathy_body: 1.0,
                     decay: 1.0,
                     ombak: 1.0,
+                    interaction: 0.0,
                 })
                 .unwrap();
             engine.set_width(1.0).unwrap();
@@ -3409,6 +3478,7 @@ mod tests {
             sympathy_body: 0.65,
             decay: 0.65,
             ombak: 0.25,
+            interaction: 0.0,
         };
         let slendro = Tuning::new(55.0, &[0, 240, 480, 720, 960]).unwrap();
         let ionian = Tuning::new(55.0, &[0, 200, 400, 500, 700, 900, 1100]).unwrap();
@@ -3468,6 +3538,7 @@ mod tests {
                 sympathy_body: 0.65,
                 decay: 0.65,
                 ombak: 0.25,
+                interaction: 0.0,
             };
             engine.set_macros(macros).unwrap();
             engine.set_tuning(slendro).unwrap();
@@ -3542,6 +3613,7 @@ mod tests {
                 sympathy_body: 0.65,
                 decay: 0.65,
                 ombak: 0.25,
+                interaction: 0.0,
             };
             engine.set_macros(macros).unwrap();
             engine.set_width(0.6).unwrap();
@@ -3647,6 +3719,7 @@ mod tests {
             sympathy_body: 0.65,
             decay: 0.65,
             ombak: 0.25,
+            interaction: 0.0,
         };
         let kits: [(&KitDefinition, Tuning); 5] = [
             (
@@ -3918,6 +3991,7 @@ mod tests {
                     sympathy_body: 1.0,
                     decay: 1.0,
                     ombak: 1.0,
+                    interaction: 0.0,
                 })
                 .unwrap();
             engine.set_width(1.0).unwrap();
@@ -3979,6 +4053,7 @@ mod tests {
                     sympathy_body: 1.0,
                     decay: 1.0,
                     ombak: 1.0,
+                    interaction: 0.0,
                 })
                 .unwrap();
             engine.set_width(1.0).unwrap();
@@ -4053,6 +4128,7 @@ mod tests {
                         sympathy_body: 0.65,
                         decay: 0.65,
                         ombak: 0.25,
+                        interaction: 0.0,
                     })
                     .unwrap();
                 let mut random = TestRandom::new(0x1234);
@@ -4118,6 +4194,7 @@ mod tests {
                         sympathy_body: 0.65,
                         decay: 0.65,
                         ombak: 0.25,
+                        interaction: 0.0,
                     },
                     false,
                 ),
@@ -4130,6 +4207,7 @@ mod tests {
                         sympathy_body: 1.0,
                         decay: 1.0,
                         ombak: 1.0,
+                        interaction: 0.0,
                     },
                     true,
                 ),
@@ -4217,6 +4295,63 @@ mod tests {
             "unchanged republication: {:?}/call; changed routing: {:?}/call",
             unchanged / 100_000,
             changed / 10_000
+        );
+    }
+
+    #[test]
+    fn directed_sympathy_affinity_learns_and_stays_bounded() {
+        let mut memory = memory();
+        let mut engine = KitEngine::<6>::new(23_896.0, &mut memory, &METAL_KIT).unwrap();
+        let mut random = TestRandom::new(0xAFF1);
+        // INTERACTION 0: static network, no learning.
+        engine.trigger_voice(1, 0.5, &mut random).unwrap();
+        for _ in 0..2_400 {
+            engine.next_sample();
+        }
+        engine.trigger_voice(0, 0.5, &mut random).unwrap();
+        assert!(engine.sympathy_affinity.iter().flatten().all(|a| *a == 0.0));
+        let static_coupling = engine.effective_coupling(0, 1);
+        assert_eq!(static_coupling, engine.sympathy_coupling[0][1]);
+
+        // INTERACTION max: co-ringing strikes raise affinity
+        // and effective coupling; extremes stay bounded.
+        engine
+            .set_macros(MacroValues {
+                sympathy_body: 1.0,
+                decay: 1.0,
+                interaction: 1.0,
+                ..MacroValues::default()
+            })
+            .unwrap();
+        let mut peak = 0.0f32;
+        for round in 0..40 {
+            engine.trigger_voice(round % 6, 0.5, &mut random).unwrap();
+            for _ in 0..1_200 {
+                let (left, right) = engine.next_sample();
+                assert!(left.is_finite() && right.is_finite());
+                peak = peak.max(left.abs()).max(right.abs());
+            }
+        }
+        assert!(peak < 1.0, "peak {peak}");
+        assert!(engine
+            .sympathy_affinity
+            .iter()
+            .flatten()
+            .all(|a| (0.0..=1.0).contains(a)));
+        assert!(engine.sympathy_affinity.iter().flatten().any(|a| *a > 0.05));
+        for source in 0..VOICE_COUNT {
+            for receiver in 0..VOICE_COUNT {
+                assert!(engine.effective_coupling(source, receiver) <= 1.2);
+            }
+        }
+        // Learned relation couples stronger than static would
+        // at the same base when affinity is high.
+        engine.sympathy_affinity[0][1] = 1.0;
+        assert!(
+            engine.effective_coupling(0, 1) > engine.sympathy_coupling[0][1],
+            "learned {} vs static {}",
+            engine.effective_coupling(0, 1),
+            engine.sympathy_coupling[0][1]
         );
     }
 }

@@ -89,6 +89,9 @@ const OMBAK_OPTIONS: [u8; 7] = [0, 32, 64, 96, 128, 192, 255];
 /// Settings-mode Probability base steps: 1.0 (default), 0.9,
 /// 0.8, 0.65, 0.5, 0.35.
 const PROBABILITY_OPTIONS: [u8; 6] = [255, 230, 204, 166, 128, 89];
+/// INTERACTION base options (advanced batch): 0 = previous
+/// behavior, 128 = default, 255 = full dynamism/memory/tihai.
+const INTERACTION_OPTIONS: [u8; 6] = [0, 64, 128, 166, 204, 255];
 
 fn cycle_value(current: u8, options: &[u8]) -> u8 {
     let index = options
@@ -281,6 +284,8 @@ pub struct GrooveboxOutput {
     pub rotation: u8,
     /// Live Probability 0..=255 (base + assignable CV).
     pub probability: u8,
+    /// Live INTERACTION 0..=1 (base + assignable CV).
+    pub interaction: f32,
 }
 
 impl Default for GrooveboxOutput {
@@ -308,6 +313,7 @@ impl Default for GrooveboxOutput {
             ombak: 0.25,
             rotation: 0,
             probability: u8::MAX,
+            interaction: 0.5,
         }
     }
 }
@@ -363,13 +369,15 @@ pub struct GrooveboxController {
     reset_long_press_handled: bool,
     reset_pressed_in_settings: bool,
     /// Settings-mode item selected by the TONE pot zone:
-    /// 0 PPQN, 1 RS/NX mode, 2 Ombak, 3 Rotation, 4 Probability.
+    /// 0 PPQN, 1 RS/NX, 2 Ombak, 3 Rotation, 4 Probability,
+    /// 5 Interaction.
     settings_item: u8,
     /// Live parameter values (persisted base + assignable CV),
     /// recomputed every control tick in `update_controls`.
     ombak: f32,
     rotation: u8,
     probability: u8,
+    interaction: f32,
     settings: GrooveboxSettings,
     settings_dirty: bool,
     irama: u8,
@@ -518,6 +526,10 @@ impl GrooveboxController {
                 core::ptr::addr_of_mut!((*controller).probability),
                 settings.probability,
             );
+            core::ptr::write(
+                core::ptr::addr_of_mut!((*controller).interaction),
+                settings.interaction as f32 / 255.0,
+            );
             core::ptr::write(core::ptr::addr_of_mut!((*controller).settings), settings);
             core::ptr::write(core::ptr::addr_of_mut!((*controller).settings_dirty), false);
             core::ptr::write(core::ptr::addr_of_mut!((*controller).irama), IRAMA_UNITY);
@@ -609,6 +621,7 @@ impl GrooveboxController {
             ombak: self.ombak,
             rotation: self.rotation,
             probability: self.probability,
+            interaction: self.interaction,
             ..GrooveboxOutput::default()
         };
         if let (Some(clock), Some(sequencer)) = (self.clock.as_mut(), self.sequencer.as_mut()) {
@@ -712,6 +725,7 @@ impl GrooveboxController {
                     step_length_samples,
                     rotation: self.rotation,
                     probability: self.probability,
+                    interaction: (self.interaction * 255.0) as u8,
                 };
                 if !append_sequence_events(
                     sequencer,
@@ -814,6 +828,7 @@ impl GrooveboxController {
         let mut ombak = self.settings.ombak as f32 / 255.0;
         let mut rotation = self.settings.rotation.min(15) as f32 / 15.0;
         let mut probability = self.settings.probability as f32 / 255.0;
+        let mut interaction = self.settings.interaction as f32 / 255.0;
 
         if let Some(value) = inputs.cvs.tone.value() {
             self.macros.tune = (tone + value * 0.5).clamp_f32(0.0, 1.0);
@@ -838,10 +853,14 @@ impl GrooveboxController {
             CvAssignment::Probability => {
                 probability = sum_cv(probability, inputs.cvs.assignable.value())
             }
+            CvAssignment::Interaction => {
+                interaction = sum_cv(interaction, inputs.cvs.assignable.value())
+            }
         }
         self.ombak = ombak.clamp_f32(0.0, 1.0);
         self.rotation = ((rotation.clamp_f32(0.0, 1.0) * 15.0) + 0.5) as u8;
         self.probability = (probability.clamp_f32(0.0, 1.0) * 255.0) as u8;
+        self.interaction = interaction.clamp_f32(0.0, 1.0);
 
         if !self.pocket_initialized {
             self.pocket_target = pocket_target;
@@ -859,6 +878,7 @@ impl GrooveboxController {
         // Ombak is playable now (spec undecided item 14 resolved
         // as an independent parameter, not Material-linked).
         self.macros.ombak = self.ombak;
+        self.macros.interaction = self.interaction;
         self.macros.sympathy_body = sympathy_body;
         self.macros.decay = decay.clamp_f32(0.0, 1.0);
         self.width = width.clamp_f32(0.0, 1.0);
@@ -1107,12 +1127,12 @@ impl GrooveboxController {
     fn update_settings_input(&mut self, inputs: &Inputs) {
         let button = &inputs.buttons.rsnx;
         if self.settings_mode {
-            // TONE pot zones select the settings item (params
-            // batch): five zones, PPQN / RS/NX / Ombak /
-            // Rotation / Probability. RESET short-press cycles
-            // the selected item's value.
+            // TONE pot zones select the settings item: six
+            // zones, PPQN / RS/NX / Ombak / Rotation /
+            // Probability / Interaction. RESET short-press
+            // cycles the selected item's value.
             self.settings_item =
-                ((inputs.pots.tone.value().clamp_f32(0.0, 0.999) * 5.0) as u8).min(4);
+                ((inputs.pots.tone.value().clamp_f32(0.0, 0.999) * 6.0) as u8).min(5);
         }
         if button.clicked() {
             self.reset_pressed_in_settings = self.settings_mode;
@@ -1181,6 +1201,11 @@ impl GrooveboxController {
                     cycle_value(self.settings.probability, &PROBABILITY_OPTIONS);
                 self.settings_dirty = true;
             }
+            5 => {
+                self.settings.interaction =
+                    cycle_value(self.settings.interaction, &INTERACTION_OPTIONS);
+                self.settings_dirty = true;
+            }
             _ => {
                 if let Some(clock) = self.clock.as_mut() {
                     let current = clock.ppqn();
@@ -1203,15 +1228,15 @@ impl GrooveboxController {
         let click_flash = self.click_flash_ticks > 0;
         self.click_flash_ticks = self.click_flash_ticks.saturating_sub(1);
         if self.settings_mode {
-            // Settings display: leftmost LED marks the selected
-            // item (position = item index 0..=4: PPQN / RS/NX /
-            // Ombak / Rotation / Probability); the remaining
+            // Settings display: LED position marks the selected
+            // item (index 0..=5: PPQN / RS/NX / Ombak /
+            // Rotation / Probability / Interaction); remaining
             // LEDs show the value index within its option list
             // (PPQN option, RS/NX mode, Ombak/Probability option)
             // or, for Rotation, the step count in binary on the
             // rightmost four LEDs.
             let mut leds = [false; 8];
-            leds[self.settings_item.min(4) as usize] = true;
+            leds[self.settings_item.min(5) as usize] = true;
             match self.settings_item {
                 1 => {
                     leds[if self.settings.rsnx_jack_mode == RsnxJackMode::Gesture {
@@ -1241,6 +1266,21 @@ impl GrooveboxController {
                         .position(|value| *value == self.settings.probability)
                         .unwrap_or(0);
                     leds[5 + index.min(2)] = true;
+                    if index >= 3 {
+                        leds[7] = true;
+                    }
+                }
+                5 => {
+                    // Item marker sits on LED 5; value index
+                    // shows as a bar on LEDs 6..8 (0..=2 lit
+                    // for option pairs).
+                    let index = INTERACTION_OPTIONS
+                        .iter()
+                        .position(|value| *value == self.settings.interaction)
+                        .unwrap_or(2);
+                    if index >= 1 {
+                        leds[6] = true;
+                    }
                     if index >= 3 {
                         leds[7] = true;
                     }
@@ -2680,8 +2720,9 @@ mod tests {
 
     #[test]
     fn settings_zones_cycle_ombak_rotation_probability() {
-        // TONE zones 2/3/4 select Ombak/Rotation/Probability;
-        // RESET short-press cycles each value and persists.
+        // TONE zones 2/3/4/5 select Ombak/Rotation/
+        // Probability/Interaction (six zones); RESET
+        // short-press cycles each value and persists.
         let mut controller = GrooveboxController::with_settings(1, GrooveboxSettings::default());
         controller.settings_mode = true;
         let mut inputs = inputs();
@@ -2696,19 +2737,62 @@ mod tests {
                 inputs.apply_input_snapshot(snapshot(pots, [false; 7]));
                 controller.update(inputs, CvAssignment::Tonic, sample + 96)
             };
-        // Ombak zone (tone 0.5): 64 -> 96.
-        tap_reset(&mut controller, &mut inputs, 0.5, 0);
+        // Ombak zone (tone 0.42): 64 -> 96.
+        tap_reset(&mut controller, &mut inputs, 0.42, 0);
         assert_eq!(controller.settings.ombak, 96);
-        // Rotation zone (tone 0.7): 0 -> 1 -> 2.
-        tap_reset(&mut controller, &mut inputs, 0.7, 192);
-        tap_reset(&mut controller, &mut inputs, 0.7, 384);
+        // Rotation zone (tone 0.58): 0 -> 1 -> 2.
+        tap_reset(&mut controller, &mut inputs, 0.58, 192);
+        tap_reset(&mut controller, &mut inputs, 0.58, 384);
         assert_eq!(controller.settings.rotation, 2);
-        // Probability zone (tone 0.9): 255 -> 230.
-        tap_reset(&mut controller, &mut inputs, 0.9, 576);
+        // Probability zone (tone 0.75): 255 -> 230.
+        tap_reset(&mut controller, &mut inputs, 0.75, 576);
         assert_eq!(controller.settings.probability, 230);
+        // Interaction zone (tone 0.92): 128 -> 166.
+        tap_reset(&mut controller, &mut inputs, 0.92, 768);
+        assert_eq!(controller.settings.interaction, 166);
         let saved = controller.take_settings_update().expect("params persisted");
         assert_eq!(saved.ombak, 96);
         assert_eq!(saved.rotation, 2);
         assert_eq!(saved.probability, 230);
+        assert_eq!(saved.interaction, 166);
+    }
+
+    #[test]
+    fn quant_gate_pulses_on_voice_zero_hits() {
+        // QUANT audit (2026-12-19): the jack must pulse when
+        // voice 0 sounds. Feed PPQN-4 click (one pulse per
+        // 16th step) at 120 BPM for two bars and require both
+        // voice-0 triggers and quant_gate highs, with the gate
+        // returning low between pulses.
+        let mut controller = GrooveboxController::with_settings(7, GrooveboxSettings::default());
+        let mut inputs = inputs();
+        let step_samples = TEST_QUARTER / 4;
+        let mut sample = 0u64;
+        let mut next_pulse = 0u64;
+        let mut voice_zero_triggers = 0usize;
+        let mut quant_high_ticks = 0usize;
+        let mut quant_low_ticks = 0usize;
+        while sample <= TEST_QUARTER * 8 {
+            let mut snap = snapshot([0.85; 10], [false; 7]);
+            if sample >= next_pulse {
+                snap.gates[1] = true;
+                next_pulse += step_samples;
+            }
+            inputs.apply_input_snapshot(snap);
+            let output = controller.update(&inputs, CvAssignment::Tonic, sample);
+            voice_zero_triggers += output.triggers[..output.trigger_count as usize]
+                .iter()
+                .filter(|trigger| trigger.voice == 0)
+                .count();
+            if output.quant_gate {
+                quant_high_ticks += 1;
+            } else {
+                quant_low_ticks += 1;
+            }
+            sample += 96;
+        }
+        assert!(voice_zero_triggers > 0, "voice 0 must sound");
+        assert!(quant_high_ticks > 0, "QUANT must pulse on voice-0 hits");
+        assert!(quant_low_ticks > quant_high_ticks, "QUANT must return low");
     }
 }

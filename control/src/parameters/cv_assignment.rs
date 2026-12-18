@@ -29,6 +29,8 @@ pub enum CvAssignment {
     Ombak,
     Rotation,
     Probability,
+    // Advanced batch (2026-12-19): appended likewise.
+    Interaction,
 }
 
 impl CvAssignmentHandler {
@@ -85,7 +87,7 @@ impl Default for CvAssignment {
 }
 
 impl CvAssignment {
-    pub const LAST_ATTRIBUTE: Self = Self::Probability;
+    pub const LAST_ATTRIBUTE: Self = Self::Interaction;
 
     pub fn index(self) -> usize {
         self as usize

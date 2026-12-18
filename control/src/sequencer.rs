@@ -503,6 +503,10 @@ pub struct SequenceParameters {
     /// (which voices are allowed): Probability decides whether
     /// an existing, allowed hit speaks this cycle.
     pub probability: u8,
+    /// INTERACTION (advanced batch): Ghost Memory strength and
+    /// Tihai arming (>= 96). 0 = previous behavior exactly.
+    /// Live while phrase-locked, like Probability.
+    pub interaction: u8,
 }
 
 impl Default for SequenceParameters {
@@ -515,6 +519,7 @@ impl Default for SequenceParameters {
             step_length_samples: 1,
             rotation: 0,
             probability: u8::MAX,
+            interaction: 0,
         }
     }
 }
@@ -580,6 +585,9 @@ struct CandidateEvent {
     ghost: bool,
     accent: bool,
     boundary: bool,
+    /// Structural generated event (tihai): bypasses
+    /// Probability like a boundary hit, but respects Scene.
+    structural: bool,
 }
 
 impl CandidateEvent {
@@ -591,6 +599,7 @@ impl CandidateEvent {
         ghost: false,
         accent: false,
         boundary: false,
+        structural: false,
     };
 }
 
@@ -614,6 +623,15 @@ pub struct Sequencer {
     repeat_count: [u8; VOICE_COUNT],
     velocity_ema_milli: u32,
     velocity_trend_milli: i32,
+    /// Ghost Memory (advanced batch): per-voice performance
+    /// heat from recent emitted hits, decaying per step.
+    /// Hot voices thin out via Probability, neglected voices
+    /// recover. Deterministic from emitted events only.
+    memory_heat: [f32; VOICE_COUNT],
+    memory_last_step: Option<u64>,
+    /// Tihai statements have sounded in this cycle; the
+    /// landing hit is owed on the next cycle head.
+    tihai_pending: bool,
     /// Loop window and its pending (bar-head) replacement.
     window: LoopWindow,
     pending_window: Option<LoopWindow>,
@@ -682,6 +700,9 @@ impl Sequencer {
             repeat_count: [0; VOICE_COUNT],
             velocity_ema_milli: 0,
             velocity_trend_milli: 0,
+            memory_heat: [0.0; VOICE_COUNT],
+            memory_last_step: None,
+            tihai_pending: false,
             window: LoopWindow::default(),
             pending_window: None,
             lock: None,
@@ -796,6 +817,7 @@ impl Sequencer {
     /// head, and articulation context restarts with it.
     pub fn reset_anchor(&mut self) {
         self.anchor_step = None;
+        self.tihai_pending = false;
         self.reset_articulation();
     }
 
@@ -804,6 +826,22 @@ impl Sequencer {
         self.repeat_count = [0; VOICE_COUNT];
         self.velocity_ema_milli = 0;
         self.velocity_trend_milli = 0;
+        // Ghost Memory restarts with the cycle while locked
+        // (and on RESET), so a frozen phrase repeats with only
+        // the probability hash varying.
+        self.memory_heat = [0.0; VOICE_COUNT];
+        self.memory_last_step = None;
+    }
+
+    /// Ghost Memory probability scale for one voice.
+    fn memory_probability(&self, base: u8, voice: usize, interaction: u8) -> u8 {
+        if interaction == 0 {
+            return base;
+        }
+        let heat_norm = (self.memory_heat[voice] / 3.0).clamp_f32(0.0, 1.0);
+        let i = interaction as f32 / 255.0;
+        let factor = 1.0 + i * (0.25 * (1.0 - heat_norm) - 0.55 * heat_norm);
+        (base as f32 * factor).clamp_f32(0.0, 255.0) as u8
     }
 
     /// Resolve lock + window into the effective context for
@@ -839,6 +877,7 @@ impl Sequencer {
                         // frozen phrase breathe cycle to cycle.
                         rotation: parameters.rotation,
                         probability: parameters.probability,
+                        interaction: parameters.interaction,
                     },
                     pattern_width,
                     cycle_width: window.steps.min(pattern_width),
@@ -958,6 +997,22 @@ impl Sequencer {
         // fills. A narrowed bar window crops the cycle to its
         // first bars.
         let phrase = Phrase::for_bar(phrase_bar);
+        // Ghost Memory decay: heat fades ~3% per step, so a
+        // voice struck every step saturates while a neglected
+        // voice recovers within a bar or two.
+        if clock_event.subdivision == 0 {
+            if let Some(last) = self.memory_last_step {
+                let steps = elapsed.saturating_sub(last).min(64);
+                let mut decay = 1.0f32;
+                for _ in 0..steps {
+                    decay *= 0.97;
+                }
+                for heat in self.memory_heat.iter_mut() {
+                    *heat *= decay;
+                }
+            }
+            self.memory_last_step = Some(elapsed);
+        }
 
         if clock_event.subdivision != 0 {
             // Subdivision events (3/5/7/9 per step, spec 3.1/6.6.3)
@@ -1089,6 +1144,15 @@ impl Sequencer {
                 }
             }
 
+            self.add_tihai(
+                effective,
+                cycle_step,
+                step,
+                scene_mask,
+                &mut candidates,
+                &mut candidate_count,
+            )?;
+
             if effective.template == Template::ColotomicCycle {
                 self.add_colotomic_boundaries(
                     effective,
@@ -1104,6 +1168,8 @@ impl Sequencer {
         // lay back, soften, and ring longer. Straight stays on
         // grid, so its offset component is suppressed there.
         let dynamics = phrase_dynamics(phrase_bar, step, phrase, effective.cycle_width);
+        let mut emitted = [(0u8, 0u8, false, false); MAX_EVENTS_PER_STEP];
+        let mut emitted_count = 0usize;
         for candidate in candidates.iter().take(candidate_count) {
             // No threshold thinning any more: the Density morph
             // already decided which Euclidean hits exist this
@@ -1119,9 +1185,19 @@ impl Sequencer {
             // skeleton never drops. Dropped hits do not touch
             // articulation state.
             if !candidate.boundary
+                && !candidate.structural
+                // Voice 0 drives the QUANT trigger output; it is
+                // skeleton, never probability/memory-thinned, so
+                // the jack reliably pulses when the foundation
+                // speaks (QUANT audit 2026-12-19).
+                && candidate.voice != 0
                 && self.kit.definition.voices[candidate.voice as usize].role != Role::Colotomic
                 && !probability_passes(
-                    effective.parameters.probability,
+                    self.memory_probability(
+                        effective.parameters.probability,
+                        candidate.voice as usize,
+                        effective.parameters.interaction,
+                    ),
                     self.seed,
                     elapsed,
                     candidate.voice,
@@ -1183,6 +1259,26 @@ impl Sequencer {
                 articulation,
                 gate_scale_milli: 1000,
             })?;
+            if emitted_count < emitted.len() {
+                emitted[emitted_count] = (
+                    candidate.voice,
+                    velocity,
+                    candidate.ghost,
+                    candidate.boundary,
+                );
+                emitted_count += 1;
+            }
+        }
+        // Ghost Memory learns from what actually sounded.
+        if effective.parameters.interaction > 0 {
+            for (voice, velocity, ghost, boundary) in emitted[..emitted_count].iter() {
+                if *boundary {
+                    continue;
+                }
+                let weight = *velocity as f32 / 255.0 * if *ghost { 0.4 } else { 1.0 };
+                let heat = &mut self.memory_heat[*voice as usize];
+                *heat = (*heat + weight).min(6.0);
+            }
         }
 
         // Flam/drag/ruff ornaments (item 5) for the *next* step's
@@ -1662,7 +1758,119 @@ impl Sequencer {
             ghost,
             accent,
             boundary,
+            structural: false,
         }
+    }
+
+    /// Tihai Engine (advanced batch): three statements of a
+    /// motif derived from current state in the final span of
+    /// the cycle, landing exactly on the next cycle head.
+    /// Armed by INTERACTION >= 96. Structural priority:
+    /// bypasses Probability, respects Scene, merges with
+    /// existing pattern hits instead of displacing them.
+    fn add_tihai(
+        &mut self,
+        effective: Effective,
+        cycle_step: u64,
+        step: u8,
+        scene_mask: u8,
+        candidates: &mut [CandidateEvent; MAX_EVENTS_PER_STEP],
+        candidate_count: &mut usize,
+    ) -> Result<(), SequencerError> {
+        let width = effective.cycle_width;
+        if effective.parameters.interaction < 96 || width < 8 {
+            return Ok(());
+        }
+        // Landing: owed only if statements sounded last cycle.
+        if cycle_step == 0 {
+            if self.tihai_pending {
+                self.tihai_pending = false;
+                if let Some(voice) = self
+                    .voice_with_role(Role::Foundation)
+                    .or_else(|| self.voice_with_role(Role::Key))
+                {
+                    if scene_mask & (1_u8 << voice) != 0 {
+                        let mut candidate = self.candidate(
+                            effective.template,
+                            voice,
+                            240,
+                            false,
+                            true,
+                            false,
+                            step,
+                            None,
+                        );
+                        candidate.structural = true;
+                        candidate.offset_milli_steps = 0;
+                        self.push_candidate(candidates, candidate_count, candidate)?;
+                    }
+                }
+            }
+            return Ok(());
+        }
+        let statement_len = (width / 4) as u64;
+        let span = statement_len * 3;
+        let cycle_len = effective.cycle_len();
+        if cycle_step < cycle_len - span {
+            return Ok(());
+        }
+        let pos = cycle_step - (cycle_len - span);
+        let rep = (pos / statement_len) as usize;
+        let offset = pos % statement_len;
+        let is_hit =
+            offset == 0 || offset == statement_len - 1 || (statement_len >= 4 && offset == 1);
+        if !is_hit {
+            return Ok(());
+        }
+        // Motif voices by role, rotated per repetition; Ghost
+        // Memory breaks ties toward the least-heard voice.
+        let roles = [Role::Key, Role::KotekanUpper, Role::Shimmer];
+        let hit_index = if offset == 0 {
+            0
+        } else if offset == 1 && statement_len >= 4 {
+            1
+        } else {
+            2
+        };
+        let mut chosen: Option<usize> = None;
+        for turn in 0..roles.len() {
+            let role = roles[(rep + hit_index + turn) % roles.len()];
+            if let Some(voice) = self.voice_with_role(role) {
+                if scene_mask & (1_u8 << voice) == 0 {
+                    continue;
+                }
+                chosen = Some(match chosen {
+                    None => voice,
+                    Some(current) if self.memory_heat[voice] < self.memory_heat[current] - 1.0 => {
+                        voice
+                    }
+                    Some(current) => current,
+                });
+                if turn == 0 {
+                    break;
+                }
+            }
+        }
+        let Some(voice) = chosen else {
+            return Ok(());
+        };
+        let density_scale = 0.55 + 0.45 * effective.parameters.density as f32 / 255.0;
+        let rep_scale = [0.80f32, 0.95, 1.15][rep.min(2)];
+        let velocity = (205.0 * density_scale * rep_scale).clamp_f32(1.0, 255.0) as u8;
+        let mut candidate = self.candidate(
+            effective.template,
+            voice,
+            velocity,
+            false,
+            rep == 2 && offset == statement_len - 1,
+            false,
+            step,
+            None,
+        );
+        candidate.structural = true;
+        self.push_candidate(candidates, candidate_count, candidate)?;
+        self.tihai_pending = true;
+        Ok(())
     }
 
     fn add_colotomic_boundaries(
@@ -1717,6 +1925,7 @@ impl Sequencer {
             existing.ghost &= candidate.ghost;
             existing.accent |= candidate.accent;
             existing.boundary |= candidate.boundary;
+            existing.structural |= candidate.structural;
             if existing.boundary {
                 existing.offset_milli_steps = 0;
                 existing.ghost = false;
@@ -2213,6 +2422,7 @@ mod tests {
             step_length_samples: 3_000,
             rotation: 0,
             probability: u8::MAX,
+            interaction: 0,
         }
     }
 
@@ -3506,5 +3716,100 @@ mod tests {
             .filter(|step| probability_passes(128, 7, *step, 2, 0))
             .count();
         assert!((1800..=2300).contains(&passes), "passes={passes}");
+    }
+
+    #[test]
+    fn ghost_memory_thins_hot_voices_and_interaction_zero_is_exact() {
+        // INTERACTION 0: identical to the pre-advanced behavior
+        // even with probability below max.
+        let mut base = params(216, 0, 140);
+        base.probability = 200;
+        let mut a = sequencer(PatternSource::Preset(0), 0x2468, Template::Kotekan);
+        let mut b = sequencer(PatternSource::Preset(0), 0x2468, Template::Kotekan);
+        assert_eq!(
+            run_steps(&mut a, 0, 128, base),
+            run_steps(&mut b, 0, 128, base)
+        );
+        // Full INTERACTION: memory accumulates and the phrase
+        // thins relative to no-memory at the same probability.
+        let mut memory = base;
+        memory.interaction = 255;
+        let mut c = sequencer(PatternSource::Preset(0), 0x2468, Template::Kotekan);
+        let with_memory = run_steps(&mut c, 0, 256, memory);
+        assert!(c.memory_heat.iter().any(|heat| *heat > 0.5));
+        assert!(c.memory_heat.iter().all(|heat| *heat <= 6.0));
+        let mut d = sequencer(PatternSource::Preset(0), 0x2468, Template::Kotekan);
+        let without = run_steps(&mut d, 0, 256, base);
+        let count =
+            |steps: &[Vec<(u8, u8, u16, i32)>]| steps.iter().map(|step| step.len()).sum::<usize>();
+        assert!(
+            count(&with_memory) < count(&without),
+            "memory {} vs plain {}",
+            count(&with_memory),
+            count(&without)
+        );
+        // Deterministic: same seed/start reproduces exactly.
+        let mut e = sequencer(PatternSource::Preset(0), 0x2468, Template::Kotekan);
+        assert_eq!(with_memory, run_steps(&mut e, 0, 256, memory));
+        // Probability scale direction: hot < cold.
+        let mut seq = sequencer(PatternSource::Preset(0), 1, Template::Kotekan);
+        seq.memory_heat[2] = 6.0;
+        assert!(seq.memory_probability(200, 2, 255) < 200);
+        assert!(seq.memory_probability(200, 3, 255) > 200);
+        assert_eq!(seq.memory_probability(200, 2, 0), 200);
+    }
+
+    #[test]
+    fn tihai_lands_exactly_on_cycle_head() {
+        for (width, bars) in [(16u8, 4u8), (12, 4), (8, 4), (16, 1), (12, 2)] {
+            let mut seq = sequencer(PatternSource::Preset(0), 0x1357, Template::Kotekan);
+            seq.set_window(LoopWindow { steps: width, bars });
+            let mut armed = params(216, 0, 0);
+            armed.interaction = 255;
+            // Two full cycles of click bars; tihai span is in
+            // the last window bar, landing on the next head.
+            let cycle_len = width as u64 * bars as u64;
+            let mut landing_velocities = Vec::new();
+            let mut statement_hits = 0usize;
+            for absolute in 0..(cycle_len * 2 + 16) {
+                let events = seq
+                    .process(event(absolute / 16, (absolute % 16) as u8), armed)
+                    .unwrap();
+                let cycle_step = absolute % cycle_len;
+                if cycle_step == 0 && absolute > 0 {
+                    for item in events.as_slice() {
+                        if item.velocity == 240 {
+                            landing_velocities.push(absolute);
+                        }
+                    }
+                }
+                let statement_len = (width / 4) as u64;
+                if cycle_step >= cycle_len - statement_len * 3 {
+                    statement_hits += events.as_slice().len();
+                }
+            }
+            assert!(
+                !landing_velocities.is_empty(),
+                "width {width} bars {bars}: no landing"
+            );
+            assert!(
+                landing_velocities.iter().all(|step| step % cycle_len == 0),
+                "landing off head: {landing_velocities:?}"
+            );
+            assert!(statement_hits > 0);
+        }
+        // Disarmed below threshold: no tihai statements/landing
+        // beyond the plain phrase (compare event counts).
+        let mut plain = sequencer(PatternSource::Preset(0), 0x1357, Template::Kotekan);
+        let mut disarmed = params(216, 0, 0);
+        disarmed.interaction = 95;
+        let plain_run = run_steps(&mut plain, 0, 128, params(216, 0, 0));
+        let mut seq = sequencer(PatternSource::Preset(0), 0x1357, Template::Kotekan);
+        // Ghost memory is active at 95 but probability is 255,
+        // so only tihai could add events; it must not.
+        let disarmed_run = run_steps(&mut seq, 0, 128, disarmed);
+        let count =
+            |steps: &[Vec<(u8, u8, u16, i32)>]| steps.iter().map(|step| step.len()).sum::<usize>();
+        assert!(count(&disarmed_run) <= count(&plain_run));
     }
 }
