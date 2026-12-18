@@ -64,9 +64,9 @@ make flash-dfu-groovebox   # flash groovebox firmware via DFU
 
 A prebuilt groovebox image for the Daisy Patch SM is committed at the
 repository root: [`kotekan-groovebox.bin`](kotekan-groovebox.bin)
-(113,344 bytes, built 2026-12-18 with the `groovebox` feature only;
+(115,656 bytes, built 2026-12-19 with the `groovebox` feature only;
 SHA-256
-`44ba6d918a09ca82ce9469f8aacf39fd36bc9a1decd7ce3f9869088996255b99`).
+`d1e1e4795490f2e320e0f7d93cc90042d1f12308ad7f991966c5ca3c017079b7`).
 Hardware rounds 7-8: owner recordings showed DMA-buffer
 repeats from audio ISR overrun (round 6: 72% of energy in
 500-1000 Hz; round 7 half-rate engine: 27%, repeats mostly
@@ -100,6 +100,19 @@ a C1 rational curve; modal Nyquist fade squared for less
 quarter-rate alias harshness; Catmull-Rom upsampling
 replaced with 4x polyphase windowed-sinc (images
 -29..-14 dBc -> roughly -60 dBc).
+Round 12 (character peakiness): owner feedback that the six
+voices read as one sound at six pitches with no depth. Each
+voice now has its own filter cutoff/resonance, shell size,
+modal stretch/damping, excitation noise, string share, strike
+position, pitch individuality (cents), and front-back depth
+(sub-ms delay + level); kit characters are more extreme
+(resonant fixed filters Q 1.25-2.0, wider stretch/damping/
+noise/decay ranges, alternating modal partial emphasis).
+Width knob: typical settings unchanged, top third is extreme
+(hard edge panning, side level x3.4, stretched delays) while
+the mid signal never changes, so mono stays compatible.
+Demos: kotekan-all-kits-v4 / kotekan-groove-v5 /
+kotekan-width-sweep (2026-12-19).
 Flash it to internal flash at `0x08000000`, e.g. via DFU:
 `dfu-util -a 0 -s 0x08000000:leave -D kotekan-groovebox.bin -d ,0483:df11`,
 or rebuild and flash in one step with `make flash-groovebox` /

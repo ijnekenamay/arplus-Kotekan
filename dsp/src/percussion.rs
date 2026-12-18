@@ -23,8 +23,12 @@ fn sr_alpha(alpha_ref: f32, sample_rate: f32) -> f32 {
 }
 const BODY_MODE_COUNT: usize = 3;
 const BODY_MODE_RATIOS: [f32; BODY_MODE_COUNT] = [1.0, 1.83, 3.10];
-const BODY_MODE_WEIGHTS: [f32; BODY_MODE_COUNT] = [1.0, 0.40, 0.18];
-const MODE_WEIGHTS: [f32; MAX_MODES] = [0.82, 0.58, 0.55, 0.46, 0.32, 0.24];
+const BODY_MODE_WEIGHTS: [f32; BODY_MODE_COUNT] = [1.0, 0.50, 0.24];
+/// Alternating emphasis (character-peakiness batch): partials
+/// 1/3/5 stand proud of 2/4/6, a formant-like comb that gives
+/// each voice a recognisable spectral fingerprint instead of a
+/// smooth generic decay slope.
+const MODE_WEIGHTS: [f32; MAX_MODES] = [0.86, 0.42, 0.55, 0.30, 0.34, 0.16];
 /// Impulse-response peak of one modal mode before `MODE_WEIGHTS` and strike
 /// coupling. Chosen so the modal bank sits within a few dB of the KS string
 /// instead of ~30 dB below it (batch 4 measurements in AGENT_NOTES).
@@ -32,7 +36,7 @@ const MODAL_PEAK: f32 = 0.4;
 /// Steady-state resonance gain of one body mode before `BODY_MODE_WEIGHTS`
 /// and the voice's body amount. Peak-normalized, so the body balance no
 /// longer depends on pitch (previously ~32x at 95 Hz, ~3x at 960 Hz).
-const BODY_PEAK_GAIN: f32 = 1.8;
+const BODY_PEAK_GAIN: f32 = 1.95;
 /// Gate-off hand mute (spec 4.3.3): output fades over this many seconds
 /// while the internal resonance is damped to rest over
 /// `MUTE_DAMP_SECONDS`, instead of the previous one-sample zeroing that

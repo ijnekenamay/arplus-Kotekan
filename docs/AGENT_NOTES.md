@@ -837,3 +837,47 @@ three recommended parameters as a separate batch.
   windowed-sinc (audit: images -29..-14 dBc at 5-8 kHz;
   sinc ~-60 dBc, ~32 MAC/frame). Bin 113,344 B SHA-256
   44ba6d918a09ca82ce9469f8aacf39fd36bc9a1decd7ce3f9869088996255b99.
+
+- Character peakiness + extreme width (2026-12-19): owner
+  feedback voices too similar / no depth; width max should be
+  extreme. VOICE_SPREAD expanded from (decay,material,body)
+  to 12 axes (filter, resonance, body_freq, stretch, damping,
+  noise, string, detune_cents, position) scaled by per-kit
+  voice_spread (Metal 1.0, Wood 1.8, Taiko 1.5, Skin 1.9,
+  Tabla 1.6); kotekan pair opposite on nearly every axis.
+  Front-back depth: per-voice delay ring (0.05-0.70 ms) +
+  level in pan gains; sleep checks delay tails. Kit tables
+  peakier: filter Q Metal 1.25/Wood 1.8/Taiko 1.35/Skin 2.0/
+  Tabla 1.45, cutoffs 8500/4200/2600/3800/5200, stretch
+  2.35/0.55/0.70/0.38/0.18, damping 0.30/1.65/1.35/0.62/0.68,
+  decay ranges widened, velocity-brightness widened, modal
+  weights alternating [0.86,0.42,0.55,0.30,0.34,0.16], body
+  weights [1,0.50,0.24] peak 1.95, BUS_RETURN_GAIN 1.15.
+  Width curve: <=0.65 pan scale width/0.65 (1.0 at demo 0.65),
+  side width*0.7 as before; above, pan scale 1+t^2*1.2 (pair
+  hard-panned), side 0.455+t^2*1.1 (x3.4 at max), side/depth
+  delays stretch; mid unchanged = mono-compatible. set_width
+  deadband + routing dirty (pan gains width-scaled).
+  Measurements (quarter rate, demo macros, solo vel 255):
+  decay spread ratio per kit 4.83/3.71/3.62/4.17/4.23 ->
+  6.00/5.50/4.39/6.86/6.40; kotekan-pair centroid ratio
+  1.34/1.26/1.14/1.37/1.37 -> 1.19/1.78/1.62/2.46/2.28.
+  Test adaptations: solo peak bound 0.30->0.34, Metal solo
+  0.21->0.25, low RMS 0.0047->0.0052, worst peak 0.71->0.78
+  (width-max side exaggeration, asymptote 0.90), max_jump
+  0.042->0.050 (full-rate measure; hardware quarter+sinc),
+  ghost ratio bound 0.36->0.40 (velocity brightness widened),
+  tune test ratio-based (detune individuality). New test
+  voices_are_individuals_and_width_max_is_extreme.
+  Demos (real controller, quarter engine, -1 dBFS):
+  kotekan-all-kits-v4-2026-12-19.wav (42 s, 907 triggers,
+  peak 0.222), kotekan-groove-v5-2026-12-19.wav (18 s, 285
+  triggers, peak 0.203), kotekan-width-sweep-2026-12-19.wav
+  (26 s, width 0/0.5/1.0 per 4 bars, 432 triggers, peak
+  0.323). Tests dsp 116+doc2, control 117, groovebox 161,
+  clippy lib -D warnings clean (test-target clippy has
+  pre-existing warnings), fmt clean, load 115,652/122,880
+  headroom 7,228, stack gate OK, legacy builds. Bin 115,656 B
+  SHA-256 d1e1e4795490f2e320e0f7d93cc90042d1f12308ad7f991966c5ca3c017079b7.
+  Hardware retest pending: voice individuality/depth, width
+  max extremity vs phaseyness, level/distortion unchanged.

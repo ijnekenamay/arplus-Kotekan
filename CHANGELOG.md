@@ -6,6 +6,19 @@ backwards compatibility.
 
 ## Unreleased
 
+* Kotekan: character peakiness + extreme width (2026-12-19) —
+  owner feedback: voices too similar, no depth. Per-voice
+  spread now covers filter cutoff/resonance, shell size, modal
+  stretch/damping, excitation noise, string share, strike
+  position, and pitch individuality; front-back depth via
+  per-voice sub-ms delay + level. Kit characters pushed
+  peakier (fixed filter Q 1.25-2.0 with per-voice resonance
+  spread, wider stretch/damping/noise/decay/velocity-brightness
+  ranges, alternating modal partial emphasis, stronger body
+  modes). Width knob top third is extreme (edge panning, side
+  x3.4, stretched delays); <=0.65 unchanged, mono-compatible.
+  New `kotekan-groovebox.bin` (115,656 bytes).
+
 * Kotekan: hardware round 11 gain/distortion — owner asked
   for still more level, slight distortion remaining. Mix
   gain 1.875 -> 2.65 and kit limiter knee 0.45 -> 0.64
