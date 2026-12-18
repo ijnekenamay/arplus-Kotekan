@@ -6,7 +6,6 @@
 use arplus_dsp::kit::{KitEngine, MacroValues, METAL_KIT, VOICE_COUNT};
 use arplus_dsp::{MemoryManager, Random};
 use cortex_m_rt::entry;
-use daisy::hal::prelude::*;
 use daisy::pac::DWT;
 
 use defmt_rtt as _;

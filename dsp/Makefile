@@ -13,7 +13,7 @@ format:
 
 .PHONY: clippy
 clippy:
-	$(CARGO) clippy --all
+	$(CARGO) clippy --all -- -D warnings
 
 .PHONY: test
 test:

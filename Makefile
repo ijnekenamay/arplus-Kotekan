@@ -59,3 +59,15 @@ manual/user:
 .PHONY: manual/build
 manual/build:
 	make -C manual/build
+
+.PHONY: test-groovebox
+test-groovebox:
+	make -C control test-groovebox
+
+.PHONY: build-firmware
+build-firmware:
+	make -C firmware build
+
+.PHONY: check-groovebox-size
+check-groovebox-size:
+	make -C firmware check-groovebox-size

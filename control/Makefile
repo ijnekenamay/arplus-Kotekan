@@ -13,7 +13,7 @@ format:
 
 .PHONY: clippy
 clippy:
-	$(CARGO) clippy --all
+	$(CARGO) clippy --all -- -D warnings
 
 .PHONY: test
 test:
@@ -26,3 +26,7 @@ update:
 .PHONY: clean
 clean:
 	$(CARGO) clean
+
+.PHONY: test-groovebox
+test-groovebox:
+	$(CARGO) test --features groovebox
