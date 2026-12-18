@@ -161,7 +161,13 @@ mod app {
 
     #[cfg(feature = "groovebox")]
     impl GrooveboxAudio {
-        fn enqueue(&mut self, output: &GrooveboxControlOutput) {
+        /// Apply kit/tuning/macros/width from a control output.
+        /// Split from trigger enqueue so a backlog of queued
+        /// outputs applies state only once (from the newest):
+        /// each setter can re-run routing (~65-90k cycles on
+        /// hardware), and draining up to 8 queued outputs with
+        /// full setter chains amplified audio-ISR overrun.
+        fn apply_state(&mut self, output: &GrooveboxControlOutput) {
             // Culture/scale selection (spec 4.4.5): idle voices adopt
             // the new kit/tuning at once; ringing voices ring out
             // with their struck personality inside the engine, and
@@ -178,6 +184,9 @@ mod app {
             if self.engine.set_width(output.width).is_err() {
                 defmt::error!("Failed to update groovebox width");
             }
+        }
+
+        fn enqueue_triggers(&mut self, output: &GrooveboxControlOutput) {
             for trigger in output.triggers.iter().take(output.trigger_count as usize) {
                 if self.pending_len == self.pending.len() {
                     defmt::error!("Groovebox audio trigger queue overflow");
@@ -247,7 +256,14 @@ mod app {
                         defmt::error!("Failed to trigger scheduled groovebox voice");
                     }
                 }
-                if input_connected {
+                // The probe detector starts in the "not detected"
+                // state and needs ~32 blocks to lock onto the
+                // probe sequence on an unpatched input; injecting
+                // before that rings voice 0 with the probe square
+                // wave at boot (and stale RX halves under overrun
+                // can re-trigger misdetection). Only inject after
+                // the first half second.
+                if input_connected && self.sample_cursor > (SAMPLE_RATE / 2) as u64 {
                     self.engine.inject_external_excitation(sample.0);
                 }
                 *sample = self.engine.next_sample();
@@ -768,9 +784,16 @@ mod app {
         #[cfg(feature = "groovebox")]
         let _ = queue_utils::dequeue_last(dsp_attributes_consumer);
         #[cfg(feature = "groovebox")]
-        while let Some(output) = groovebox_audio_endpoint.output_consumer.dequeue() {
-            if let Some(audio) = dsp.as_deref_mut() {
-                audio.enqueue(&output);
+        {
+            let mut latest_output = None;
+            while let Some(output) = groovebox_audio_endpoint.output_consumer.dequeue() {
+                if let Some(audio) = dsp.as_deref_mut() {
+                    audio.enqueue_triggers(&output);
+                }
+                latest_output = Some(output);
+            }
+            if let (Some(audio), Some(output)) = (dsp.as_deref_mut(), latest_output.as_ref()) {
+                audio.apply_state(output);
             }
         }
 

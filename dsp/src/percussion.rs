@@ -834,12 +834,18 @@ impl<const MODES: usize> Percussion<MODES> {
             0.011 * parameters.noise * libm::sqrtf(amplitude_scale) * articulation.attack;
         let noise_clamp = (0.018 * parameters.noise).clamp_f32(0.006, 0.036);
         let mut noise_lp = 0.0;
+        // Recursive envelope instead of expf per sample: a trigger
+        // fills up to 256 noise samples inside the audio
+        // interrupt, and 256 libm expf calls were a measurable
+        // slice of the block budget on hardware.
+        let envelope_step = libm::expf(-1.0 / (0.0011 * self.sample_rate));
+        let mut envelope = 1.0;
         for index in 0..noise_length {
             let noise = bounded_normal(random)?;
             noise_lp += 0.18 * (noise - noise_lp);
-            let envelope = libm::expf(-(index as f32) / (0.0011 * self.sample_rate));
             self.mechanical_noise[index] =
                 ((noise - noise_lp) * envelope * noise_level).clamp_f32(-noise_clamp, noise_clamp);
+            envelope *= envelope_step;
         }
         self.mechanical_noise_index = 0;
         self.mechanical_noise_remaining = noise_length;
@@ -891,27 +897,37 @@ impl<const MODES: usize> Percussion<MODES> {
             // `set_decay`/`set_body_amount`, which the caller applies
             // right after this, so a decay/body-only macro move does
             // not need the full reconfiguration either.
-            let unchanged = cached.size == parameters.size
-                && cached.pitch_hz == parameters.pitch_hz
-                && cached.material == parameters.material
-                && cached.strike == parameters.strike
-                && cached.strike_position == parameters.strike_position
-                && cached.glide == parameters.glide
-                && cached.ombak == parameters.ombak
-                && cached.stretch == parameters.stretch
-                && cached.damping == parameters.damping
-                && cached.harmonic == parameters.harmonic
-                && cached.noise == parameters.noise
-                && cached.jitter == parameters.jitter
-                && cached.tension == parameters.tension
-                && cached.decay_scale == parameters.decay_scale
-                && cached.body_decay_scale == parameters.body_decay_scale
-                && cached.filter_cutoff_hz == parameters.filter_cutoff_hz
-                && cached.filter_q == parameters.filter_q
-                && cached_tune == tune_semitones
-                && cached_offset == mode_ratio_offset;
+            // Tolerances, not exact equality: exact comparison
+            // made any macro jitter that crossed the engine
+            // deadband pay a full ~84-libm-call reconfiguration
+            // per idle voice in the audio interrupt. The cache is
+            // intentionally not refreshed on a tolerated match,
+            // so slow travel accumulates against it and eventually
+            // reconfigures.
+            let close = |a: f32, b: f32| (a - b).abs() < 0.01;
+            let unchanged = close(cached.size, parameters.size)
+                && (cached.pitch_hz == parameters.pitch_hz
+                    || (cached.pitch_hz > 0.0
+                        && parameters.pitch_hz > 0.0
+                        && (parameters.pitch_hz / cached.pitch_hz - 1.0).abs() < 0.003))
+                && close(cached.material, parameters.material)
+                && close(cached.strike, parameters.strike)
+                && close(cached.strike_position, parameters.strike_position)
+                && close(cached.glide, parameters.glide)
+                && close(cached.ombak, parameters.ombak)
+                && close(cached.stretch, parameters.stretch)
+                && close(cached.damping, parameters.damping)
+                && close(cached.harmonic, parameters.harmonic)
+                && close(cached.noise, parameters.noise)
+                && close(cached.jitter, parameters.jitter)
+                && close(cached.tension, parameters.tension)
+                && close(cached.decay_scale, parameters.decay_scale)
+                && close(cached.body_decay_scale, parameters.body_decay_scale)
+                && (cached.filter_cutoff_hz - parameters.filter_cutoff_hz).abs() < 1.0
+                && close(cached.filter_q, parameters.filter_q)
+                && (cached_tune - tune_semitones).abs() < 0.05
+                && close(cached_offset, mode_ratio_offset);
             if unchanged {
-                self.idle_config = Some(config);
                 return;
             }
         }

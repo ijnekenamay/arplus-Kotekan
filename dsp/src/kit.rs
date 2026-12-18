@@ -941,7 +941,12 @@ impl MacroValues {
     /// Skipped values are not stored, so slow drift accumulates
     /// against the stored values and crosses the deadband.
     fn approx_eq(self, other: Self) -> bool {
-        const DEADBAND: f32 = 1.0 / 2048.0;
+        // Wide enough that pot/CV jitter at the 1 kHz republication
+        // rate does not re-run routing (~65-90k cycles on
+        // hardware) constantly; voice parameters slew per sample,
+        // so steps of this size are inaudible. Skipped values are
+        // not stored, so real travel still accumulates across it.
+        const DEADBAND: f32 = 1.0 / 256.0;
         (self.tune - other.tune).abs() < DEADBAND
             && (self.material - other.material).abs() < DEADBAND
             && (self.strike - other.strike).abs() < DEADBAND

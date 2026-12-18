@@ -601,15 +601,27 @@ three recommended parameters as a separate batch.
   S0CR/S1CR EN bit; SAI1 0x4001_5800 CHA/CHB CR1 SAIEN bit 16),
   fault flashes slowed to ~100 ms. update_buffer no longer
   panics on DMA Err (spurious IRQ skips one clamped block).
-- [fact] New bins: kotekan-groovebox.bin 109,200 B, SHA-256
-  5cb9baba2b6ffd8f8ab76d93efbd2bb70e60dffe093b8f8d7f7d474cd1d9ea50;
-  kotekan-diag-muted.bin 109,064 B (groovebox,diag-muted: output
+- [fact] New bins: kotekan-groovebox.bin 109,592 B, SHA-256
+  212a35aa98aebd19a40a5cd52bfb2150807b6006e10863eb1c25c79e46cd8935;
+  kotekan-diag-muted.bin 109,448 B (groovebox,diag-muted: output
   hard-muted, control/LED/clock alive), SHA-256
-  26c94b0b4c7cdb2a32ea51e0b407db90a595ec8aa51e639933ebd0f47e291a0b.
-  SP 0x2001f410 both. Load size 109,196 / 122,880.
+  74f4d2670194ab841ce12753411d54826ec2968376858f9199f8cb1495b99cda.
+  SP 0x2001f410 both. Load size 109,556 / 122,880.
 - [fact] Retest: volume fully down first. Expected: USER LED on
   at power-up, version blink, panel pattern preview without
   click, silence for ~0.5 s then fade-in, click into TRIG
   (PPQN 4) starts sequencer. If panel still dead, try
   diag-muted to split audio vs control; note USER LED pattern
   (solid / 2-flash panic / 3-flash HardFault, now ~100 ms).
+- [fact] CPU audit (disassembly) estimated steady-state process()
+  alone at opt-z at 100-140% of the 321k-cycle block budget
+  (ModalMode::tick outlined, 57 calls/sample; routing 65-90k
+  cycles, run 2-3x on first enqueue; trigger 35-50k cycles,
+  dominated by 256 expf+RNG noise samples; drain-all queue
+  amplification; probe-injection feedback keeping voice 0
+  excited when RX halves go stale). Additional mitigations in
+  the same fix: queued outputs coalesce state application to
+  the newest only, macro deadband 1/2048 -> 1/256,
+  configure_idle tolerance-based cache, recursive mechanical
+  noise envelope, external excitation suppressed for the first
+  0.5 s until the probe detector locks.

@@ -64,9 +64,9 @@ make flash-dfu-groovebox   # flash groovebox firmware via DFU
 
 A prebuilt groovebox image for the Daisy Patch SM is committed at the
 repository root: [`kotekan-groovebox.bin`](kotekan-groovebox.bin)
-(109,200 bytes, built 2026-12-18 with the `groovebox` feature only;
+(109,592 bytes, built 2026-12-18 with the `groovebox` feature only;
 SHA-256
-`5cb9baba2b6ffd8f8ab76d93efbd2bb70e60dffe093b8f8d7f7d474cd1d9ea50`).
+`212a35aa98aebd19a40a5cd52bfb2150807b6006e10863eb1c25c79e46cd8935`).
 Flash it to internal flash at `0x08000000`, e.g. via DFU:
 `dfu-util -a 0 -s 0x08000000:leave -D kotekan-groovebox.bin -d ,0483:df11`,
 or rebuild and flash in one step with `make flash-groovebox` /
@@ -119,9 +119,9 @@ Test order when a board shows nothing:
 3. `kotekan-groovebox.bin` above. If legacy works but groovebox
    does not, the groovebox image is at fault; note the USER LED
    state (stuck on / double / triple flash) when reporting.
-4. [`kotekan-diag-muted.bin`](kotekan-diag-muted.bin) (109,064
+4. [`kotekan-diag-muted.bin`](kotekan-diag-muted.bin) (109,448
    bytes, SHA-256
-   `26c94b0b4c7cdb2a32ea51e0b407db90a595ec8aa51e639933ebd0f47e291a0b`):
+   `74f4d2670194ab841ce12753411d54826ec2968376858f9199f8cb1495b99cda`):
    groovebox with audio output hard-muted (`diag-muted` feature),
    control/LED/clock alive. If the panel preview and clock work
    here but not in the normal image, the audio path is at fault;

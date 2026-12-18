@@ -17,7 +17,7 @@ backwards compatibility.
   (dropout instead of dead panel), hard output clamp and
   startup mute/fade, panic/HardFault handlers stop DMA/SAI
   before blinking (~100 ms flashes), DMA error no longer
-  panics. New `kotekan-groovebox.bin` (109,200 bytes) and
+  panics. New `kotekan-groovebox.bin` (109,592 bytes) and
   diagnostic `kotekan-diag-muted.bin` (output hard-muted,
   control/LED/clock alive) at the repository root. Turn volume
   fully down before first power-up with any new image.
