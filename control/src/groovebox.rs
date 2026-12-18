@@ -6,14 +6,20 @@ use crate::groovebox_settings::{GrooveboxSettings, RsnxJackMode};
 use crate::inputs::Inputs;
 use crate::parameters::CvAssignment;
 use crate::sequencer::{
-    PatternSource, SequenceEvent, SequenceParameters, Sequencer, Template, MAX_EVENTS_PER_STEP,
-    METAL_SEQUENCER_KIT,
+    max_pocket_offset_samples, PatternSource, SequenceEvent, SequenceParameters, Sequencer,
+    Template, MAX_EVENTS_PER_STEP, METAL_SEQUENCER_KIT,
 };
 
 const SAMPLE_RATE: u32 = 95_586;
 const MAX_TICK_EVENTS: usize = MAX_EVENTS_PER_STEP;
 const DEFAULT_TEMPO_MILLI_BPM: u64 = 120_000;
 const SETTINGS_HOLD_TICKS: usize = 1_000;
+/// Poll horizon margin beyond the grid delay: one control tick plus one
+/// audio block. The audible grid is delayed by exactly the maximum Pocket
+/// offset magnitude (see `max_pocket_offset_samples`); this margin only
+/// makes events be *emitted* earlier so a maximally negative offset still
+/// reaches the audio queue before its sample arrives. It adds no latency.
+const EMISSION_MARGIN_SAMPLES: u64 = (SAMPLE_RATE / 1_000 + 1) as u64 + 64;
 
 const METAL_GROUP: u8 = 0;
 const IRAMA_HALF: u8 = 0;
@@ -104,8 +110,16 @@ pub struct GrooveboxController {
     clock: Option<ClockEngine>,
     sequencer: Option<Sequencer>,
     seed: u32,
+    /// Latest audio sample count injected via `update`. This is the only
+    /// time source: control timing derives from the audio clock, so no
+    /// drift can accumulate between the two.
     sample: u64,
-    sample_remainder: u32,
+    /// Monotonic lookahead horizon last polled; never shrinks, so a tempo
+    /// increase cannot move the horizon backwards.
+    poll_horizon: u64,
+    /// Audible sample of the next voice-0 trigger, for aligning the QUANT
+    /// pulse with the delayed grid instead of the emission tick.
+    quant_due_sample: Option<u64>,
     macros: MacroValues,
     width: f32,
     density: u8,
@@ -155,7 +169,8 @@ impl GrooveboxController {
             sequencer,
             seed: seed as u32,
             sample: 0,
-            sample_remainder: 0,
+            poll_horizon: 0,
+            quant_due_sample: None,
             macros: MacroValues::default(),
             width: 0.5,
             density: u8::MAX,
@@ -185,8 +200,30 @@ impl GrooveboxController {
         }
     }
 
-    pub fn update(&mut self, inputs: &Inputs, cv_assignment: CvAssignment) -> GrooveboxOutput {
+    /// Advance the controller by one control tick.
+    ///
+    /// `audio_sample` is the audio engine's sample counter (samples already
+    /// rendered). It is the single source of truth for control timing: the
+    /// clock, external-pulse timestamps, and scheduled trigger samples all
+    /// live in this domain, so control/audio drift cannot accumulate.
+    ///
+    /// Scheduling uses lookahead so negative Pocket offsets are real: the
+    /// audible grid is delayed by exactly the maximum Pocket offset
+    /// magnitude at the current tempo (`max_pocket_offset_samples`, 8% of a
+    /// step — 955 samples ≈ 10 ms at 120 BPM and this sample rate), and
+    /// clock events are polled that far ahead (plus a small emission
+    /// margin). A trigger therefore sounds at
+    /// `grid + pocket_offset + grid_delay`, never in the past; zero and
+    /// positive offsets keep their exact relative timing, shifted by the
+    /// fixed grid delay.
+    pub fn update(
+        &mut self,
+        inputs: &Inputs,
+        cv_assignment: CvAssignment,
+        audio_sample: u64,
+    ) -> GrooveboxOutput {
         self.tick = self.tick.wrapping_add(1);
+        self.sample = self.sample.max(audio_sample);
         self.update_settings_input(inputs);
         self.update_controls(inputs, cv_assignment);
 
@@ -209,12 +246,27 @@ impl GrooveboxController {
             }
         }
 
-        let mut output = GrooveboxOutput::default();
-        output.macros = self.macros;
-        output.width = self.width;
+        let mut output = GrooveboxOutput {
+            macros: self.macros,
+            width: self.width,
+            ..GrooveboxOutput::default()
+        };
         if let (Some(clock), Some(sequencer)) = (self.clock.as_mut(), self.sequencer.as_ref()) {
+            let tempo = clock
+                .tempo_milli_bpm()
+                .unwrap_or(DEFAULT_TEMPO_MILLI_BPM)
+                .max(1);
+            let step_length_samples =
+                ((SAMPLE_RATE as u64 * 60_000) / (tempo * 4)).clamp(1, u32::MAX as u64) as u32;
+            // Minimum grid delay that makes the most negative Pocket offset
+            // schedulable; polled ahead by the same amount plus the emission
+            // margin so the trigger is emitted before it must sound.
+            let grid_delay = max_pocket_offset_samples(step_length_samples) as u64;
+            self.poll_horizon = self
+                .poll_horizon
+                .max(self.sample + grid_delay + EMISSION_MARGIN_SAMPLES);
             for _ in 0..16 {
-                let event = match clock.poll(self.sample) {
+                let event = match clock.poll_ahead(self.sample, self.poll_horizon) {
                     Ok(Some(event)) => event,
                     Ok(None) => break,
                     Err(_) => {
@@ -235,12 +287,6 @@ impl GrooveboxController {
                     self.last_clock_step = Some(base_step);
                     self.sequence_position = (event.bar, event.step);
                 }
-                let tempo = clock
-                    .tempo_milli_bpm()
-                    .unwrap_or(DEFAULT_TEMPO_MILLI_BPM)
-                    .max(1);
-                let step_length_samples =
-                    ((SAMPLE_RATE as u64 * 60_000) / (tempo * 4)).clamp(1, u32::MAX as u64) as u32;
                 let parameters = SequenceParameters {
                     density: self.density,
                     scene_index: self.scene,
@@ -255,10 +301,19 @@ impl GrooveboxController {
                     parameters,
                     self.macros,
                     self.width,
+                    grid_delay,
+                    &mut self.quant_due_sample,
                 ) {
                     self.fault = true;
                 }
             }
+        }
+
+        // Fire the QUANT pulse when the voice-0 trigger actually sounds on
+        // the delayed grid, not when it was emitted into the lookahead.
+        if self.quant_due_sample.is_some_and(|due| due <= self.sample) {
+            output.quant_trigger = true;
+            self.quant_due_sample = None;
         }
 
         output.led_levels = self.led_levels();
@@ -267,7 +322,6 @@ impl GrooveboxController {
         output.confirming = self.confirm_ticks > 0;
         output.settings_mode = self.settings_mode;
         self.fault = false;
-        self.advance_sample_clock();
         output
     }
 
@@ -462,15 +516,6 @@ impl GrooveboxController {
         }
         levels
     }
-
-    fn advance_sample_clock(&mut self) {
-        self.sample += (SAMPLE_RATE / 1_000) as u64;
-        self.sample_remainder += SAMPLE_RATE % 1_000;
-        if self.sample_remainder >= 1_000 {
-            self.sample += 1;
-            self.sample_remainder -= 1_000;
-        }
-    }
 }
 
 fn push_trigger(
@@ -479,25 +524,33 @@ fn push_trigger(
     event: SequenceEvent,
     macros: MacroValues,
     width: f32,
+    grid_delay: u64,
+    quant_due_sample: &mut Option<u64>,
 ) -> bool {
     let index = output.trigger_count as usize;
     if index >= output.triggers.len() {
         return false;
     }
-    let offset_sample = if event.time_offset_samples < 0 {
-        event_sample.saturating_sub(event.time_offset_samples.unsigned_abs() as u64)
-    } else {
-        event_sample.saturating_add(event.time_offset_samples as u64)
-    };
+    // Audible time = grid + Pocket offset + grid delay. The grid delay is
+    // the maximum negative offset magnitude, so this is never before the
+    // grid sample and negative offsets sound early relative to the delayed
+    // grid by their full amount.
+    let audible_sample =
+        (event_sample as i64 + event.time_offset_samples as i64 + grid_delay as i64).max(0) as u64;
     output.triggers[index] = ScheduledTrigger {
-        sample: offset_sample,
+        sample: audible_sample,
         voice: event.voice,
         velocity: event.velocity,
         macros,
         width,
     };
     output.trigger_count += 1;
-    output.quant_trigger |= event.voice == 0;
+    if event.voice == 0 {
+        *quant_due_sample = Some(match *quant_due_sample {
+            Some(due) => due.min(audible_sample),
+            None => audible_sample,
+        });
+    }
     true
 }
 
@@ -535,6 +588,7 @@ fn map_clock_step(mut event: ClockEvent, offset: u8) -> ClockEvent {
     event
 }
 
+#[allow(clippy::too_many_arguments)]
 fn append_sequence_events(
     sequencer: &Sequencer,
     output: &mut GrooveboxOutput,
@@ -542,12 +596,22 @@ fn append_sequence_events(
     parameters: SequenceParameters,
     macros: MacroValues,
     width: f32,
+    grid_delay: u64,
+    quant_due_sample: &mut Option<u64>,
 ) -> bool {
     let Ok(events) = sequencer.process(event, parameters) else {
         return false;
     };
     for sequence_event in events.as_slice() {
-        if !push_trigger(output, event.sample, *sequence_event, macros, width) {
+        if !push_trigger(
+            output,
+            event.sample,
+            *sequence_event,
+            macros,
+            width,
+            grid_delay,
+            quant_due_sample,
+        ) {
             return false;
         }
     }
@@ -581,18 +645,18 @@ mod tests {
         let mut controller = GrooveboxController::with_settings(1, GrooveboxSettings::default());
         let mut inputs = inputs();
         inputs.apply_input_snapshot(snapshot([0.2; 10], [false; 7]));
-        controller.update(&inputs, CvAssignment::Tonic);
+        controller.update(&inputs, CvAssignment::Tonic, 0);
         assert_eq!(controller.pocket_target, 0.2);
 
         let mut pots = [0.2; 10];
         pots[2] = 0.21;
         inputs.apply_input_snapshot(snapshot(pots, [false; 7]));
-        controller.update(&inputs, CvAssignment::Tonic);
+        controller.update(&inputs, CvAssignment::Tonic, 96);
         assert_eq!(controller.pocket_target, 0.2);
 
         pots[2] = 0.8;
         inputs.apply_input_snapshot(snapshot(pots, [false; 7]));
-        controller.update(&inputs, CvAssignment::Tonic);
+        controller.update(&inputs, CvAssignment::Tonic, 192);
         assert_eq!(controller.pocket_target, 0.8);
         assert!(controller.pocket > 0.2 && controller.pocket < 0.8);
     }
@@ -604,7 +668,7 @@ mod tests {
         let mut buttons = [false; 7];
         buttons[3] = true;
         inputs.apply_input_snapshot(snapshot([0.5; 10], buttons));
-        controller.update(&inputs, CvAssignment::Tonic);
+        controller.update(&inputs, CvAssignment::Tonic, 0);
         assert_eq!(controller.group, 0);
         assert_eq!(controller.pending_group, Some(1));
 
@@ -613,12 +677,23 @@ mod tests {
         let clock = controller.clock.as_mut().unwrap();
         clock.on_tap(first_tap).unwrap();
         clock.on_tap(second_tap).unwrap();
-        controller.sample = second_tap;
         inputs.apply_input_snapshot(snapshot([0.5; 10], [false; 7]));
-        let output = controller.update(&inputs, CvAssignment::Tonic);
+        let output = controller.update(&inputs, CvAssignment::Tonic, second_tap);
 
         assert_eq!(controller.group, 1);
         assert_eq!(controller.pending_group, None);
+        // The bar-head voice-0 trigger sounds one grid delay after the grid
+        // (480 samples at this tempo); QUANT aligns with the audible time,
+        // not with the emission tick.
+        assert!(!output.quant_trigger);
+        let voice0 = output
+            .triggers
+            .iter()
+            .take(output.trigger_count as usize)
+            .find(|trigger| trigger.voice == 0)
+            .expect("voice 0 hits the bar head");
+        assert_eq!(voice0.sample, second_tap + 480);
+        let output = controller.update(&inputs, CvAssignment::Tonic, second_tap + 480);
         assert!(output.quant_trigger);
     }
 
@@ -630,30 +705,26 @@ mod tests {
         let mut initial = snapshot([0.5; 10], [false; 7]);
         initial.gates[1] = true;
         inputs.apply_input_snapshot(initial);
-        controller.update(&inputs, CvAssignment::Tonic);
+        controller.update(&inputs, CvAssignment::Tonic, 0);
 
         let mut group_buttons = [false; 7];
         group_buttons[3] = true;
         inputs.apply_input_snapshot(snapshot([0.5; 10], group_buttons));
-        controller.sample = 1_000;
-        controller.update(&inputs, CvAssignment::Tonic);
+        controller.update(&inputs, CvAssignment::Tonic, 1_000);
         assert_eq!(controller.pending_group, Some(1));
 
         let mut rsnx_buttons = [false; 7];
         rsnx_buttons[1] = true;
         inputs.apply_input_snapshot(snapshot([0.5; 10], rsnx_buttons));
-        controller.sample = 6_000;
-        controller.update(&inputs, CvAssignment::Tonic);
+        controller.update(&inputs, CvAssignment::Tonic, 6_000);
 
         inputs.apply_input_snapshot(snapshot([0.5; 10], [false; 7]));
-        controller.sample = 11_000;
-        controller.update(&inputs, CvAssignment::Tonic);
+        controller.update(&inputs, CvAssignment::Tonic, 11_000);
 
         let mut next_beat = snapshot([0.5; 10], [false; 7]);
         next_beat.gates[1] = true;
         inputs.apply_input_snapshot(next_beat);
-        controller.sample = 12_000;
-        controller.update(&inputs, CvAssignment::Tonic);
+        controller.update(&inputs, CvAssignment::Tonic, 12_000);
 
         assert_eq!(controller.group, 0);
         assert_eq!(controller.pending_group, Some(1));
@@ -666,18 +737,20 @@ mod tests {
         let mut buttons = [false; 7];
         buttons[1] = true;
         let mut output = GrooveboxOutput::default();
+        let mut sample = 0;
         for _ in 0..SETTINGS_HOLD_TICKS {
             inputs.apply_input_snapshot(snapshot([0.1; 10], buttons));
-            output = controller.update(&inputs, CvAssignment::Tonic);
+            output = controller.update(&inputs, CvAssignment::Tonic, sample);
+            sample += 96;
         }
         assert!(output.settings_mode);
 
         inputs.apply_input_snapshot(snapshot([0.1; 10], [false; 7]));
-        controller.update(&inputs, CvAssignment::Tonic);
+        controller.update(&inputs, CvAssignment::Tonic, sample);
         inputs.apply_input_snapshot(snapshot([0.1; 10], buttons));
-        controller.update(&inputs, CvAssignment::Tonic);
+        controller.update(&inputs, CvAssignment::Tonic, sample + 96);
         inputs.apply_input_snapshot(snapshot([0.1; 10], [false; 7]));
-        controller.update(&inputs, CvAssignment::Tonic);
+        controller.update(&inputs, CvAssignment::Tonic, sample + 192);
 
         assert_eq!(controller.clock.as_ref().unwrap().ppqn(), 8);
         assert!(controller.settings_mode);
@@ -689,16 +762,18 @@ mod tests {
         let mut inputs = inputs();
         let mut buttons = [false; 7];
         buttons[1] = true;
+        let mut sample = 0;
         for _ in 0..SETTINGS_HOLD_TICKS {
             inputs.apply_input_snapshot(snapshot([0.9; 10], buttons));
-            controller.update(&inputs, CvAssignment::Tonic);
+            controller.update(&inputs, CvAssignment::Tonic, sample);
+            sample += 96;
         }
         inputs.apply_input_snapshot(snapshot([0.9; 10], [false; 7]));
-        controller.update(&inputs, CvAssignment::Tonic);
+        controller.update(&inputs, CvAssignment::Tonic, sample);
         inputs.apply_input_snapshot(snapshot([0.9; 10], buttons));
-        controller.update(&inputs, CvAssignment::Tonic);
+        controller.update(&inputs, CvAssignment::Tonic, sample + 96);
         inputs.apply_input_snapshot(snapshot([0.9; 10], [false; 7]));
-        controller.update(&inputs, CvAssignment::Tonic);
+        controller.update(&inputs, CvAssignment::Tonic, sample + 192);
 
         assert_eq!(controller.settings.rsnx_jack_mode, RsnxJackMode::Gesture);
         assert_eq!(
@@ -707,6 +782,154 @@ mod tests {
                 rsnx_jack_mode: RsnxJackMode::Gesture
             })
         );
+    }
+
+    // 120 BPM at SAMPLE_RATE: quarter = 47,793 samples, step = 11,948
+    // samples, maximum Pocket offset / grid delay = 955 samples (~10 ms).
+    const TEST_QUARTER: u64 = 47_793;
+    const TEST_GRID_DELAY: u64 = 955;
+
+    fn started_controller(template: Template) -> (GrooveboxController, Inputs) {
+        let mut controller = GrooveboxController::with_settings(1, GrooveboxSettings::default());
+        controller.template = template;
+        controller
+            .sequencer
+            .as_mut()
+            .unwrap()
+            .set_template(template);
+        let clock = controller.clock.as_mut().unwrap();
+        clock.on_tap(0).unwrap();
+        clock.on_tap(TEST_QUARTER).unwrap();
+        let mut inputs = inputs();
+        // tone, chord (pattern 0), tonic (Pocket max), chord_size (density
+        // max), resonance, cutoff, contour, pluck, strings (scene 0), width
+        inputs.apply_input_snapshot(snapshot(
+            [0.5, 0.0, 1.0, 1.0, 0.5, 0.5, 0.5, 0.5, 0.0, 0.5],
+            [false; 7],
+        ));
+        (controller, inputs)
+    }
+
+    fn step_boundary(step: u64) -> u64 {
+        TEST_QUARTER + (step / 4) * TEST_QUARTER + (TEST_QUARTER * (step % 4)) / 4
+    }
+
+    /// Pocket offset of an audible trigger sample relative to its step grid.
+    fn grid_offset(audible: u64) -> i64 {
+        let rel = audible - TEST_GRID_DELAY;
+        let approx = (rel.saturating_sub(TEST_QUARTER) * 4) / TEST_QUARTER;
+        for step in approx.saturating_sub(2)..=approx + 2 {
+            let boundary = step_boundary(step);
+            if rel == boundary {
+                return 0;
+            }
+            if rel + TEST_GRID_DELAY == boundary {
+                return -(TEST_GRID_DELAY as i64);
+            }
+            if rel == boundary + TEST_GRID_DELAY {
+                return TEST_GRID_DELAY as i64;
+            }
+        }
+        panic!("trigger at {audible} does not align with any step boundary");
+    }
+
+    #[test]
+    fn push_trigger_applies_offset_and_grid_delay_exactly() {
+        for (offset, expected) in [
+            (-955, 100_000),
+            (0, 100_955),
+            (300, 101_255),
+            (955, 101_910),
+        ] {
+            let mut output = GrooveboxOutput::default();
+            let mut quant_due = None;
+            assert!(push_trigger(
+                &mut output,
+                100_000,
+                SequenceEvent {
+                    voice: 1,
+                    velocity: 100,
+                    time_offset_samples: offset,
+                },
+                MacroValues::default(),
+                0.5,
+                TEST_GRID_DELAY,
+                &mut quant_due,
+            ));
+            assert_eq!(output.triggers[0].sample, expected);
+            assert_eq!(quant_due, None);
+        }
+    }
+
+    #[test]
+    fn negative_pocket_offsets_sound_early_relative_to_delayed_grid() {
+        let (mut controller, inputs) = started_controller(Template::RominimalWobble);
+        let mut early = 0;
+        let mut late = 0;
+        let mut sample = TEST_QUARTER;
+        // Two bars of 1 kHz control ticks at full Pocket.
+        for _ in 0..4_000 {
+            let output = controller.update(&inputs, CvAssignment::Tonic, sample);
+            for trigger in output.triggers.iter().take(output.trigger_count as usize) {
+                // The lookahead emitted it before it must sound: a negative
+                // offset is never clamped into the past.
+                assert!(
+                    trigger.sample >= sample,
+                    "trigger at {} emitted at {sample}",
+                    trigger.sample
+                );
+                match grid_offset(trigger.sample) {
+                    offset if offset == -(TEST_GRID_DELAY as i64) => early += 1,
+                    offset if offset == TEST_GRID_DELAY as i64 => late += 1,
+                    offset => panic!("unexpected wobble offset {offset}"),
+                }
+            }
+            sample += 96;
+        }
+        // Half the wobble voices sound a full grid delay early, half late.
+        assert!(early > 0, "no early triggers");
+        assert!(late > 0, "no late triggers");
+    }
+
+    #[test]
+    fn zero_offset_triggers_stay_on_the_delayed_grid() {
+        let (mut controller, inputs) = started_controller(Template::Straight);
+        let mut triggers = 0;
+        let mut sample = TEST_QUARTER;
+        for _ in 0..4_000 {
+            let output = controller.update(&inputs, CvAssignment::Tonic, sample);
+            for trigger in output.triggers.iter().take(output.trigger_count as usize) {
+                // Exactly grid + grid delay: relative timing unchanged.
+                assert_eq!(grid_offset(trigger.sample), 0);
+                triggers += 1;
+            }
+            sample += 96;
+        }
+        assert!(triggers > 0);
+    }
+
+    #[test]
+    fn control_timing_tracks_audio_sample_count_without_drift() {
+        let (mut controller, inputs) = started_controller(Template::Straight);
+        // Control ticks jitter and average 96 samples instead of the exact
+        // 95.586: a synthetic 1 kHz sample clock would drift ~26,000
+        // samples (~270 ms) over this run. Deriving time from the audio
+        // sample count keeps every trigger exactly on the grid.
+        let increments = [80_u64, 112, 96, 96];
+        let mut sample = TEST_QUARTER;
+        let mut last_injected = sample;
+        let mut triggers = 0;
+        for tick in 0..60_000 {
+            let output = controller.update(&inputs, CvAssignment::Tonic, sample);
+            last_injected = sample;
+            for trigger in output.triggers.iter().take(output.trigger_count as usize) {
+                assert_eq!(grid_offset(trigger.sample), 0);
+                triggers += 1;
+            }
+            sample += increments[tick % increments.len()];
+        }
+        assert_eq!(controller.sample, last_injected);
+        assert!(triggers > 500, "triggers={triggers}");
     }
 
     #[test]

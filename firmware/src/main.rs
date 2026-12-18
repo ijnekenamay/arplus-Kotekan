@@ -36,6 +36,24 @@ mod app {
     #[cfg(feature = "groovebox")]
     const MAX_PENDING_TRIGGERS: usize = 80;
 
+    /// Audio sample counter published by the DMA task (priority 4) and read
+    /// by the control task (priority 3) as the groovebox's single time
+    /// source. The writer cannot be preempted by the reader, and the reader
+    /// copies the value with interrupts disabled, so the 64-bit value is
+    /// never observed torn.
+    static mut AUDIO_SAMPLE_CURSOR: u64 = 0;
+
+    #[cfg(feature = "groovebox")]
+    fn publish_audio_sample_cursor(cursor: u64) {
+        unsafe {
+            AUDIO_SAMPLE_CURSOR = cursor;
+        }
+    }
+
+    fn audio_sample_cursor() -> u64 {
+        cortex_m::interrupt::free(|_| unsafe { AUDIO_SAMPLE_CURSOR })
+    }
+
     #[link_section = ".sram"]
     static mut MEMORY: [MaybeUninit<u32>; 96 * 1024] =
         unsafe { MaybeUninit::uninit().assume_init() };
@@ -440,7 +458,7 @@ mod app {
             controller.set_voice_activity(activity);
         }
         if let Some(snapshot) = queue_utils::dequeue_last(control_input_snapshot_consumer) {
-            let result = controller.apply_input_snapshot(snapshot);
+            let result = controller.apply_input_snapshot(snapshot, audio_sample_cursor());
             if let Some(save) = result.save {
                 let _ = save_producer.enqueue(save);
             }
@@ -535,6 +553,7 @@ mod app {
         });
         #[cfg(feature = "groovebox")]
         if let Some(audio) = dsp.as_mut() {
+            publish_audio_sample_cursor(audio.sample_cursor);
             if let Some(activity) = audio.take_voice_activity() {
                 if groovebox_audio_endpoint
                     .activity_producer

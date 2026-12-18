@@ -129,7 +129,15 @@ impl Controller {
         }
     }
 
-    pub fn apply_input_snapshot(&mut self, snapshot: ControlInputSnapshot) -> Result {
+    /// `audio_sample` is the audio engine's sample counter; it is the
+    /// groovebox's single time source (unused by the legacy path).
+    pub fn apply_input_snapshot(
+        &mut self,
+        snapshot: ControlInputSnapshot,
+        audio_sample: u64,
+    ) -> Result {
+        #[cfg(not(feature = "groovebox"))]
+        let _ = audio_sample;
         let mut needs_save = false;
         let mut display_request = display_request::DisplayRequest::new();
 
@@ -144,9 +152,11 @@ impl Controller {
         #[cfg(not(feature = "groovebox"))]
         let dsp_attributes = self.generate_dsp_attributes(&mut display_request);
         #[cfg(feature = "groovebox")]
-        let groovebox = self
-            .groovebox
-            .update(&self.inputs, self.parameters.cv_assignment.selected());
+        let groovebox = self.groovebox.update(
+            &self.inputs,
+            self.parameters.cv_assignment.selected(),
+            audio_sample,
+        );
         #[cfg(feature = "groovebox")]
         let groovebox_settings = self.groovebox.take_settings_update();
         #[cfg(feature = "groovebox")]
