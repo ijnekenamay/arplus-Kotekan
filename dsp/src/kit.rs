@@ -908,7 +908,7 @@ pub const TABLA_KIT: KitDefinition = KitDefinition {
     ],
 };
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MacroValues {
     pub tune: f32,
     pub material: f32,
@@ -932,6 +932,24 @@ impl Default for MacroValues {
 }
 
 impl MacroValues {
+    /// True when every macro moved less than the routing deadband
+    /// since `other`. The control task republishes macro values at
+    /// 1 kHz; knob/CV jitter below this step (~1.2 cents of Tune)
+    /// must not re-run routing in the audio interrupt (hardware
+    /// boot failure 2026-12-18: unconditional routing starved the
+    /// control task before it could write the panel LEDs).
+    /// Skipped values are not stored, so slow drift accumulates
+    /// against the stored values and crosses the deadband.
+    fn approx_eq(self, other: Self) -> bool {
+        const DEADBAND: f32 = 1.0 / 2048.0;
+        (self.tune - other.tune).abs() < DEADBAND
+            && (self.material - other.material).abs() < DEADBAND
+            && (self.strike - other.strike).abs() < DEADBAND
+            && (self.sympathy_body - other.sympathy_body).abs() < DEADBAND
+            && (self.decay - other.decay).abs() < DEADBAND
+            && (self.ombak - other.ombak).abs() < DEADBAND
+    }
+
     fn is_valid(self) -> bool {
         [
             self.tune,
@@ -1067,6 +1085,21 @@ pub struct KitEngine<'a, const MODES: usize = 6> {
     /// couple at a low floor, so the shared resonance agrees with
     /// the scale instead of washing over it.
     sympathy_coupling: [[f32; VOICE_COUNT]; VOICE_COUNT],
+    /// Voice pitches the coupling matrix was last computed from;
+    /// routing recomputes the matrix only when a pitch actually
+    /// moved, not on every macro/kit republication.
+    coupling_frequencies: [f32; VOICE_COUNT],
+    /// Idle/ringing state routing last observed per voice. A voice
+    /// finishing its hand mute (or being struck) changes which
+    /// personality routing applies, so routing re-runs on a state
+    /// flip even when kit/macros are unchanged. Flips are latched
+    /// in `next_sample`/trigger, not only observed by setters, so
+    /// a strike-and-mute between republications is not missed.
+    routing_idle_state: [bool; VOICE_COUNT],
+    routing_dirty: bool,
+    /// Test observable: how often routing actually ran.
+    #[cfg(test)]
+    routing_update_count: usize,
     /// Most recently struck voice: its harmonic relations gate the
     /// bus return, since it is the energy currently entering the
     /// shared resonance. -1 before the first strike.
@@ -1112,6 +1145,11 @@ impl<'a, const MODES: usize> KitEngine<'a, MODES> {
             macros: MacroValues::default(),
             sympathy_sends: [0.0; VOICE_COUNT],
             sympathy_coupling: [[1.0; VOICE_COUNT]; VOICE_COUNT],
+            coupling_frequencies: [0.0; VOICE_COUNT],
+            routing_idle_state: [true; VOICE_COUNT],
+            routing_dirty: false,
+            #[cfg(test)]
+            routing_update_count: 0,
             last_struck: -1,
             pan_gains: [[0.0; 2]; VOICE_COUNT],
             activity: [0.0; VOICE_COUNT],
@@ -1143,6 +1181,12 @@ impl<'a, const MODES: usize> KitEngine<'a, MODES> {
         if !kit.is_valid() {
             return Err(Error::InvalidKit);
         }
+        // The control task republishes the current kit every
+        // millisecond; routing is transcendentals, so an unchanged
+        // kit (and no idle-state flip) is a comparison only.
+        if core::ptr::eq(self.kit, kit) && !self.routing_dirty {
+            return Ok(());
+        }
         self.kit = kit;
         self.update_routing();
         Ok(())
@@ -1161,7 +1205,7 @@ impl<'a, const MODES: usize> KitEngine<'a, MODES> {
         if !tuning.is_valid() {
             return Err(Error::InvalidTuning);
         }
-        if tuning == self.tuning {
+        if tuning == self.tuning && !self.routing_dirty {
             return Ok(());
         }
         self.tuning = tuning;
@@ -1173,6 +1217,9 @@ impl<'a, const MODES: usize> KitEngine<'a, MODES> {
     pub fn set_macros(&mut self, macros: MacroValues) -> Result<(), Error> {
         if !macros.is_valid() {
             return Err(Error::InvalidMacros);
+        }
+        if macros.approx_eq(self.macros) && !self.routing_dirty {
+            return Ok(());
         }
         self.macros = macros;
         self.update_routing();
@@ -1224,6 +1271,7 @@ impl<'a, const MODES: usize> KitEngine<'a, MODES> {
         let (mut parameters, tune_semitones) =
             self.macros
                 .resolve(personality, self.kit.character, index, self.tuning);
+        self.routing_dirty = true;
         self.active_personalities[index] = personality;
         self.active_tunings[index] = self.tuning;
         self.active_characters[index] = self.kit.character;
@@ -1291,6 +1339,15 @@ impl<'a, const MODES: usize> KitEngine<'a, MODES> {
     }
 
     pub fn next_sample(&mut self) -> (f32, f32) {
+        if !self.routing_dirty
+            && self
+                .voices
+                .iter()
+                .zip(self.routing_idle_state.iter())
+                .any(|(voice, routed)| voice.is_idle() != *routed)
+        {
+            self.routing_dirty = true;
+        }
         let mut left = 0.0;
         let mut right = 0.0;
         let mut bridge_input = 0.0;
@@ -1370,7 +1427,13 @@ impl<'a, const MODES: usize> KitEngine<'a, MODES> {
     }
 
     fn update_routing(&mut self) {
+        #[cfg(test)]
+        {
+            self.routing_update_count += 1;
+        }
+        self.routing_dirty = false;
         for index in 0..VOICE_COUNT {
+            self.routing_idle_state[index] = self.voices[index].is_idle();
             // Idle voices follow the current kit/tuning; ringing
             // voices keep their struck personality/tuning so a
             // culture switch rings out instead of morphing mid-hit
@@ -1441,13 +1504,23 @@ impl<'a, const MODES: usize> KitEngine<'a, MODES> {
             };
             *frequency = tuning.frequency(personality.scale_degree, personality.octave, tune_cents);
         }
-        for source in 0..VOICE_COUNT {
-            for receiver in 0..VOICE_COUNT {
-                self.sympathy_coupling[source][receiver] = if source == receiver {
-                    1.0
-                } else {
-                    harmonic_coupling(frequencies[source], frequencies[receiver])
-                };
+        // The matrix depends only on voice pitches: skip it when
+        // no pitch moved (the common case for Decay/Body/Material
+        // knob travel, which still needs the routing above).
+        let pitches_moved = frequencies
+            .iter()
+            .zip(self.coupling_frequencies.iter())
+            .any(|(new, old)| *old <= 0.0 || (new / old - 1.0).abs() >= 0.001);
+        if pitches_moved {
+            self.coupling_frequencies = frequencies;
+            for source in 0..VOICE_COUNT {
+                for receiver in 0..VOICE_COUNT {
+                    self.sympathy_coupling[source][receiver] = if source == receiver {
+                        1.0
+                    } else {
+                        harmonic_coupling(frequencies[source], frequencies[receiver])
+                    };
+                }
             }
         }
     }
@@ -1471,24 +1544,55 @@ fn harmonic_coupling(frequency_a: f32, frequency_b: f32) -> f32 {
     // Score each small-integer ratio by cents error and partial
     // order: a 7:5 coincidence (tritone) is a much weaker
     // physical coupling than 2:1 or 3:2, even at zero error.
+    // Target cents/weights are precomputed (unique ratios n/d
+    // for n, d in 1..=8, n >= d, best order weight kept) and the
+    // ratio's cents are computed once, so a pair costs one logf
+    // plus expf only for targets within earshot — the previous
+    // form ran 64 logf+expf+sqrtf per pair and, republished at
+    // 1 kHz through routing, starved the hardware control task.
+    let cents = 1200.0 * libm::logf(ratio) / core::f32::consts::LN_2;
     let mut best_score = 0.0f32;
-    for numerator in 1..=8_u32 {
-        for denominator in 1..=8_u32 {
-            let target = numerator as f32 / denominator as f32;
-            if target < 1.0 {
-                continue;
-            }
-            let error = (1200.0 * libm::logf(ratio / target) / core::f32::consts::LN_2).abs();
-            let x = error / 80.0;
-            let order_weight = 1.0 / libm::sqrtf((numerator * denominator) as f32);
-            let score = libm::expf(-x * x) * order_weight;
-            if score > best_score {
-                best_score = score;
-            }
+    for (target_cents, order_weight) in HARMONIC_RATIO_TARGETS {
+        let error = (cents - target_cents).abs();
+        if error > 240.0 {
+            // exp(-(240/80)^2) < 1.3e-4: inaudible contribution.
+            continue;
+        }
+        let x = error / 80.0;
+        let score = libm::expf(-x * x) * order_weight;
+        if score > best_score {
+            best_score = score;
         }
     }
     0.25 + 0.75 * best_score
 }
+
+/// (target cents, order weight 1/sqrt(n*d)) for unique small
+/// integer ratios, ascending.
+const HARMONIC_RATIO_TARGETS: [(f32, f32); 22] = [
+    (0.00, 1.000000),
+    (231.17, 0.133631),
+    (266.87, 0.154303),
+    (315.64, 0.182574),
+    (386.31, 0.223607),
+    (498.04, 0.288675),
+    (582.51, 0.169031),
+    (701.96, 0.408248),
+    (813.69, 0.158114),
+    (884.36, 0.258199),
+    (968.83, 0.188982),
+    (1200.00, core::f32::consts::FRAC_1_SQRT_2),
+    (1466.87, 0.218218),
+    (1586.31, 0.316228),
+    (1698.04, 0.204124),
+    (1901.96, 0.577350),
+    (2168.83, 0.267261),
+    (2400.00, 0.500000),
+    (2786.31, 0.447214),
+    (3101.96, 0.408248),
+    (3368.83, 0.377964),
+    (3600.00, 0.353553),
+];
 
 struct SympathyBus {
     modes: [ModalMode; BUS_TONIC_RATIOS.len()],
@@ -2998,5 +3102,162 @@ mod tests {
         assert!(hf_share[4] > hf_share[0], "hf={hf_share:?}");
         assert!(hf_share[0] > hf_share[2], "hf={hf_share:?}");
         assert!(hf_share[2] < hf_share[1], "hf={hf_share:?}");
+    }
+
+    #[test]
+    fn unchanged_kit_and_macros_skip_routing() {
+        // Hardware boot failure 2026-12-18: the control task
+        // republishes kit/tuning/macros at 1 kHz and routing
+        // (harmonic coupling matrix etc.) ran unconditionally in
+        // the audio interrupt, starving the control task before
+        // it could write the panel LEDs. Unchanged republication
+        // must be a comparison only.
+        let mut memory = memory();
+        let mut engine = KitEngine::<6>::new(48_000.0, &mut memory, &METAL_KIT).unwrap();
+        let baseline = engine.routing_update_count;
+        for _ in 0..1000 {
+            engine.set_kit(&METAL_KIT).unwrap();
+            engine.set_tuning(Tuning::default()).unwrap();
+            engine.set_macros(MacroValues::default()).unwrap();
+        }
+        assert_eq!(engine.routing_update_count, baseline);
+        // Sub-deadband knob jitter also skips, and does not store,
+        // so drift accumulates against the stored values.
+        let jitter = MacroValues {
+            tune: 0.5 + 1.0 / 4096.0,
+            ..MacroValues::default()
+        };
+        engine.set_macros(jitter).unwrap();
+        assert_eq!(engine.routing_update_count, baseline);
+        // A real macro move routes exactly once.
+        engine
+            .set_macros(MacroValues {
+                decay: 0.9,
+                ..MacroValues::default()
+            })
+            .unwrap();
+        assert_eq!(engine.routing_update_count, baseline + 1);
+        // A kit switch routes; republishing it then skips.
+        engine.set_kit(&WOOD_BLIP_KIT).unwrap();
+        assert_eq!(engine.routing_update_count, baseline + 2);
+        engine.set_kit(&WOOD_BLIP_KIT).unwrap();
+        assert_eq!(engine.routing_update_count, baseline + 2);
+    }
+
+    #[test]
+    fn idle_state_flip_reroutes_on_republication() {
+        // A voice finishing its hand mute must adopt the current
+        // kit for sympathy reception even if kit/macros never
+        // changed: the next republication notices the idle flip.
+        let mut memory = memory();
+        let mut engine = KitEngine::<6>::new(48_000.0, &mut memory, &METAL_KIT).unwrap();
+        let mut random = TestRandom::new(0x1D1E);
+        engine.trigger_voice(0, 0.01, &mut random).unwrap();
+        engine.set_macros(MacroValues::default()).unwrap();
+        let after_strike = engine.routing_update_count;
+        // Run past gate + mute damp so the voice returns to idle.
+        for _ in 0..48_000 {
+            engine.next_sample();
+        }
+        engine.set_macros(MacroValues::default()).unwrap();
+        assert_eq!(engine.routing_update_count, after_strike + 1);
+        // Settled again: further republication skips.
+        engine.set_macros(MacroValues::default()).unwrap();
+        assert_eq!(engine.routing_update_count, after_strike + 1);
+    }
+
+    #[test]
+    fn coupling_matrix_tracks_tuning_and_tune() {
+        let mut memory = memory();
+        let mut engine = KitEngine::<6>::new(48_000.0, &mut memory, &METAL_KIT).unwrap();
+        let before = engine.sympathy_coupling;
+        // Decay-only macro move: routing runs, pitches do not
+        // move, matrix is untouched.
+        engine
+            .set_macros(MacroValues {
+                decay: 0.1,
+                ..MacroValues::default()
+            })
+            .unwrap();
+        assert_eq!(engine.sympathy_coupling, before);
+        // Tune transpose moves every pitch by the same ratio, so
+        // pairwise coupling is unchanged in value...
+        engine
+            .set_macros(MacroValues {
+                tune: 0.75,
+                decay: 0.1,
+                ..MacroValues::default()
+            })
+            .unwrap();
+        for source in 0..VOICE_COUNT {
+            for receiver in 0..VOICE_COUNT {
+                let diff =
+                    (engine.sympathy_coupling[source][receiver] - before[source][receiver]).abs();
+                assert!(diff < 0.01, "coupling[{source}][{receiver}] diff={diff}");
+            }
+        }
+        // ...but a scale change moves relative pitches and the
+        // matrix must follow.
+        engine
+            .set_tuning(Tuning::new(55.0, &[0, 300, 600, 900]).unwrap())
+            .unwrap();
+        assert_ne!(engine.sympathy_coupling, before);
+    }
+
+    #[test]
+    fn republication_does_not_change_audio() {
+        // Two identical engines; one gets 1 kHz republication of
+        // unchanged kit/macros interleaved, the other does not.
+        // Output must be bit-identical.
+        let mut memory_a = memory();
+        let mut memory_b = memory();
+        let mut a = KitEngine::<6>::new(48_000.0, &mut memory_a, &METAL_KIT).unwrap();
+        let mut b = KitEngine::<6>::new(48_000.0, &mut memory_b, &METAL_KIT).unwrap();
+        let mut random_a = TestRandom::new(0xB17);
+        let mut random_b = TestRandom::new(0xB17);
+        a.trigger_all(0.5, &mut random_a).unwrap();
+        b.trigger_all(0.5, &mut random_b).unwrap();
+        // One republication for both (the post-strike routing the
+        // firmware's next control tick performs), then only `a`
+        // keeps republishing while gates are still open.
+        a.set_macros(MacroValues::default()).unwrap();
+        b.set_macros(MacroValues::default()).unwrap();
+        for index in 0..19_200 {
+            if index % 48 == 0 {
+                a.set_kit(&METAL_KIT).unwrap();
+                a.set_tuning(Tuning::default()).unwrap();
+                a.set_macros(MacroValues::default()).unwrap();
+            }
+            assert_eq!(a.next_sample(), b.next_sample());
+        }
+    }
+
+    #[test]
+    #[ignore = "benchmark: run with --ignored --nocapture"]
+    fn bench_republication_cost() {
+        let mut memory = memory();
+        let mut engine = KitEngine::<6>::new(95_586.0, &mut memory, &METAL_KIT).unwrap();
+        let start = std::time::Instant::now();
+        for _ in 0..100_000 {
+            engine.set_kit(&METAL_KIT).unwrap();
+            engine.set_tuning(Tuning::default()).unwrap();
+            engine.set_macros(MacroValues::default()).unwrap();
+        }
+        let unchanged = start.elapsed();
+        let start = std::time::Instant::now();
+        for index in 0..10_000 {
+            engine
+                .set_macros(MacroValues {
+                    tune: 0.5 + (index % 2) as f32 * 0.01,
+                    ..MacroValues::default()
+                })
+                .unwrap();
+        }
+        let changed = start.elapsed();
+        std::println!(
+            "unchanged republication: {:?}/call; changed routing: {:?}/call",
+            unchanged / 100_000,
+            changed / 10_000
+        );
     }
 }

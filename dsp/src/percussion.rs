@@ -561,6 +561,9 @@ pub struct Percussion<const MODES: usize = 6> {
     /// silence, turning the mute into a musical event.
     thunk_pending: bool,
     thunk_remaining: usize,
+    /// Recursive thunk envelope (was a per-sample expf).
+    thunk_envelope: f32,
+    thunk_envelope_decay: f32,
     thunk_phase: f32,
     thunk_frequency: f32,
     thunk_level: f32,
@@ -573,6 +576,9 @@ pub struct Percussion<const MODES: usize = 6> {
     tension_env: f32,
     tension_applied: f32,
     tension_decay: f32,
+    /// Per-sample tension smoothing coefficient, precomputed
+    /// (was a per-sample expf of a constant in next_sample).
+    tension_smooth: f32,
     /// Kit tension multiplier from the last configure.
     tension_scale: f32,
     /// Kit decay multiplier from the last configure (external
@@ -659,12 +665,15 @@ impl<const MODES: usize> Percussion<MODES> {
             mechanical_noise_remaining: 0,
             thunk_pending: false,
             thunk_remaining: 0,
+            thunk_envelope: 0.0,
+            thunk_envelope_decay: libm::expf(-1.0 / (0.012 * sample_rate)),
             thunk_phase: 0.0,
             thunk_frequency: 120.0,
             thunk_level: 0.0,
             tension_env: 0.0,
             tension_applied: 0.0,
             tension_decay: libm::expf(-1.0 / (0.06 * sample_rate)),
+            tension_smooth: 1.0 - libm::expf(-1.0 / (0.004 * sample_rate)),
             tension_scale: 1.0,
             decay_scale: 1.0,
             body_decay_scale: 1.0,
@@ -1109,8 +1118,7 @@ impl<const MODES: usize> Percussion<MODES> {
         // keeps the change click-free.
         // Smooth the applied tension so the pitch rise itself
         // never steps the delay line (glide smoothness).
-        self.tension_applied += (self.tension_env - self.tension_applied)
-            * (1.0 - libm::expf(-1.0 / (0.004 * self.sample_rate)));
+        self.tension_applied += (self.tension_env - self.tension_applied) * self.tension_smooth;
         if self.tension_applied > 0.001 {
             // Membranes pull sharp far more than tuned metal
             // (kit tension multiplier; neutral 1.0 = 16 cents).
@@ -1133,6 +1141,7 @@ impl<const MODES: usize> Percussion<MODES> {
         if !gate_open && self.thunk_pending {
             self.thunk_pending = false;
             self.thunk_remaining = (self.sample_rate * 0.04) as usize;
+            self.thunk_envelope = 1.0;
             self.thunk_phase = 0.0;
             self.thunk_frequency = (self.target_frequency * 1.37).clamp_f32(150.0, 460.0);
         }
@@ -1288,14 +1297,21 @@ impl<const MODES: usize> Percussion<MODES> {
             self.reset_state();
             return 0.0;
         }
-        let gain = libm::sinf(core::f32::consts::FRAC_PI_2 * self.gain_phase);
+        // Steady state is gain_phase == 1 (or 0 muted): skip the
+        // per-sample sinf there; the fade itself still uses it.
+        let gain = if self.gain_phase >= 1.0 {
+            1.0
+        } else if self.gain_phase <= 0.0 {
+            0.0
+        } else {
+            libm::sinf(core::f32::consts::FRAC_PI_2 * self.gain_phase)
+        };
         let mut result = soft_limit(output) * gain * gain * self.low_trim;
         // The thunk (item 3) sits outside the hand-mute gain:
         // it is the sound of the mute itself.
         if self.thunk_remaining > 0 {
-            let total = (self.sample_rate * 0.04).max(1.0);
-            let elapsed = total - self.thunk_remaining as f32;
-            let envelope = libm::expf(-elapsed / (0.012 * self.sample_rate));
+            let envelope = self.thunk_envelope;
+            self.thunk_envelope *= self.thunk_envelope_decay;
             self.thunk_phase += self.thunk_frequency / self.sample_rate;
             let phase = self.thunk_phase * TWO_PI;
             result += (libm::sinf(phase) + 0.35 * libm::sinf(2.0 * phase)) * envelope * 0.006;

@@ -55,11 +55,11 @@ make flash-dfu-groovebox   # flash groovebox firmware via DFU
 
 A prebuilt groovebox image for the Daisy Patch SM is committed at the
 repository root: [`kotekan-groovebox.bin`](kotekan-groovebox.bin)
-(118,656 bytes, built 2026-12-18 from `c133f9d` with features
+(119,544 bytes, built 2026-12-18 with features
 `idle-measuring,groovebox` — the same feature set as
 `make flash-groovebox`, so CPU idle headroom can be checked on
 hardware; SHA-256
-`71325d03365b560e1cf6a24bc1fd1994303c5d438447c85cdefcb1f090a365cd`).
+`72db7c2a7a60fdcff8f2518eeb789b3746c22d0692feb78f29756b935fed4d18`).
 Flash it to internal flash at `0x08000000`, e.g. via DFU:
 `dfu-util -a 0 -s 0x08000000:leave -D kotekan-groovebox.bin -d ,0483:df11`,
 or rebuild and flash in one step with `make flash-groovebox` /
@@ -73,7 +73,7 @@ With the Daisy Web Programmer (flash.daisy.audio), use the
 "This file appears to be an invalid Daisy binary." for this image —
 the same warning the upstream arplus release binary triggers. It is
 a validation heuristic that does not expect this Rust/flip-link
-image's vector table (initial SP `0x2000bad0` in DTCM rather than
+image's vector table (initial SP `0x2000ba70` in DTCM rather than
 the top of DTCM, reset `0x08000299`); the image itself is a valid
 internal-flash image, so proceed past the warning and flash it.
 Do **not** flash it via the Daisy Bootloader device or the

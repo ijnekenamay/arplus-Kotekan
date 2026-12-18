@@ -6,6 +6,14 @@ backwards compatibility.
 
 ## Unreleased
 
+* Kotekan: fix first-hardware-boot failure (no LED/sound/clock).
+  Unchanged kit/tuning/macro republication at 1 kHz no longer
+  re-runs routing in the audio interrupt; the harmonic coupling
+  matrix recomputes only when voice pitches move and uses a
+  precomputed ratio table; per-sample constant expf/sinf paths
+  in the voice render are precomputed/short-circuited. Prebuilt
+  bin rebuilt (119,544 bytes).
+
 * Kotekan: prebuilt Daisy Patch SM image `kotekan-groovebox.bin`
   committed at the repository root (118,656 bytes, features
   `idle-measuring,groovebox`, from `c133f9d`) for first hardware

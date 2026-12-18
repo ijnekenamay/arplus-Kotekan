@@ -449,3 +449,43 @@ three recommended parameters as a separate batch.
   8 MiB QSPI including the bootloader's reserved first 184 sectors
   (see the QSPI todo above). README flashing section updated.
   Hardware flash still unconfirmed at time of writing.
+
+## Hardware boot failure fix (2026-12-18)
+
+- [fact] Owner flashed the prebuilt bin via Daisy Web Programmer
+  (DFU in FS Mode, warning ignored as documented; legacy arplus
+  worked on the same unit): no panel LED, no sound, no clock
+  reaction. LED preview should light without click, so the
+  control task never got to write LEDs.
+- [fact] Cause: audio DMA enqueue called set_kit/set_macros every
+  millisecond unconditionally; update_routing recomputed the
+  harmonic coupling matrix (30 pairs x 64 integer ratios, each
+  logf+expf+sqrtf = 1,920 iterations) twice per ms, starving/
+  panicking in the audio interrupt (priority 4) ahead of the
+  control task (priority 3).
+- [fact] Fix: setters skip routing when kit (pointer), tuning, or
+  macros (1/2048 deadband, unstored so drift accumulates) are
+  unchanged; idle/ringing flips latch routing_dirty in
+  next_sample/trigger so mute-complete voices still adopt the
+  current kit on next republication. Coupling matrix recomputes
+  only when a voice pitch moved >=0.1%, and harmonic_coupling
+  uses a precomputed 22-entry ratio table (one logf per pair,
+  expf only within 240 cents). Percussion next_sample: tension
+  smoothing coefficient and thunk envelope precomputed/recursive,
+  gain sinf short-circuited at fade endpoints.
+- [fact] Host bench (ignored test bench_republication_cost):
+  unchanged republication 40 ns/call; changed routing
+  15.4 us/call. Regression tests: unchanged republication skips
+  routing, idle flip reroutes, coupling tracks tuning, audio
+  bit-identical under republication.
+- [fact] Tests: control 117, groovebox 160, dsp 110 passed /
+  8 ignored + doc 2. Clippy -D warnings clean, fmt clean,
+  legacy + groovebox builds pass. Groovebox-only load size
+  119,452 (headroom 3,428); idle-measuring bin load 119,540.
+- [fact] Rebuilt kotekan-groovebox.bin at repo root: 119,544
+  bytes, features idle-measuring,groovebox, initial SP
+  0x2000ba70, reset 0x08000299, SHA-256
+  72db7c2a7a60fdcff8f2518eeb789b3746c22d0692feb78f29756b935fed4d18.
+  Hardware retest pending: expect panel LED pattern preview at
+  boot without click, USER LED blink, click into TRIG jack
+  (PPQN 4 default).
