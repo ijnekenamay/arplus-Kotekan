@@ -39,12 +39,16 @@ const BUS_RETURN_GAIN: f32 = 1.3;
 /// compensate the deeper low-register trim, and the limiter
 /// knee/ceiling rise to 0.16/0.28 so the limiter itself
 /// waveshapes less (a low knee on heavy lows is a distortion
-/// source, not a cure).
-const MIX_GAIN: f32 = 0.78;
+/// source, not a cure). Round 8: owner reports the round-7
+/// level is now small (recording RMS halved vs round 6) and
+/// the remaining distortion was residual DMA repeats, not
+/// level, so the mix rises to 1.15 (+3.4 dB) with knee/limit
+/// 0.24/0.42 to restore level with headroom.
+const MIX_GAIN: f32 = 1.15;
 /// Soft-limiter knee: below this the output is exact.
-const OUTPUT_KNEE: f32 = 0.16;
+const OUTPUT_KNEE: f32 = 0.24;
 /// Soft-limiter asymptote: output magnitude never reaches this.
-const OUTPUT_LIMIT: f32 = 0.28;
+const OUTPUT_LIMIT: f32 = 0.42;
 
 /// Rational soft limiter: identity below OUTPUT_KNEE, then
 /// smoothly approaching OUTPUT_LIMIT with unit slope at the
@@ -2292,10 +2296,13 @@ mod tests {
         // ~0.0046 with the longer ring (bound was 0.0042, now
         // 0.0050); the low-band share is measured in the tour
         // render and stays in the controlled range.
-        assert!(peak < 0.012, "low voice peak={peak}");
-        assert!(peak > 0.004, "low voice lost weight, peak={peak}");
-        assert!(rms < 0.0015, "low voice RMS={rms}");
-        assert!(rms > 0.0004, "low voice too thin, RMS={rms}");
+        // Round 8 level restore (+3.4 dB mix): bounds scale
+        // with MIX_GAIN; the low voice stays bounded and
+        // audible, limiter inactive at solo level.
+        assert!(peak < 0.018, "low voice peak={peak}");
+        assert!(peak > 0.006, "low voice lost weight, peak={peak}");
+        assert!(rms < 0.0022, "low voice RMS={rms}");
+        assert!(rms > 0.0006, "low voice too thin, RMS={rms}");
     }
 
     /// Shared kit measurement (Phases 9-12): solo peaks at vel 255

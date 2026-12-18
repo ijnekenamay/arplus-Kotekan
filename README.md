@@ -64,15 +64,15 @@ make flash-dfu-groovebox   # flash groovebox firmware via DFU
 
 A prebuilt groovebox image for the Daisy Patch SM is committed at the
 repository root: [`kotekan-groovebox.bin`](kotekan-groovebox.bin)
-(109,824 bytes, built 2026-12-18 with the `groovebox` feature only;
+(110,152 bytes, built 2026-12-18 with the `groovebox` feature only;
 SHA-256
-`f8f6d6ac1264b3b08418f8af6b85cd6d0efcc51a12f92b5213eb3589a2e14e4f`).
-Hardware round 7: analysis of the owner's recording showed
-~750 Hz periodicity dominating (72% of energy in 500-1000 Hz)
-= the whole 128-frame DMA buffer repeating, i.e. audio ISR
-overrun at 95,586 Hz, heard as beepy distortion. The kit
-engine now runs at half rate (47,793 Hz) with linear
-interpolation up to the hardware rate, halving DSP cost.
+`621848d5733c5bff3c1c53a4f8b58d50deba2efb4f6fd5edc724ae67aecb4d7f`).
+Hardware rounds 7-8: owner recordings showed DMA-buffer
+repeats from audio ISR overrun (round 6: 72% of energy in
+500-1000 Hz; round 7 half-rate engine: 27%, repeats mostly
+but not fully gone). The kit engine now runs at quarter rate
+(23,896 Hz) with Catmull-Rom cubic interpolation up to the
+hardware rate, about 1.4x the legacy DSP cost.
 Low-register trim deepened (55 Hz voice about -4 dB more,
 30 Hz output high-pass) while overall mix went slightly up
 (owner: volume was about right/slightly small) and the

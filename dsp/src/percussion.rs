@@ -464,7 +464,9 @@ impl Allpass {
     }
 
     fn tick(&mut self, input: f32) -> f32 {
-        self.coefficient += (self.target_coefficient - self.coefficient) * 0.002;
+        if self.coefficient != self.target_coefficient {
+            self.coefficient += (self.target_coefficient - self.coefficient) * 0.002;
+        }
         let output = self.coefficient * input + self.x1 - self.coefficient * self.y1;
         self.x1 = input;
         self.y1 = output;

@@ -140,15 +140,22 @@ mod app {
         external_gate: ExternalExcitationGate,
         sample_cursor: u64,
         last_activity_tick: u64,
-        /// Previous half-rate engine output for linear
-        /// interpolation up to the hardware rate (round 7:
-        /// recording analysis showed ~750 Hz periodicity =
-        /// whole 128-frame DMA buffer repeating, i.e. the
-        /// audio ISR overrunning at 95,586 Hz; the kit engine
-        /// is ~4.8x the legacy DSP cost on host bench. Running
-        /// the engine at SAMPLE_RATE/2 halves that cost; the
-        /// kit lowpass cutoffs are <= 9 kHz so little is lost).
-        prev_output: (f32, f32),
+        /// Engine output history for Catmull-Rom cubic
+        /// interpolation up to the hardware rate. Round 7 ran
+        /// the engine at SAMPLE_RATE/2 after recording analysis
+        /// showed ~750 Hz periodicity (whole DMA buffer
+        /// repeating = audio ISR overrun). Round 8 recording:
+        /// repeats mostly gone (500-1000 Hz energy 72% -> 27%,
+        /// lag-64 autocorrelation 0.73 -> 0.25) but still
+        /// present (loud-block repeat fraction 55% -> 3.6%),
+        /// so half rate is still too heavy with all six voices
+        /// sympathy-woken plus control/input. Quarter rate
+        /// (23,896 Hz) puts the engine at ~1.4x legacy cost
+        /// instead of ~2.8x; kit lowpass cutoffs are <= 9 kHz,
+        /// under the 11.9 kHz engine Nyquist. Cubic (not
+        /// linear) interpolation keeps upsampling images down.
+        /// One engine sample of latency (~42 us) is inaudible.
+        interp_hist: [(f32, f32); 3],
     }
 
     #[cfg(feature = "groovebox")]
@@ -242,11 +249,11 @@ mod app {
             // the block budget and freeze the panel (excess stays
             // queued for the next block, ~0.67 ms later).
             let mut applied_triggers = 0_usize;
-            // Half-rate engine: one engine sample per output pair,
-            // linearly interpolated. Triggers due within the pair
-            // land on the pair (<=1 hardware sample early).
-            for (pair_index, pair) in buffer.chunks_exact_mut(2).enumerate() {
-                let current_sample = self.sample_cursor + (pair_index * 2 + 1) as u64;
+            // Quarter-rate engine: one engine sample per four
+            // output frames, Catmull-Rom interpolated. Triggers
+            // due within the group land on the group.
+            for (group_index, group) in buffer.chunks_exact_mut(4).enumerate() {
+                let current_sample = self.sample_cursor + (group_index * 4 + 3) as u64;
                 while applied_triggers < 8
                     && self.pending_len > 0
                     && self.pending[0].trigger.sample <= current_sample
@@ -295,19 +302,24 @@ mod app {
                 // can re-trigger misdetection). Only inject after
                 // the first half second.
                 if external_open && self.sample_cursor > (SAMPLE_RATE / 2) as u64 {
-                    // Decimate the input pair by averaging.
+                    // Decimate the input group by averaging.
                     let excitation = self
                         .external_gate
-                        .process_sample((pair[0].0 + pair[1].0) * 0.5);
+                        .process_sample((group[0].0 + group[1].0 + group[2].0 + group[3].0) * 0.25);
                     self.engine.inject_external_excitation(excitation);
                 }
                 let current = self.engine.next_sample();
-                pair[0] = (
-                    (self.prev_output.0 + current.0) * 0.5,
-                    (self.prev_output.1 + current.1) * 0.5,
-                );
-                pair[1] = current;
-                self.prev_output = current;
+                // Catmull-Rom segment hist[1] -> hist[2] with
+                // neighbours hist[0] and the new sample.
+                let [p0, p1, p2] = self.interp_hist;
+                for (offset, frame) in group.iter_mut().enumerate() {
+                    let t = offset as f32 * 0.25;
+                    *frame = (
+                        catmull_rom(p0.0, p1.0, p2.0, current.0, t),
+                        catmull_rom(p0.1, p1.1, p2.1, current.1, t),
+                    );
+                }
+                self.interp_hist = [p1, p2, current];
             }
             // Startup mute + fade-in: the first ~0.25 s after audio
             // start is silent, then gain ramps over ~0.25 s, so a
@@ -335,6 +347,20 @@ mod app {
                     .map(|level| (level * 250.0).clamp_f32(0.0, 15.0) as u8),
             )
         }
+    }
+
+    /// Catmull-Rom cubic interpolation between p1 (t=0) and
+    /// p2 (t=1) with neighbours p0/p3. Much lower upsampling
+    /// images than linear interpolation at negligible cost
+    /// (a few multiplies per output frame, stereo).
+    #[cfg(feature = "groovebox")]
+    fn catmull_rom(p0: f32, p1: f32, p2: f32, p3: f32, t: f32) -> f32 {
+        let t2 = t * t;
+        let t3 = t2 * t;
+        0.5 * ((2.0 * p1)
+            + (-p0 + p2) * t
+            + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t2
+            + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * t3)
     }
 
     /// Startup mute/fade gain from the audio sample cursor:
@@ -515,7 +541,10 @@ mod app {
             );
             core::ptr::write(core::ptr::addr_of_mut!((*slot).sample_cursor), 0);
             core::ptr::write(core::ptr::addr_of_mut!((*slot).last_activity_tick), 0);
-            core::ptr::write(core::ptr::addr_of_mut!((*slot).prev_output), (0.0, 0.0));
+            core::ptr::write(
+                core::ptr::addr_of_mut!((*slot).interp_hist),
+                [(0.0, 0.0); 3],
+            );
         }
         // SAFETY: the engine field is written once, here, during
         // init; the other GrooveboxAudio fields were written above.
@@ -525,7 +554,7 @@ mod app {
         };
         match KitEngine::<6>::init_in_place(
             engine_slot,
-            (SAMPLE_RATE / 2) as f32,
+            (SAMPLE_RATE / 4) as f32,
             memory,
             &METAL_KIT,
         ) {

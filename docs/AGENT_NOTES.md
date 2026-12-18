@@ -707,3 +707,27 @@ three recommended parameters as a separate batch.
   New bin 109,824 B SHA-256 f8f6d6ac1264b3b08418f8af6b85cd6d0efcc51a12f92b5213eb3589a2e14e4f.
   Hardware retest pending: if beep persists, ask for a new
   recording; cannot verify CPU headroom without hardware.
+
+- Hardware round 8 (2026-12-18): owner flashed round-7 bin;
+  still distorted, now small volume. New recording analysis
+  vs round 6: RMS 0.083 -> 0.044 (-5.5 dB, matches "small"),
+  500-1000 Hz energy 72.1% -> 27.1%, lag-64 (750 Hz)
+  autocorrelation 0.727 -> 0.253, loud consecutive-64-block
+  repeat fraction (corr > 0.9) 54.8% -> 3.6%, <500 Hz energy
+  now 53.9%, no clipping/DC (peak >1 is AAC/recorder
+  overshoot, frac >0.99 ~1e-5). Verdict: half rate still
+  occasionally overruns. Host bench kit6 1245 ns/sample vs
+  legacy6 224 (5.5x); half rate ~2.8x legacy effective,
+  quarter rate ~1.4x. Fix: engine at SAMPLE_RATE/4
+  (23,896 Hz) + Catmull-Rom cubic upsampling (one engine
+  sample latency), external excitation averaged over 4,
+  MIX_GAIN 0.78 -> 1.15 (+3.4 dB), limiter 0.24/0.42,
+  allpass slew fast path. Sympathy wake threshold raise
+  (2e-6 -> 1e-5) was tried and reverted: it starved
+  sympathy audibility tests. Six voices kept; 5-voice cut
+  evaluated and not needed if quarter rate holds. Tests dsp
+  113, groovebox control 161, clippy/fmt clean, load
+  110,148/122,880, stack gate OK, legacy builds.
+  New bin 110,152 B SHA-256 621848d5733c5bff3c1c53a4f8b58d50deba2efb4f6fd5edc724ae67aecb4d7f.
+  Hardware retest + fresh recording requested; CPU headroom
+  still only verifiable on hardware.

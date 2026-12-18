@@ -6,6 +6,21 @@ backwards compatibility.
 
 ## Unreleased
 
+* Kotekan: hardware round 8 — round-7 bin still distorted and
+  now small. New owner recording vs round 6: DMA repeats mostly
+  gone (500-1000 Hz energy 72% -> 27%, lag-64 autocorrelation
+  0.73 -> 0.25, loud-block repeat fraction 55% -> 3.6%) but
+  still present, so half rate remains too heavy with all six
+  voices sympathy-woken plus control/input (host kit6/legacy6
+  = 5.5x; half rate still ~2.8x legacy). Fix: kit engine at
+  quarter rate (23,896 Hz, ~1.4x legacy) with Catmull-Rom cubic
+  interpolation to the hardware rate (kit lowpass <= 9 kHz is
+  under the 11.9 kHz engine Nyquist); mix restored up
+  (0.78 -> 1.15, +3.4 dB) with limiter knee/ceiling
+  0.24/0.42. Six voices kept (owner's 5-voice idea evaluated:
+  roles are structural; rate cut is the bigger lever). New
+  `kotekan-groovebox.bin` (110,152 bytes).
+
 * Kotekan: hardware round 7 — owner recording analysis: ~750 Hz
   periodicity dominating (72% of energy in 500-1000 Hz, autocorr
   lag 64 at 48 kHz) = whole 128-frame DMA buffer repeating from
