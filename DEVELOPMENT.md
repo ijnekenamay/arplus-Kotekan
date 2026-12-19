@@ -39,7 +39,11 @@ minimal USER-LED blink diagnostic builds with
 
 The groovebox image must stay within the 120 KiB (122,880-byte) flash load
 gate: `.vector_table + .text + .rodata + .data`, checked by
-`make check-groovebox-size` and in CI. The groovebox flash targets mirror
+`make check-groovebox-size`. There is no CI: GitHub Actions was removed
+at the owner's request (2026-12-19), so run the local gates before
+pushing — `make check-format`, `make clippy`, `make test`,
+`make test-groovebox`, `make check-groovebox-size`, and
+`make check-groovebox-stack`. The groovebox flash targets mirror
 the legacy ones with the `groovebox` feature added; they have not yet been
 verified on hardware.
 
