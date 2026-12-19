@@ -47,6 +47,11 @@ impl ControlOutputInterface {
         self.dac.set_value(f32_cv_to_u16(state.cv));
     }
 
+    /// Panel LEDs form a vertical column. `leds[0]` is shifted
+    /// first and lands on QH (LED_8), the bottom LED; `leds[7]`
+    /// lands on QA (LED_1), the top LED. So index 0 = bottom,
+    /// index 7 = top (verified against hardware/Module.kicad_pcb:
+    /// D1 topmost .. D8 bottommost, U1 QA=LED_1 .. QH=LED_8).
     fn write_leds(&mut self, leds: [bool; 8]) {
         // NOTE: Delay added to meet the timing requirements of SN54HC595.
         const USECOND: u32 = 480_000_000 / 1_000_000;

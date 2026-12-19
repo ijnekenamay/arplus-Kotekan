@@ -391,7 +391,7 @@ pub struct GrooveboxController {
     /// ARP cycles window steps, GROUP cycles window bars. The
     /// chord suppresses the tap-toggle on release.
     stereo_chord_used: bool,
-    /// STEREO currently held: the LED row shows the lock/window
+    /// STEREO currently held: the LED column shows the lock/window
     /// state readout (alternating steps/bars pages) while held,
     /// so the current state is readable on demand instead of
     /// only in the brief change confirmation (owner feedback
@@ -956,7 +956,7 @@ impl GrooveboxController {
         if inputs.buttons.arp.clicked() && !stereo_held {
             // Cycle implemented templates only (slots 1-6); reserved
             // slots 7/8 are excluded so every press changes the
-            // groove audibly, and the slot is shown on the LED row
+            // groove audibly, and the slot is shown on the LED column
             // for half a second (review K-6). A template change is
             // a generative change: it unlocks a frozen phrase.
             self.template = self.template.next_implemented();
@@ -1244,8 +1244,12 @@ impl GrooveboxController {
         }
     }
 
-    /// Binary LED row (spec 10.1 decision; the shift-register
-    /// hardware has no PWM path, review F-4).
+    /// Binary LED column (spec 10.1 decision; the shift-register
+    /// hardware has no PWM path, review F-4). Physical order:
+    /// leds[0] is the bottom LED, leds[7] the top one, so the
+    /// voice display occupies the bottom six and the reserved
+    /// state markers (6 = narrowed/click, 7 = locked) are the
+    /// top two.
     fn led_state(&mut self) -> [bool; 8] {
         let click_flash = self.click_flash_ticks > 0;
         self.click_flash_ticks = self.click_flash_ticks.saturating_sub(1);
@@ -1256,7 +1260,7 @@ impl GrooveboxController {
             // LEDs show the value index within its option list
             // (PPQN option, RS/NX mode, Ombak/Probability option)
             // or, for Rotation, the step count in binary on the
-            // rightmost four LEDs.
+            // top four LEDs.
             let mut leds = [false; 8];
             leds[self.settings_item.min(5) as usize] = true;
             match self.settings_item {
@@ -2635,7 +2639,7 @@ mod tests {
         assert_eq!(controller.pending_pattern, None);
 
         // ARP button cycles implemented templates and shows the slot
-        // on the LED row; reserved slots never appear.
+        // on the LED column; reserved slots never appear.
         let mut seen = [0_u8; 6];
         for slot in seen.iter_mut() {
             let mut buttons = [false; 7];

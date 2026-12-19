@@ -965,3 +965,13 @@ three recommended parameters as a separate batch.
   Hardware check pending: hold-STEREO readout legibility,
   click blink-off while narrowed, markers during culture
   switch blink.
+- LED orientation correction (owner, 2026-12-19): panel LEDs
+  are a vertical column, not a row. Verified mapping:
+  write_leds shifts leds[0] first -> QH/LED_8 = bottom;
+  leds[7] -> QA/LED_1 = top (PCB D1 topmost .. D8
+  bottommost). So lock marker (index 7) is the top LED,
+  narrowed/click marker (index 6) second from top, voices
+  bottom six (voice 1 bottom .. voice 6 upward). Mapping
+  was already sensible; only wording was wrong (left/right).
+  quick-manual 4.4, README, and code comments now use
+  top/bottom. Docs/comments only, bin unchanged.

@@ -67,9 +67,9 @@ repository root: [`kotekan-groovebox.bin`](kotekan-groovebox.bin)
 (118,776 bytes, built 2026-12-19 with the `groovebox` feature only;
 SHA-256
 `3e2736d739526cc5a462c73b1adf71ae842a66ad466cbf6c6d678527bff5604a`).
-LED indication batch: LEDs 6/7 are reserved state markers
-(narrowed/locked) surviving transient displays, click pulses
-invert LED 6, and holding STEREO shows an alternating
+LED indication batch: the top two panel LEDs are reserved state
+markers (top = locked, second from top = narrowed) surviving
+transient displays, click pulses invert the second-from-top LED, and holding STEREO shows an alternating
 steps/bars state readout (see docs/quick-manual.md 4.4).
 Advanced batch: INTERACTION macro (assignable CV + settings
 base, GBST v5) scaling Directed Sympathy (learned affinity
@@ -138,7 +138,7 @@ On power-up the USER LED lights immediately (raw GPIO in
 and the panel LEDs show the pattern preview even without a click.
 The sequencer itself needs an external click on the TRIGGER jack
 (PPQN 4 = 16th notes by default; set PPQN 1 for a quarter-note
-clock). Each received pulse flashes the second-from-right panel
+clock). Each received pulse flashes the second-from-top panel
 LED briefly, so clock reception is visible before any sound. A USER LED stuck on means init died; repeating double
 flash = panic, triple flash = HardFault.
 
@@ -147,8 +147,10 @@ TRIGGER -> GATE_IN_2 (PG14) -> sequencer click (PPQN);
 RS/NX -> GATE_IN_1 (PG13) -> reset/next or gesture;
 BURST INPUT -> audio in L -> external excitation (percussive
 input only, fail-safe gated; it is not a clock input).
-The six left panel LEDs are voice activity / pattern preview;
-the top two are phrase-lock and click-flash/window indicators.
+The panel LEDs form a vertical column: the bottom six are voice
+activity / pattern preview (bottom = voice 1, upward to voice 6);
+the top two are phrase-lock (top) and click-flash/window
+(second from top) indicators.
 
 With the Daisy Web Programmer (flash.daisy.audio), use the
 **File Upload** tab and put the Patch SM into STM32 ROM DFU mode
