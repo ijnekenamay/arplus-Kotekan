@@ -64,9 +64,13 @@ make flash-dfu-groovebox   # flash groovebox firmware via DFU
 
 A prebuilt groovebox image for the Daisy Patch SM is committed at the
 repository root: [`kotekan-groovebox.bin`](kotekan-groovebox.bin)
-(118,448 bytes, built 2026-12-19 with the `groovebox` feature only;
+(118,776 bytes, built 2026-12-19 with the `groovebox` feature only;
 SHA-256
-`cc04cd4db8c0dfc0cc0bf1a4978a0c9744a2007dcb80f2bb49c98779e3896753`).
+`3e2736d739526cc5a462c73b1adf71ae842a66ad466cbf6c6d678527bff5604a`).
+LED indication batch: LEDs 6/7 are reserved state markers
+(narrowed/locked) surviving transient displays, click pulses
+invert LED 6, and holding STEREO shows an alternating
+steps/bars state readout (see docs/quick-manual.md 4.4).
 Advanced batch: INTERACTION macro (assignable CV + settings
 base, GBST v5) scaling Directed Sympathy (learned affinity
 network), Ghost Memory (history-thinned probability), and

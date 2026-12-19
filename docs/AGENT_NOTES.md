@@ -934,3 +934,34 @@ three recommended parameters as a separate batch.
   Hardware listening pending: interaction sweep feel, tihai
   landing audibility, memory thinning over minutes, QUANT
   pulse on owner's receiving module.
+
+## LED indication batch (2026-12-19)
+- Owner feedback: lock/step-count state not readable on panel
+  LEDs. Audit: LED 6 = click flash OR narrowed (steady vs
+  flash indistinguishable when narrowed); template/switch/
+  pending displays returned early and overwrote lock marker
+  LED 7; window bar graph steps/2 vs bars*2 produced identical
+  shapes (16 steps and 4 bars both all-lit) for 500 ms only;
+  lock all-on/all-off 500 ms transient.
+- Fix: overlay_state_markers() forces LED 7=locked,
+  LED 6=narrowed XOR click_flash on template/switch/pending/
+  activity displays (silhouette/binary now effectively LEDs
+  0..6; settings mode unchanged, documented exception).
+  Click inverts LED 6 60 ms. STEREO held = state readout
+  alternating 700 ms steps page (bar 1..5 = 4/6/8/12/16,
+  LED 5 off) / bars page (bar 1..3 = 1/2/4, LED 5 on);
+  window chord forces its page 1.2 s + switch_display readout
+  1.2 s; lock/unlock confirmation 1.2 s with markers.
+  window_readout_leds() pure helper + tests
+  led_state_readout_is_unambiguous,
+  stereo_hold_shows_state_and_click_blinks_narrowed_marker_off.
+- Quick-manual 4.4 legend rewritten as table; removed false
+  generic long-press claim; click LED wording updated.
+- Tests dsp 117+doc2 (release), control 119, groovebox 166,
+  fmt clean, clippy control 24 pre-existing warnings, load
+  118,768/122,880 headroom 4,112, stack gate OK (worst
+  nesting 19,240), legacy builds. Bin 118,776 B
+  SHA-256 3e2736d739526cc5a462c73b1adf71ae842a66ad466cbf6c6d678527bff5604a.
+  Hardware check pending: hold-STEREO readout legibility,
+  click blink-off while narrowed, markers during culture
+  switch blink.

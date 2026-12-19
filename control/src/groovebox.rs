@@ -391,6 +391,16 @@ pub struct GrooveboxController {
     /// ARP cycles window steps, GROUP cycles window bars. The
     /// chord suppresses the tap-toggle on release.
     stereo_chord_used: bool,
+    /// STEREO currently held: the LED row shows the lock/window
+    /// state readout (alternating steps/bars pages) while held,
+    /// so the current state is readable on demand instead of
+    /// only in the brief change confirmation (owner feedback
+    /// 2026-12-19).
+    stereo_held: bool,
+    /// Readout page forced after a window chord (true = bars
+    /// page) and ticks left before page alternation resumes.
+    readout_bars_page: bool,
+    readout_page_hold_ticks: u16,
 }
 
 impl GrooveboxController {
@@ -553,6 +563,15 @@ impl GrooveboxController {
             core::ptr::write(
                 core::ptr::addr_of_mut!((*controller).stereo_chord_used),
                 false,
+            );
+            core::ptr::write(core::ptr::addr_of_mut!((*controller).stereo_held), false);
+            core::ptr::write(
+                core::ptr::addr_of_mut!((*controller).readout_bars_page),
+                false,
+            );
+            core::ptr::write(
+                core::ptr::addr_of_mut!((*controller).readout_page_hold_ticks),
+                0,
             );
             &mut *controller
         }
@@ -920,6 +939,7 @@ impl GrooveboxController {
             self.stereo_chord_used = false;
         }
         let stereo_held = inputs.buttons.stereo.pressed();
+        self.stereo_held = stereo_held;
         if stereo_held && inputs.buttons.arp.clicked() {
             self.stereo_chord_used = true;
             self.cycle_window(true);
@@ -1008,13 +1028,18 @@ impl GrooveboxController {
             if sequencer.is_locked() {
                 sequencer.unlock();
                 self.settings.lock = None;
-                // All LEDs off briefly: released.
-                self.switch_display = Some(([false; 8], 500));
+                // Voice LEDs off, state markers show the new
+                // state (LED 7 off = released, LED 6 = window).
+                let mut leds = [false; 8];
+                leds[6] = !sequencer.window().is_full();
+                self.switch_display = Some((leds, 1_200));
             } else {
                 let lock = sequencer.lock_phrase(density, scene, irama);
                 self.settings.lock = Some(lock);
-                // All LEDs on briefly: frozen.
-                self.switch_display = Some(([true; 8], 500));
+                // Voice LEDs on, LED 7 on = frozen.
+                let mut leds = [true; 8];
+                leds[6] = !sequencer.window().is_full();
+                self.switch_display = Some((leds, 1_200));
             }
             self.settings_dirty = true;
         }
@@ -1022,9 +1047,12 @@ impl GrooveboxController {
 
     /// STEREO+ARP / STEREO+GROUP: cycle the loop window's step
     /// width / bar count. Commits at the next bar head inside
-    /// the sequencer; persists immediately. The brief LED
-    /// display is a bar graph: lit count = steps/2 for width,
-    /// bars*2 for bar count.
+    /// the sequencer; persists immediately. The LED readout
+    /// (1.2 s, and while STEREO stays held) is unambiguous:
+    /// steps page = bar of 1..=5 on LEDs 0..5 for widths
+    /// 4/6/8/12/16 with LED 5 off; bars page = bar of 1..=3
+    /// for 1/2/4 bars with LED 5 on as the page marker.
+    /// LEDs 6/7 always carry the narrowed/locked markers.
     fn cycle_window(&mut self, steps: bool) {
         if let Some(sequencer) = self.sequencer.as_mut() {
             let window = if steps {
@@ -1035,16 +1063,10 @@ impl GrooveboxController {
             sequencer.set_window(window);
             self.settings.window = window;
             self.settings_dirty = true;
-            let lit = if steps {
-                (window.steps / 2) as usize
-            } else {
-                (window.bars * 2) as usize
-            };
-            let mut leds = [false; 8];
-            for led in leds.iter_mut().take(lit.min(8)) {
-                *led = true;
-            }
-            self.switch_display = Some((leds, 500));
+            self.readout_bars_page = !steps;
+            self.readout_page_hold_ticks = 1_200;
+            let leds = window_readout_leds(window, sequencer.is_locked(), !steps);
+            self.switch_display = Some((leds, 1_200));
         }
     }
 
@@ -1296,37 +1318,68 @@ impl GrooveboxController {
             }
             return leds;
         }
+        // STEREO held: on-demand lock/window state readout.
+        // Pages alternate every 700 ms (steps bar, then bars
+        // bar); a window chord forces its page for 1.2 s.
+        // Holding past 1 s and releasing does not toggle the
+        // lock, so this is a safe way to inspect the state.
+        if self.stereo_held {
+            let bars_page = if self.readout_page_hold_ticks > 0 {
+                self.readout_page_hold_ticks -= 1;
+                self.readout_bars_page
+            } else {
+                (self.tick / 700) % 2 == 1
+            };
+            let window = self
+                .sequencer
+                .as_ref()
+                .map(|sequencer| sequencer.window())
+                .unwrap_or_default();
+            return window_readout_leds(window, self.is_locked(), bars_page);
+        }
         if self.template_display_ticks > 0 {
             self.template_display_ticks -= 1;
             let mut leds = [false; 8];
             leds[(self.template.slot() - 1) as usize] = true;
+            self.overlay_state_markers(&mut leds, click_flash);
             return leds;
         }
         // Committed switch: silhouette (culture) or binary index
         // (scale) shown steady for half a second (spec 4.4.4).
-        if let Some((leds, ticks)) = self.switch_display {
+        if let Some((mut leds, ticks)) = self.switch_display {
             if ticks <= 1 {
                 self.switch_display = None;
             } else {
                 self.switch_display = Some((leds, ticks - 1));
             }
+            // State markers survive transient displays: the
+            // silhouette/binary readout uses LEDs 0..6, LEDs
+            // 6/7 always mean narrowed/locked.
+            self.overlay_state_markers(&mut leds, click_flash);
             return leds;
         }
         // Pending switch: the incoming silhouette/index blinks at
         // about 2 Hz until the bar head commits it (spec 4.4.4).
         if self.tick % 500 < 250 {
             if let Some(culture) = self.pending_culture {
-                return CULTURES[culture].silhouette;
+                let mut leds = CULTURES[culture].silhouette;
+                self.overlay_state_markers(&mut leds, click_flash);
+                return leds;
             }
             if let Some(scale) = self.pending_scale {
                 let mut leds = [false; 8];
                 for (index, led) in leds.iter_mut().enumerate() {
                     *led = scale & (0x80 >> index) != 0;
                 }
+                self.overlay_state_markers(&mut leds, click_flash);
                 return leds;
             }
         } else if self.pending_culture.is_some() || self.pending_scale.is_some() {
-            return [false; 8];
+            // Blink-off phase: only the state markers remain,
+            // so lock/window stay readable while waiting.
+            let mut leds = [false; 8];
+            self.overlay_state_markers(&mut leds, click_flash);
+            return leds;
         }
         let mut leds = [false; 8];
         if self.activity.iter().any(|level| *level > 0) {
@@ -1339,17 +1392,57 @@ impl GrooveboxController {
                 *led = sequencer.pattern().hits.iter().any(|hits| hits & mask != 0);
             }
         }
-        // Top two LEDs are standing indicators: LED 7 = phrase
-        // locked, LED 6 = loop window narrowed.
-        leds[7] = self.is_locked();
-        leds[6] = click_flash
-            || self
-                .sequencer
-                .as_ref()
-                .map(|sequencer| !sequencer.window().is_full())
-                .unwrap_or(false);
+        self.overlay_state_markers(&mut leds, click_flash);
         leds
     }
+
+    /// LEDs 6/7 are reserved state markers in every
+    /// non-settings display: LED 7 steady = phrase locked,
+    /// LED 6 steady = loop window narrowed. A click pulse
+    /// inverts LED 6 for 60 ms (flash on when the window is
+    /// full, blink off when narrowed), so click reception
+    /// stays visible without masquerading as the narrowed
+    /// state (owner feedback 2026-12-19).
+    fn overlay_state_markers(&self, leds: &mut [bool; 8], click_flash: bool) {
+        leds[7] = self.is_locked();
+        let narrowed = self
+            .sequencer
+            .as_ref()
+            .map(|sequencer| !sequencer.window().is_full())
+            .unwrap_or(false);
+        leds[6] = narrowed ^ click_flash;
+    }
+}
+
+/// Lock/window state readout frame. Steps page (`bars_page`
+/// false): LEDs 0..5 bar of 1..=5 for widths 4/6/8/12/16,
+/// LED 5 off. Bars page: LEDs 0..3 bar of 1..=3 for 1/2/4
+/// bars, LED 5 on as page marker. LED 6 = window narrowed,
+/// LED 7 = phrase locked, in both pages.
+fn window_readout_leds(window: LoopWindow, locked: bool, bars_page: bool) -> [bool; 8] {
+    let mut leds = [false; 8];
+    let lit = if bars_page {
+        match window.bars {
+            1 => 1,
+            2 => 2,
+            _ => 3,
+        }
+    } else {
+        match window.steps {
+            4 => 1,
+            6 => 2,
+            8 => 3,
+            12 => 4,
+            _ => 5,
+        }
+    };
+    for led in leds.iter_mut().take(lit) {
+        *led = true;
+    }
+    leds[5] = bars_page;
+    leds[6] = !window.is_full();
+    leds[7] = locked;
+    leds
 }
 
 fn quant_width_samples(step_length_samples: u32) -> u64 {
@@ -2657,6 +2750,91 @@ mod tests {
         inputs.apply_input_snapshot(snapshot([0.5; 10], [false; 7]));
         controller.update(&inputs, CvAssignment::Tonic, 480);
         assert!(!controller.is_locked());
+    }
+
+    #[test]
+    fn led_state_readout_is_unambiguous() {
+        // Every (steps, bars, locked) state has a distinct
+        // readout frame on each page, and the pages differ.
+        let mut _frames = [[false; 8]; 60];
+        let mut frame_count = 0;
+        for steps in [16_u8, 12, 8, 6, 4] {
+            for bars in [4_u8, 2, 1] {
+                for locked in [false, true] {
+                    let window = LoopWindow { steps, bars };
+                    let steps_frame = window_readout_leds(window, locked, false);
+                    let bars_frame = window_readout_leds(window, locked, true);
+                    assert!(!steps_frame[5], "steps page marker off");
+                    assert!(bars_frame[5], "bars page marker on");
+                    assert_eq!(steps_frame[6], !window.is_full());
+                    assert_eq!(steps_frame[7], locked);
+                    assert_eq!(bars_frame[6], !window.is_full());
+                    assert_eq!(bars_frame[7], locked);
+                    _frames[frame_count] = steps_frame;
+                    _frames[frame_count + 1] = bars_frame;
+                    frame_count += 2;
+                }
+            }
+        }
+        // Each page encodes its own dimension unambiguously:
+        // distinct widths give distinct steps bars, distinct
+        // bar counts give distinct bars bars.
+        let steps_bars: [[bool; 8]; 5] = [16_u8, 12, 8, 6, 4]
+            .map(|steps| window_readout_leds(LoopWindow { steps, bars: 4 }, false, false));
+        for (index, frame) in steps_bars.iter().enumerate() {
+            for other in &steps_bars[index + 1..] {
+                assert_ne!(frame[..5], other[..5]);
+            }
+        }
+        let bars_bars: [[bool; 8]; 3] = [4_u8, 2, 1]
+            .map(|bars| window_readout_leds(LoopWindow { steps: 16, bars }, false, true));
+        for (index, frame) in bars_bars.iter().enumerate() {
+            for other in &bars_bars[index + 1..] {
+                assert_ne!(frame[..3], other[..3]);
+            }
+        }
+        assert_eq!(frame_count, 60);
+        // Spot-check the bar lengths.
+        let frame = window_readout_leds(LoopWindow { steps: 12, bars: 2 }, true, false);
+        assert_eq!(frame, [true, true, true, true, false, false, true, true]);
+        let frame = window_readout_leds(LoopWindow { steps: 12, bars: 2 }, true, true);
+        assert_eq!(frame, [true, true, false, false, false, true, true, true]);
+    }
+
+    #[test]
+    fn stereo_hold_shows_state_and_click_blinks_narrowed_marker_off() {
+        let mut controller = GrooveboxController::with_settings(1, GrooveboxSettings::default());
+        let mut inputs = inputs();
+        // Narrow the window to 12 steps via STEREO+ARP.
+        let mut buttons = [false; 7];
+        buttons[4] = true;
+        inputs.apply_input_snapshot(snapshot([0.5; 10], buttons));
+        controller.update(&inputs, CvAssignment::Tonic, 0);
+        buttons[2] = true;
+        inputs.apply_input_snapshot(snapshot([0.5; 10], buttons));
+        let output = controller.update(&inputs, CvAssignment::Tonic, 96);
+        // Held readout: steps page forced, 12 steps = 4 lit,
+        // narrowed marker on, lock marker off.
+        assert_eq!(
+            output.leds,
+            [true, true, true, true, false, false, true, false]
+        );
+        // Release both; narrowed marker stays steady.
+        inputs.apply_input_snapshot(snapshot([0.5; 10], [false; 7]));
+        let mut output = controller.update(&inputs, CvAssignment::Tonic, 192);
+        for tick in 0..1_300 {
+            inputs.apply_input_snapshot(snapshot([0.5; 10], [false; 7]));
+            output = controller.update(&inputs, CvAssignment::Tonic, 288 + tick * 96);
+        }
+        assert!(output.leds[6], "narrowed marker steady");
+        assert!(!output.leds[7], "not locked");
+        // A click pulse blinks the narrowed marker off instead
+        // of masquerading as it.
+        let mut click = snapshot([0.5; 10], [false; 7]);
+        click.gates[1] = true;
+        inputs.apply_input_snapshot(click);
+        let output = controller.update(&inputs, CvAssignment::Tonic, 200_000);
+        assert!(!output.leds[6], "click inverts narrowed marker");
     }
 
     #[test]

@@ -6,6 +6,23 @@ backwards compatibility.
 
 ## Unreleased
 
+* Kotekan: LED indication batch (2026-12-19) — owner feedback:
+  lock/window state was not readable from the panel LEDs
+  (LED 6 doubled as click flash and narrowed marker, transient
+  displays overwrote the lock marker, steps/bars bar graphs
+  were identical shapes shown for 0.5 s). Now LEDs 6/7 are
+  reserved markers (narrowed/locked) overlaid on every
+  non-settings display; a click pulse inverts LED 6 for 60 ms
+  (flash on when full, blink off when narrowed). Holding
+  STEREO shows an on-demand state readout alternating every
+  700 ms: steps page (bar 1-5 for widths 4/6/8/12/16, LED 5
+  off) and bars page (bar 1-3 for 1/2/4 bars, LED 5 on);
+  window chords force their page and show the readout for
+  1.2 s; lock/unlock confirmation also 1.2 s with markers
+  preserved. Quick-manual LED legend rewritten. Load
+  118,768/122,880 (headroom 4,112), stack gate OK. New
+  `kotekan-groovebox.bin` (118,776 bytes).
+
 * Kotekan: advanced experimental batch (2026-12-19) — owner
   memo evaluated in `docs/advanced-experimental.md`
   (adopt/integrate/reject). INTERACTION macro (assignable CV
