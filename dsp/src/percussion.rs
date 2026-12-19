@@ -893,23 +893,54 @@ impl<const MODES: usize> Percussion<MODES> {
         let alpha_ref = (brightness * (0.7 + 0.3 * self.strike_brightness)).clamp_f32(0.05, 0.85);
         let alpha = sr_alpha(alpha_ref, self.sample_rate);
         let compensation = libm::sqrtf((2.0 - alpha_ref) / alpha_ref).min(2.4);
-        let direct = parameters.strike * parameters.strike * 0.006;
+        let direct = parameters.strike * parameters.strike * 0.004;
         let mut lowpass = 0.0;
-        let attack_samples = (burst_length / 4).max(2) as f32;
-        for (index, sample) in burst.iter_mut().take(burst_length).enumerate() {
-            let noise = bounded_normal(random)?;
-            let envelope = libm::expf(-5.0 * index as f32 / burst_length as f32);
-            // Contact attack ramp: a mallet does not deliver full
-            // force in the first sample.
-            let attack = if (index as f32) < attack_samples {
-                let phase = core::f32::consts::FRAC_PI_2 * index as f32 / attack_samples;
+        // Attack floor (onset-noise batch 2026-12-19): at the
+        // quarter-rate engine the burst is only 2-7 samples and
+        // the old 2-sample floor let it replay through the KS
+        // string as a near-step tick one period after the modal
+        // onset, worst on the high voices. A 4-sample floor
+        // (~0.17 ms at quarter rate; already exceeded at full
+        // rate, where nothing changes) softens that emergence;
+        // the modal path still speaks immediately.
+        let nominal_attack_samples = ((burst_length / 4) as f32).max(2.0);
+        let attack_samples = nominal_attack_samples
+            .max(4.0)
+            .min(burst_length as f32)
+            .max(2.0);
+        // Contact attack ramp: a mallet does not deliver full
+        // force in the first sample.
+        let ramp = |index: usize, length: f32| {
+            if (index as f32) < length {
+                let phase = core::f32::consts::FRAC_PI_2 * index as f32 / length;
                 let sine = libm::sinf(phase);
                 sine * sine
             } else {
                 1.0
-            };
+            }
+        };
+        // Keep burst energy (and solo level / sympathy send)
+        // where it was: the longer ramp removes area where the
+        // envelope is largest, so rescale by the exact energy
+        // ratio against the nominal ramp for this burst.
+        let mut energy_new = 0.0;
+        let mut energy_nominal = 0.0;
+        for (index, sample) in burst.iter_mut().take(burst_length).enumerate() {
+            let noise = bounded_normal(random)?;
+            let envelope = libm::expf(-5.0 * index as f32 / burst_length as f32);
             lowpass += alpha * (noise - lowpass);
-            *sample = (lowpass * compensation + noise * direct) * envelope * attack * amplitude;
+            let raw = (lowpass * compensation + noise * direct) * envelope;
+            let shaped = raw * ramp(index, attack_samples);
+            let nominal = raw * ramp(index, nominal_attack_samples);
+            energy_new += shaped * shaped;
+            energy_nominal += nominal * nominal;
+            *sample = shaped * amplitude;
+        }
+        if energy_new > 0.0 && energy_nominal > energy_new {
+            let attack_compensation = libm::sqrtf(energy_nominal / energy_new).min(2.0);
+            for sample in burst.iter_mut().take(burst_length) {
+                *sample *= attack_compensation;
+            }
         }
 
         self.configure(
@@ -933,10 +964,21 @@ impl<const MODES: usize> Percussion<MODES> {
         let noise_length = ((self.sample_rate * 0.0025) as usize).clamp(16, 240);
         // Contact noise is a kit trait (Wood driest/loudest, Metal
         // quietest); the clamp scales with it but stays bounded so
-        // the attack crest cannot run away.
+        // the attack crest cannot run away. Onset-noise batch
+        // 2026-12-19 (owner: slight noise at sounding on
+        // hardware): host A/B (noise on/off, same seed) showed
+        // this layer as a front-loaded 1-6 kHz puff whose first
+        // sample stepped straight to full envelope -- no contact
+        // ramp, unlike the exciter burst -- and whose level law
+        // (sqrt of amplitude) made ghost notes relatively
+        // noisier than the body. It now ramps in over ~0.35 ms,
+        // sits ~4 dB lower, and follows amplitude^0.75 so the
+        // noise/body ratio stays roughly constant with velocity.
+        // The step also fed the upsampler's pre-ringing in the
+        // silence before the note; the ramp removes that too.
         let noise_level =
-            0.0065 * parameters.noise * libm::sqrtf(amplitude_scale) * articulation.attack;
-        let noise_clamp = (0.011 * parameters.noise).clamp_f32(0.004, 0.022);
+            0.0040 * parameters.noise * libm::powf(amplitude_scale, 0.75) * articulation.attack;
+        let noise_clamp = (0.0075 * parameters.noise).clamp_f32(0.003, 0.016);
         let mut noise_lp = 0.0;
         // Recursive envelope instead of expf per sample: a trigger
         // fills up to 256 noise samples inside the audio
@@ -945,11 +987,19 @@ impl<const MODES: usize> Percussion<MODES> {
         let envelope_step = libm::expf(-1.0 / (0.0007 * self.sample_rate));
         let mut envelope = 1.0;
         let noise_hp_alpha = sr_alpha(0.18, self.sample_rate);
+        let noise_attack_samples = libm::roundf(0.000_35 * self.sample_rate).max(2.0);
         for index in 0..noise_length {
             let noise = bounded_normal(random)?;
             noise_lp += noise_hp_alpha * (noise - noise_lp);
+            let attack = if (index as f32) < noise_attack_samples {
+                let phase = core::f32::consts::FRAC_PI_2 * index as f32 / noise_attack_samples;
+                let sine = libm::sinf(phase);
+                sine * sine
+            } else {
+                1.0
+            };
             self.mechanical_noise[index] =
-                (((noise - noise_lp) + 0.35 * noise_lp) * envelope * noise_level)
+                ((0.8 * (noise - noise_lp) + 0.35 * noise_lp) * envelope * attack * noise_level)
                     .clamp_f32(-noise_clamp, noise_clamp);
             envelope *= envelope_step;
         }
@@ -2209,6 +2259,51 @@ mod tests {
             muted[gate_end + 4_800..].iter().all(|s| *s == 0.0),
             "thunk must decay to exact rest"
         );
+    }
+
+    #[test]
+    fn mechanical_noise_onset_is_ramped_not_a_step() {
+        // Onset-noise batch 2026-12-19: the mechanical layer used
+        // to start at full envelope on sample 0. Same-seed A/B
+        // (noise on/off; draw count unchanged) isolates the
+        // layer: its first sample must be ~0 and its onset slope
+        // bounded, while the contact body stays audible.
+        let render = |noise: f32| {
+            let mut voice = voice::<6>();
+            let mut random = TestRandom::new(7);
+            voice
+                .trigger_with_amplitude(
+                    Parameters {
+                        noise,
+                        ..Parameters::default()
+                    },
+                    1.0,
+                    0.0,
+                    0.0,
+                    1.0,
+                    1.0,
+                    Articulation::default(),
+                    &mut random,
+                )
+                .unwrap();
+            let mut output = std::vec![0.0f32; 4_800];
+            voice.process(&mut output);
+            output
+        };
+        let on = render(1.28);
+        let off = render(0.0);
+        let diff: Vec<f32> = on.iter().zip(&off).map(|(a, b)| a - b).collect();
+        assert!(
+            diff[0].abs() < 1e-6,
+            "mechanical noise first sample steps: {}",
+            diff[0]
+        );
+        let max_delta = diff[..144]
+            .windows(2)
+            .fold(0.0f32, |m, w| m.max((w[1] - w[0]).abs()));
+        assert!(max_delta < 0.005, "mechanical onset delta {max_delta}");
+        let peak = diff[..240].iter().fold(0.0f32, |p, s| p.max(s.abs()));
+        assert!(peak > 0.0005, "contact noise inaudible: peak {peak}");
     }
 
     #[test]

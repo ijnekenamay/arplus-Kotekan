@@ -975,3 +975,35 @@ three recommended parameters as a separate batch.
   was already sensible; only wording was wrong (left/right).
   quick-manual 4.4, README, and code comments now use
   top/bottom. Docs/comments only, bin unchanged.
+- Onset-noise batch + CI removal (owner, 2026-12-19):
+  slight noise at sounding on hardware; GitHub Actions
+  judged pointless and removed (.github/workflows/ci.yml
+  deleted, local gates documented in DEVELOPMENT.md).
+  Host A/B (same seed, mechanical noise on/off, quarter
+  rate) ranked causes: (1) mechanical strike noise had NO
+  attack ramp -- full envelope on sample 0, a 1-6 kHz
+  front-loaded puff, level law sqrt(amplitude) making
+  ghosts relatively noisier, and the step fed upsampler
+  pre-ringing before the note; (2) exciter burst attack
+  floor 2 samples at quarter rate replaying through the
+  KS string as a tick one period later on high voices.
+  Fixes in dsp/src/percussion.rs: mechanical layer ramps
+  in sin^2 over ~0.35 ms, level 0.0065 -> 0.0040, clamp
+  0.011 -> 0.0075, velocity law amplitude^0.75, HF shape
+  0.8*(noise-lp)+0.35*lp; exciter attack floor 4 samples
+  (already exceeded at full rate) with exact burst-energy
+  compensation against the nominal ramp so solo level /
+  sympathy send are preserved; direct component
+  0.006 -> 0.004. Note: cutting string excitation weight
+  1.9 -> 1.55 was tried and reverted (solo level and
+  sympathy thresholds broke). Isolated-hit renders
+  (5 kits x 6 voices, quarter rate): onset max-delta
+  median 0.0760 -> 0.0509 (-33%), diff-RMS median
+  0.0138 -> 0.0108. New regression test
+  mechanical_noise_onset_is_ramped_not_a_step.
+  Tests dsp 118+doc2 (release), groovebox 166, fmt/clippy
+  clean, load 119,048/122,880 headroom 3,832, stack gate
+  OK. Bin 119,056 B SHA-256
+  e7ca94cc4a7b661c6524d8a7f1b121156ecc68732e83ea9a0f4f27cd69ac63cf.
+  Hardware check pending: onset noise reduced, attack
+  character preserved.

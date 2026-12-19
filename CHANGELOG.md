@@ -6,6 +6,22 @@ backwards compatibility.
 
 ## Unreleased
 
+* Kotekan: onset-noise batch + CI removal (2026-12-19) —
+  owner reported slight noise at sounding on hardware and
+  asked to stop GitHub Actions (workflow deleted; local
+  gates documented in DEVELOPMENT.md). The mechanical
+  strike-noise layer had no attack ramp (full envelope on
+  sample 0, a front-loaded 1-6 kHz puff whose step also
+  fed upsampler pre-ringing); it now ramps in over
+  ~0.35 ms, sits ~4 dB lower, and follows amplitude^0.75
+  so ghosts are not relatively noisier. The exciter burst
+  attack floor is 4 samples (quarter-rate tick through the
+  KS string on high voices) with exact burst-energy
+  compensation. Isolated-hit onset max-delta median
+  -33% on host renders. Load 119,048/122,880 (headroom
+  3,832), stack gate OK. New `kotekan-groovebox.bin`
+  (119,056 bytes).
+
 * Kotekan: LED indication batch (2026-12-19) — owner feedback:
   lock/window state was not readable from the panel LEDs
   (LED 6 doubled as click flash and narrowed marker, transient
